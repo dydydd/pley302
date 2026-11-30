@@ -1,6 +1,6 @@
 [package]
 name = "pley302"
-version = "2.0.0"
+version = "0.1.0"
 edition = "2024"
 description = "302 redirects for an Emby-compatible library kept in 115, with an admin panel"
 license = "AGPL-3.0-only"
@@ -12,7 +12,7 @@ categories = ["web-programming::http-server"]
 [dependencies]
 axum = "0.8.9"
 base64 = "0.23.1"
-driver115 = { git = "https://github.com/dydydd/driver115", rev = "a4cf9b7d324a7894bea879ee3a03e3e84331a4e4" }
+driver115 = { git = "https://github.com/dydydd/driver115", branch = "main" }
 num-bigint = "0.5.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -29,6 +29,7 @@ tokio-util = { version = "0.7.20", features = ["io"] }
 bytes = "1.12.2"
 regex = "1.13.2"
 async-trait = "0.1.92"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 [dev-dependencies]
 http-body-util = "0.1.5"

@@ -1,40 +1,50 @@
 //! The 115 side, over `driver115`: a path to a file, and a file to the edge's
-//! URL. Listing, path lookup and the sealed `downurl` call all live in the
-//! crate; what stays here is caching and the per-player rules.
+//! URL. The tree of what the account holds lives in [`crate::library`], so a
+//! lookup is a few indexed reads and a folder is listed once.
 
 use driver115::{Client, driver};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
-use crate::cache::{FileId, IdCache, Redirects};
+use crate::cache::Redirects;
+use crate::library::{FileId, Library, ROOT};
 use crate::mapping::{Kind, Target};
 
 pub struct V115 {
     client: Client,
     ua: String,
-    ids: IdCache,
+    library: Arc<Library>,
     urls: Redirects,
 }
 
-fn now_epoch() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 impl V115 {
-    pub fn new(cookie: &str, ua: &str, ids: IdCache, reuse_secs: u64, share_limit: usize) -> Self {
+    pub fn new(
+        cookie: &str,
+        ua: &str,
+        library: Arc<Library>,
+        reuse_secs: u64,
+        share_limit: usize,
+    ) -> Self {
         Self {
             client: Client::new(cookie),
             ua: ua.to_string(),
-            ids,
+            library,
             urls: Redirects::new(reuse_secs, share_limit, 4096),
         }
     }
 
+    pub fn library(&self) -> &Arc<Library> {
+        &self.library
+    }
+
+    /// The links only: asking again is cheap, the index cost seconds.
     pub fn clear(&self) {
-        self.ids.clear();
         self.urls.clear();
+    }
+
+    /// The rows too, for when a folder changed under us.
+    pub fn clear_index(&self) {
+        self.library.clear();
     }
 
     /// Ask 115 who this cookie is: the root listing is the cheapest check.
@@ -98,35 +108,76 @@ impl V115 {
         Ok(url)
     }
 
-    /// A file's id and pickcode, kept for an hour so a folder is walked once.
+    /// A file's id and pickcode: rows first, one folder listing if a level is
+    /// missing or has aged out.
     pub async fn lookup(&self, path: &str) -> Result<FileId, String> {
-        if let Some(found) = self.ids.get(path) {
-            return Ok(found);
+        if let Some(node) = self.library.find(path)? {
+            if node.is_dir {
+                return Err(format!("{path:?} 是目录，不是文件"));
+            }
+            if let Some(pickcode) = node.pickcode {
+                return Ok(FileId {
+                    id: node.cid.unwrap_or_default(),
+                    pickcode,
+                });
+            }
         }
-        let item = driver::resolve_path(&self.client, path).await?;
-        if item.is_dir {
-            return Err(format!("{path:?} 是目录，不是文件"));
+        // What an earlier run wrote down, before the tree existed.
+        if let Some((id, pickcode)) = self.library.legacy(path)
+            && !pickcode.is_empty()
+        {
+            return Ok(FileId { id, pickcode });
         }
-        let pickcode = item
-            .pickcode
-            .ok_or_else(|| format!("115 没有给出 {path:?} 的 pickcode"))?;
-        let entry = FileId {
-            id: item.id,
-            pickcode,
-            saved_at: now_epoch(),
-        };
-        self.ids.put(path, entry.clone());
-        Ok(entry)
+
+        let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        if segments.is_empty() {
+            return Err("路径是空的".into());
+        }
+        let mut parent = ROOT;
+        for (index, segment) in segments.iter().enumerate() {
+            let last = index + 1 == segments.len();
+            let mut node = self.library.child(parent, segment)?;
+            let stale = match &node {
+                Some(node) => !self.library.fresh(node),
+                None => true,
+            };
+            if stale {
+                let cid = self.library.listing_id(parent);
+                let items = driver::list_files(&self.client, &cid).await?;
+                self.library.store(parent, &items)?;
+                node = self.library.child(parent, segment)?;
+            }
+            let node = node.ok_or_else(|| format!("115 里没有 {segment:?}"))?;
+            if last {
+                if node.is_dir {
+                    return Err(format!("{path:?} 是目录，不是文件"));
+                }
+                let pickcode = node
+                    .pickcode
+                    .ok_or_else(|| format!("115 没有给出 {path:?} 的 pickcode"))?;
+                return Ok(FileId {
+                    id: node.cid.unwrap_or_default(),
+                    pickcode,
+                });
+            }
+            parent = node.row;
+        }
+        Err(format!("{path:?} 解析不到文件"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use driver115::driver::Item115;
+
+    fn library() -> Arc<Library> {
+        Arc::new(Library::memory(3600).unwrap())
+    }
 
     #[test]
     fn an_http_target_needs_no_account() {
-        let client = V115::new("", "", IdCache::load(60, None), 60, 2);
+        let client = V115::new("", "", library(), 60, 2);
         let target = Target {
             kind: Kind::Http,
             value: "https://ol.example.com/x.mkv".into(),
@@ -134,6 +185,42 @@ mod tests {
         };
         let url = futures_lite_block_on(client.resolve(&target, "ua", false));
         assert_eq!(url.unwrap(), "https://ol.example.com/x.mkv");
+    }
+
+    #[tokio::test]
+    async fn a_path_answers_from_the_rows() {
+        let library = library();
+        library
+            .store(
+                ROOT,
+                &[Item115 {
+                    id: "c1".into(),
+                    name: "媒体库".into(),
+                    is_dir: true,
+                    size: 0,
+                    pickcode: None,
+                }],
+            )
+            .unwrap();
+        let media = library.child(ROOT, "媒体库").unwrap().unwrap();
+        library
+            .store(
+                media.row,
+                &[Item115 {
+                    id: "f1".into(),
+                    name: "片.mkv".into(),
+                    is_dir: false,
+                    size: 7,
+                    pickcode: Some("pc1".into()),
+                }],
+            )
+            .unwrap();
+
+        // No account: every level is in the index, so nothing goes to 115.
+        let client = V115::new("", "", library, 60, 2);
+        let found = client.lookup("/媒体库/片.mkv").await.unwrap();
+        assert_eq!(found.pickcode, "pc1");
+        assert_eq!(found.id, "f1");
     }
 
     fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {

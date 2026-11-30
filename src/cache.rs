@@ -1,5 +1,6 @@
-//! Caches: the redirect handed to a player, the PlaybackInfo answer, and the
-//! 115 path -> file id walk.
+//! Caches: the redirect handed to a player and the PlaybackInfo answer.
+//!
+//! Both are memory only; what the account holds lives in [`crate::library`].
 //!
 //! 115 binds a download link to the User-Agent that asked for it, so redirects
 //! are keyed by it, and refuses extra concurrent opens of one file, so a minted
@@ -7,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct RedirectEntry {
@@ -163,103 +164,6 @@ impl<V: Clone> Ttl<V> {
     }
 }
 
-fn now_epoch() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct FileId {
-    pub id: String,
-    pub pickcode: String,
-    pub saved_at: u64,
-}
-
-/// 115 path -> file id and pickcode, kept across restarts when a file is given.
-#[derive(Debug)]
-pub struct IdCache {
-    ttl: Duration,
-    file: Option<std::path::PathBuf>,
-    map: Mutex<HashMap<String, FileId>>,
-    dirty: Mutex<bool>,
-}
-
-impl IdCache {
-    pub fn load(ttl_secs: u64, file: Option<std::path::PathBuf>) -> Self {
-        let mut map = HashMap::new();
-        if let Some(path) = &file
-            && let Ok(text) = std::fs::read_to_string(path)
-            && let Ok(parsed) = serde_json::from_str::<HashMap<String, FileId>>(&text)
-        {
-            let now = now_epoch();
-            for (key, entry) in parsed {
-                if now.saturating_sub(entry.saved_at) < ttl_secs {
-                    map.insert(key, entry);
-                }
-            }
-        }
-        Self {
-            ttl: Duration::from_secs(ttl_secs.max(60)),
-            file,
-            map: Mutex::new(map),
-            dirty: Mutex::new(false),
-        }
-    }
-
-    pub fn get(&self, path: &str) -> Option<FileId> {
-        let map = self.map.lock().ok()?;
-        map.get(path)
-            .filter(|entry| now_epoch().saturating_sub(entry.saved_at) < self.ttl.as_secs())
-            .cloned()
-    }
-
-    pub fn put(&self, path: &str, entry: FileId) {
-        if let Ok(mut map) = self.map.lock() {
-            map.insert(path.to_string(), entry);
-        }
-        if let Ok(mut dirty) = self.dirty.lock() {
-            *dirty = true;
-        }
-        self.save(false);
-    }
-
-    pub fn save(&self, force: bool) {
-        let Some(path) = &self.file else { return };
-        let Ok(mut dirty) = self.dirty.lock() else {
-            return;
-        };
-        if !*dirty && !force {
-            return;
-        }
-        let Ok(map) = self.map.lock() else { return };
-        let serialisable: HashMap<&String, &FileId> = map.iter().collect();
-        if let Ok(text) = serde_json::to_string(&serialisable) {
-            if let Some(directory) = path.parent() {
-                let _ = std::fs::create_dir_all(directory);
-            }
-            if std::fs::write(path, text).is_ok() {
-                *dirty = false;
-            }
-        }
-    }
-
-    pub fn clear(&self) {
-        if let Ok(mut map) = self.map.lock() {
-            map.clear();
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.map.lock().map(|map| map.len()).unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,30 +197,5 @@ mod tests {
         assert_eq!(entries[0].device_id, "dev");
         assert!(cache.drop_key("dev:/v:UA"));
         assert!(cache.snapshot().is_empty());
-    }
-
-    #[test]
-    fn file_ids_survive_a_restart() {
-        let dir = std::env::temp_dir().join(format!("pley302-ids-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("ids.json");
-        {
-            let cache = IdCache::load(3600, Some(path.clone()));
-            cache.put(
-                "/a/b.mkv",
-                FileId {
-                    id: "1".into(),
-                    pickcode: "pc".into(),
-                    saved_at: now_epoch(),
-                },
-            );
-            cache.save(true);
-        }
-        let reloaded = IdCache::load(3600, Some(path));
-        assert_eq!(
-            reloaded.get("/a/b.mkv").map(|entry| entry.pickcode),
-            Some("pc".into())
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,7 +8,8 @@ server:
   admin_token: "change-me"
   redirect_cache_ttl: 900        # 直链缓存多久（秒）
   file_id_ttl: 3600              # 115 路径 -> 文件 id 缓存多久
-  file_id_cache_file: /data/file_ids.json
+  # 115 目录树的 SQLite 数据库；旧版的 file_ids.json 会在首次打开时导入
+  file_id_cache_file: /data/library.sqlite3
   url_reuse_seconds: 60          # 刚换到的直链在这段时间内复用
   url_share_limit: 2             # 同一文件在突发里的共享次数，115 对并发开流敏感
   mediasources_cache_ttl: 3600   # PlaybackInfo 结果缓存

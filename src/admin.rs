@@ -14,9 +14,9 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::cache::IdCache;
 use crate::cache::{Redirects, Ttl};
 use crate::config::{Config, EmbyServer, mask_cookie};
+use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
 use crate::proxy::{self, Proxy};
 use crate::v115::V115;
@@ -85,13 +85,27 @@ impl Runtime {
 
     fn build_proxy(&self, config: &Config, server: &EmbyServer) -> Proxy {
         let shared = config.server.clone();
-        let ids = IdCache::load(
-            shared.file_id_ttl,
-            if shared.file_id_cache_file.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(&shared.file_id_cache_file))
-            },
+        let library_path = if shared.file_id_cache_file.is_empty() {
+            PathBuf::from("library.sqlite3")
+        } else {
+            PathBuf::from(&shared.file_id_cache_file)
+        };
+        let library = match Library::open(&library_path, shared.file_id_ttl) {
+            Ok(library) => Arc::new(library),
+            Err(err) => {
+                tracing::error!("索引库 {}: {err}", library_path.display());
+                Arc::new(Library::memory(shared.file_id_ttl).unwrap_or_else(|_| {
+                    Library::open(std::path::Path::new(":memory:"), shared.file_id_ttl)
+                        .expect("memory")
+                }))
+            }
+        };
+        let stats = library.stats();
+        tracing::info!(
+            "index: {} 目录 / {} 文件 / {} 旧记录",
+            stats.directories,
+            stats.files,
+            stats.legacy
         );
         let mut index = StrmIndex::new(&server.roots());
         let count = index.refresh();
@@ -109,7 +123,7 @@ impl Runtime {
             v115: Arc::new(V115::new(
                 &config.p115.cookie,
                 &config.p115.user_agent,
-                ids,
+                library,
                 shared.url_reuse_seconds,
                 shared.url_share_limit,
             )),
@@ -238,7 +252,7 @@ impl Runtime {
         let probe = V115::new(
             cookie,
             &config.p115.user_agent,
-            IdCache::load(60, None),
+            Arc::new(Library::memory(60).expect("memory index")),
             config.server.url_reuse_seconds,
             config.server.url_share_limit,
         );
@@ -426,6 +440,7 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
         .route("/api/v1/reverse/cache/url_cache", get(url_cache))
         .route("/api/v1/reverse/cache/clear_url_cache", post(clear_one))
         .route("/api/v1/reverse/cache/clear_all_url_cache", post(clear_all))
+        .route("/api/v1/reverse/cache/clear_index", post(clear_index))
         .with_state(runtime)
 }
 
@@ -448,11 +463,16 @@ async fn health(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
                 .proxy_for(item.proxy_port)
                 .map(|proxy| proxy.redirects.snapshot().len())
                 .unwrap_or(0);
+            let index = runtime
+                .proxy_for(item.proxy_port)
+                .map(|proxy| proxy.v115.stats());
             json!({
                 "name": item.name,
                 "host": item.host,
                 "proxy_port": item.proxy_port,
                 "redirects": redirects,
+                "directories": index.as_ref().map(|stats| stats.directories).unwrap_or(0),
+                "files": index.as_ref().map(|stats| stats.files).unwrap_or(0),
             })
         })
         .collect();
@@ -601,6 +621,24 @@ async fn clear_one(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
     }
     Json(json!({"success": removed, "message": if removed { "已清除" } else { "未找到缓存" }}))
         .into_response()
+}
+
+/// Drop what the index knows about the account: the next play lists the folders.
+async fn clear_index(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
+    if !authorized(&runtime, &request) {
+        return unauthorized();
+    }
+    for server in runtime
+        .config()
+        .emby_servers
+        .iter()
+        .filter(|item| item.switch)
+    {
+        if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
+            proxy.v115.clear_index();
+        }
+    }
+    Json(json!({"success": true, "message": "索引已清空"})).into_response()
 }
 
 async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {

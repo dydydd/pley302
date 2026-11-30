@@ -252,7 +252,8 @@
           <span class="spacer"></span>
           <input id="cache-filter" placeholder="按文件或播放器过滤" style="width:220px">
           <button class="btn" id="cache-refresh">刷新</button>
-          <button class="btn danger" id="cache-clear">清空</button>
+          <button class="btn" id="index-clear" title="忘掉索引里记下的目录与文件">重建索引</button>
+          <button class="btn danger" id="cache-clear">清空直链</button>
         </header>
         <div class="body" id="cache"></div>
       </div>
@@ -620,6 +621,11 @@ el("save-top").onclick = saveSettings;
 el("reload").onclick = reloadAll;
 el("cache-refresh").onclick = loadCache;
 el("cache-filter").oninput = (event) => { state.filter = event.target.value; renderCache(); };
+el("index-clear").onclick = async () => {
+  if (!(await askConfirm("清空索引库？下次播放会重新列目录，慢一次。"))) return;
+  try { await api("/api/v1/reverse/cache/clear_index", { method: "POST", body: "{}" }); toast("索引已清空", "ok"); }
+  catch (error) { toast(error.message, "bad"); }
+};
 el("cache-clear").onclick = async () => {
   if (!(await askConfirm("清空所有直链缓存？"))) return;
   try { await api("/api/v1/reverse/cache/clear_all_url_cache", { method: "POST", body: "{}" }); await loadCache(); toast("缓存已清空", "ok"); }

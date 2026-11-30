@@ -31,6 +31,12 @@ impl Resolver for Stub115 {
     }
 
     fn clear(&self) {}
+
+    fn clear_index(&self) {}
+
+    fn stats(&self) -> pley302::library::Stats {
+        pley302::library::Stats::default()
+    }
 }
 
 async fn upstream() -> String {

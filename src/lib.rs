@@ -8,6 +8,7 @@ pub mod admin;
 pub mod cache;
 pub mod config;
 pub mod emby;
+pub mod library;
 pub mod mapping;
 pub mod proxy;
 pub mod resolver;
