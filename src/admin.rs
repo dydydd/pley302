@@ -126,6 +126,7 @@ impl Runtime {
                 library,
                 shared.url_reuse_seconds,
                 shared.url_share_limit,
+                shared.relist_guard_seconds,
             )),
             http: self.http.clone(),
             rewrite_cors_js: shared.rewrite_cors_js,
@@ -252,9 +253,10 @@ impl Runtime {
         let probe = V115::new(
             cookie,
             &config.p115.user_agent,
-            Arc::new(Library::memory(60).expect("memory index")),
+            Arc::new(Library::memory(0).expect("memory index")),
             config.server.url_reuse_seconds,
             config.server.url_share_limit,
+            config.server.relist_guard_seconds,
         );
         probe.test().await
     }
@@ -311,6 +313,7 @@ pub fn settings_view(config: &Config) -> Value {
             "admin_token_set": !config.server.admin_token.is_empty(),
             "redirect_cache_ttl": config.server.redirect_cache_ttl,
             "file_id_ttl": config.server.file_id_ttl,
+            "relist_guard_seconds": config.server.relist_guard_seconds,
             "file_id_cache_file": config.server.file_id_cache_file,
             "url_reuse_seconds": config.server.url_reuse_seconds,
             "url_share_limit": config.server.url_share_limit,
@@ -349,6 +352,8 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
         next.server.redirect_cache_ttl =
             pick_u64("redirect_cache_ttl", current.server.redirect_cache_ttl);
         next.server.file_id_ttl = pick_u64("file_id_ttl", current.server.file_id_ttl);
+        next.server.relist_guard_seconds =
+            pick_u64("relist_guard_seconds", current.server.relist_guard_seconds);
         if let Some(path) = server.get("file_id_cache_file").and_then(Value::as_str) {
             next.server.file_id_cache_file = path.to_string();
         }
@@ -481,6 +486,7 @@ async fn health(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
         "data": {
             "version": VERSION,
             "uptime_seconds": runtime.started.elapsed().as_secs(),
+            "counters": crate::metrics::snapshot(),
             "servers": servers,
         }
     }))

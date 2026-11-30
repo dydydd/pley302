@@ -1,6 +1,6 @@
 [package]
 name = "pley302"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 description = "302 redirects for an Emby-compatible library kept in 115, with an admin panel"
 license = "AGPL-3.0-only"

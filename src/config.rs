@@ -15,6 +15,8 @@ pub struct Server {
     pub admin_token: String,
     pub redirect_cache_ttl: u64,
     pub file_id_ttl: u64,
+    /// How long a folder that turned out not to hold a path is left alone.
+    pub relist_guard_seconds: u64,
     pub file_id_cache_file: String,
     pub url_reuse_seconds: u64,
     pub url_share_limit: usize,
@@ -33,7 +35,8 @@ impl Default for Server {
             admin_port: 15896,
             admin_token: String::new(),
             redirect_cache_ttl: 900,
-            file_id_ttl: 3600,
+            file_id_ttl: 0,
+            relist_guard_seconds: 30,
             file_id_cache_file: "library.sqlite3".into(),
             url_reuse_seconds: 60,
             url_share_limit: 2,

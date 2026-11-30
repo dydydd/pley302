@@ -66,10 +66,10 @@ systemd 单元见 `deploy/pley302.service`。
 
 ## 索引
 
-115 那边的目录结构存在 SQLite 里，一行一个条目：
+115 那边的目录结构存在 SQLite 里，一行一个条目，树靠 `(parent, name)` 连起来：
 
 ```sql
-CREATE TABLE nodes (
+CREATE TABLE nodes (            -- 目录树
   row INTEGER PRIMARY KEY,      -- 0 是根
   parent INTEGER NOT NULL,      -- 上一级目录的 row
   name TEXT NOT NULL,
@@ -80,20 +80,29 @@ CREATE TABLE nodes (
   seen_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX nodes_key ON nodes(parent, name);
+
+CREATE TABLE listings (         -- 这个目录列过没有
+  row INTEGER PRIMARY KEY,
+  cid TEXT NOT NULL,
+  listed_at INTEGER NOT NULL
+);
+
+CREATE TABLE absent (           -- 刚查过、确实没有的目录
+  row INTEGER PRIMARY KEY,
+  seen_at INTEGER NOT NULL
+);
 ```
 
-查一个路径就是按 `(parent, name)` 逐级读索引，几微秒一条；一个目录只列一次，列出来的
-全部子项一起入库，所以同一个目录下播第二个文件不会再问 115。行有存活时间
-（`file_id_ttl`），过期后那次查询会重新列所在目录。
+**没有过期时间**：行一旦写进去就一直用，`file_id_ttl` 默认 `0`。索引只在两种情况下更新：
 
-十几万文件也就十几 MB，单文件、WAL 模式，进程重启不影响（启动日志里会打印
-`index: N 目录 / M 文件`，管理面板的 `/api/v1/health` 也带这两个数）。
+1. **目录没列过** → 列一次（一次请求拿到整目录的子项，之后同目录的文件都不再问）。
+2. **路径说没有 / 换链失败** → 把那一级目录重新列一次，用 115 的答案纠正树（新文件补进来，删掉的条目一起去掉），然后重试一次。真正不存在的路径会记在 `absent` 里，`relist_guard_seconds`（默认 30 秒）内不再重复列同一个目录。
 
-旧版留下的 `file_ids.json` 会在第一次打开时导入到 `flat` 表，作为还没建树时的兜底，
-超过 `file_id_ttl` 就不再采信。
+所以一个路径的开销是一次性的：第一次 N 次列目录，之后每次都是几条索引读取（≈5 µs）。重启不影响，索引就在 `file_id_cache_file` 那个文件里。
 
-面板上两个按钮分得很清楚：「清空直链」只清内存里的链接；「重建索引」才清库，下次播放
-会重新列目录（慢一次）。
+`/api/v1/health` 里的 `counters` 能看出这些：`listings` 实际发出去的列目录请求、`listing_hits`/`index_hits` 命中、`mints` 换链次数、`url_hits` 直链缓存命中、`refreshes` 因为失败而重建索引的次数。
+
+面板上「清空直链」只清内存里的链接；「重建索引」才清库。
 
 ## 管理面板
 

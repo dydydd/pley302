@@ -5,16 +5,24 @@
 use driver115::{Client, driver};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::Mutex;
+
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cache::Redirects;
-use crate::library::{FileId, Library, ROOT};
+use crate::library::{FileId, Library, Node, ROOT};
 use crate::mapping::{Kind, Target};
+use crate::metrics;
 
 pub struct V115 {
     client: Client,
     ua: String,
     library: Arc<Library>,
     urls: Redirects,
+    /// One gate per folder, so concurrent misses list it once.
+    gates: Mutex<std::collections::HashMap<i64, Arc<AsyncMutex<()>>>>,
+    /// How long a folder that came back without the file is left alone.
+    guard: u64,
 }
 
 impl V115 {
@@ -24,12 +32,15 @@ impl V115 {
         library: Arc<Library>,
         reuse_secs: u64,
         share_limit: usize,
+        guard: u64,
     ) -> Self {
         Self {
             client: Client::new(cookie),
             ua: ua.to_string(),
             library,
             urls: Redirects::new(reuse_secs, share_limit, 4096),
+            gates: Mutex::new(std::collections::HashMap::new()),
+            guard,
         }
     }
 
@@ -100,29 +111,39 @@ impl V115 {
                 return Ok(url);
             }
         }
-        let url = driver::download_url(&self.client, pickcode, Some(ua)).await?;
-        if !url.starts_with("http") {
-            return Err(format!("115 没有给出直链: {url}"));
+        match self.mint_now(key, pickcode, ua).await {
+            Ok(url) => Ok(url),
+            Err(err) => {
+                // The link failed: the file may have moved. Refresh the folder
+                // once and try the pickcode that is there now.
+                if let Some(fresher) = self.refresh_path(key).await?
+                    && fresher != pickcode
+                {
+                    metrics::add(&metrics::REFRESHES);
+                    return self.mint_now(key, &fresher, ua).await;
+                }
+                Err(err)
+            }
         }
-        self.urls.put(key, ua, "", &url);
-        Ok(url)
     }
 
-    /// A file's id and pickcode: rows first, one folder listing if a level is
-    /// missing or has aged out.
+    /// A file's id and pickcode.
+    ///
+    /// The index is the truth: a path it already knows costs a few indexed
+    /// reads and no request at all. A folder it has never listed is listed
+    /// once; a folder that says the file is not there is refreshed once, and
+    /// what that returns corrects the tree.
     pub async fn lookup(&self, path: &str) -> Result<FileId, String> {
-        if let Some(node) = self.library.find(path)? {
-            if node.is_dir {
-                return Err(format!("{path:?} 是目录，不是文件"));
-            }
-            if let Some(pickcode) = node.pickcode {
-                return Ok(FileId {
-                    id: node.cid.unwrap_or_default(),
-                    pickcode,
-                });
-            }
+        if let Some(node) = self.library.find(path)?
+            && !node.is_dir
+            && node.pickcode.is_some()
+        {
+            metrics::add(&metrics::INDEX_HITS);
+            return Ok(FileId {
+                id: node.cid.unwrap_or_default(),
+                pickcode: node.pickcode.unwrap_or_default(),
+            });
         }
-        // What an earlier run wrote down, before the tree existed.
         if let Some((id, pickcode)) = self.library.legacy(path)
             && !pickcode.is_empty()
         {
@@ -136,25 +157,24 @@ impl V115 {
         let mut parent = ROOT;
         for (index, segment) in segments.iter().enumerate() {
             let last = index + 1 == segments.len();
-            let mut node = self.library.child(parent, segment)?;
-            let stale = match &node {
-                Some(node) => !self.library.fresh(node),
-                None => true,
+            let mut node = match self.child_or_list(parent, segment).await? {
+                Some(node) => node,
+                None => return Err(format!("115 里没有 {segment:?}")),
             };
-            if stale {
-                let cid = self.library.listing_id(parent);
-                let items = driver::list_files(&self.client, &cid).await?;
-                self.library.store(parent, &items)?;
-                node = self.library.child(parent, segment)?;
+            if last && !node.is_dir && node.pickcode.is_none() {
+                // A row without a pickcode is half-known: ask the folder again.
+                node = self
+                    .refresh_child(parent, segment)
+                    .await?
+                    .ok_or_else(|| format!("115 没有给出 {path:?} 的 pickcode"))?;
             }
-            let node = node.ok_or_else(|| format!("115 里没有 {segment:?}"))?;
             if last {
                 if node.is_dir {
                     return Err(format!("{path:?} 是目录，不是文件"));
                 }
-                let pickcode = node
-                    .pickcode
-                    .ok_or_else(|| format!("115 没有给出 {path:?} 的 pickcode"))?;
+                let Some(pickcode) = node.pickcode else {
+                    return Err(format!("115 没有给出 {path:?} 的 pickcode"));
+                };
                 return Ok(FileId {
                     id: node.cid.unwrap_or_default(),
                     pickcode,
@@ -163,6 +183,90 @@ impl V115 {
             parent = node.row;
         }
         Err(format!("{path:?} 解析不到文件"))
+    }
+
+    /// The child if the folder knows it; lists the folder when it never has.
+    async fn child_or_list(&self, parent: i64, name: &str) -> Result<Option<Node>, String> {
+        if let Some(node) = self.library.child(parent, name)? {
+            return Ok(Some(node));
+        }
+        if self.library.listed(parent) {
+            // Known folder, and the entry is not in it: refresh once. What 115
+            // answers then is the new truth, and it also adds what is new.
+            return self.refresh_child(parent, name).await;
+        }
+        self.list_once(parent).await?;
+        self.library.child(parent, name)
+    }
+
+    /// List a folder again and return the child, unless that was just tried.
+    async fn refresh_child(&self, parent: i64, name: &str) -> Result<Option<Node>, String> {
+        if self.library.absent_recently(parent, self.guard) {
+            metrics::add(&metrics::ABSENT_HITS);
+            return Ok(None);
+        }
+        self.list_force(parent).await?;
+        let found = self.library.child(parent, name)?;
+        if found.is_none() {
+            self.library.mark_absent(parent);
+        }
+        Ok(found)
+    }
+
+    /// List a folder the first time it is needed.
+    async fn list_once(&self, parent: i64) -> Result<(), String> {
+        if self.library.listed(parent) {
+            metrics::add(&metrics::LISTING_HITS);
+            return Ok(());
+        }
+        self.list_force(parent).await
+    }
+
+    /// One listing per folder at a time: a player probing a cold folder opens
+    /// several requests at once and they all want the same answer.
+    async fn list_force(&self, parent: i64) -> Result<(), String> {
+        let gate = {
+            let mut gates = self.gates.lock().map_err(|_| "门闩被锁死".to_string())?;
+            gates
+                .entry(parent)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone()
+        };
+        let _held = gate.lock().await;
+        let cid = self.library.listing_id(parent);
+        metrics::add(&metrics::LISTINGS);
+        let items = driver::list_files(&self.client, &cid).await?;
+        self.library.store(parent, &cid, &items)
+    }
+
+    async fn mint_now(&self, key: &str, pickcode: &str, ua: &str) -> Result<String, String> {
+        metrics::add(&metrics::MINTS);
+        let url = driver::download_url(&self.client, pickcode, Some(ua)).await?;
+        if !url.starts_with("http") {
+            return Err(format!("115 没有给出直链: {url}"));
+        }
+        self.urls.put(key, ua, "", &url);
+        Ok(url)
+    }
+
+    /// The path changed under us (the pickcode no longer works): refresh the
+    /// folder it lives in and return the pickcode that is there now.
+    async fn refresh_path(&self, path: &str) -> Result<Option<String>, String> {
+        let mut segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        let Some(name) = segments.pop() else {
+            return Ok(None);
+        };
+        let mut parent = ROOT;
+        for segment in segments {
+            match self.library.child(parent, segment)? {
+                Some(node) => parent = node.row,
+                None => return Ok(None),
+            }
+        }
+        let refreshed = self.refresh_child(parent, name).await?;
+        Ok(refreshed
+            .filter(|node| !node.is_dir)
+            .and_then(|node| node.pickcode))
     }
 }
 
@@ -177,7 +281,7 @@ mod tests {
 
     #[test]
     fn an_http_target_needs_no_account() {
-        let client = V115::new("", "", library(), 60, 2);
+        let client = V115::new("", "", library(), 60, 2, 0);
         let target = Target {
             kind: Kind::Http,
             value: "https://ol.example.com/x.mkv".into(),
@@ -193,6 +297,7 @@ mod tests {
         library
             .store(
                 ROOT,
+                "0",
                 &[Item115 {
                     id: "c1".into(),
                     name: "媒体库".into(),
@@ -206,6 +311,7 @@ mod tests {
         library
             .store(
                 media.row,
+                "c1",
                 &[Item115 {
                     id: "f1".into(),
                     name: "片.mkv".into(),
@@ -217,7 +323,7 @@ mod tests {
             .unwrap();
 
         // No account: every level is in the index, so nothing goes to 115.
-        let client = V115::new("", "", library, 60, 2);
+        let client = V115::new("", "", library, 60, 2, 0);
         let found = client.lookup("/媒体库/片.mkv").await.unwrap();
         assert_eq!(found.pickcode, "pc1");
         assert_eq!(found.id, "f1");

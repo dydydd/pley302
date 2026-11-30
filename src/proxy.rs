@@ -315,6 +315,7 @@ async fn play(
 
     let cache_key = format!("{item}:{wanted}:{agent}:{device}");
     if let Some(url) = proxy.redirects.reuse(&cache_key, &agent, &device) {
+        crate::metrics::add(&crate::metrics::URL_HITS);
         tracing::info!("302 from cache for {item}");
         return redirect_response(&url);
     }
@@ -417,13 +418,12 @@ async fn direct(
     // sequential request does not mint a link it already has.
     let cache_key = format!("d:{path}:{agent}");
     if let Some(url) = proxy.redirects.reuse(&cache_key, &agent, "") {
+        crate::metrics::add(&crate::metrics::URL_HITS);
         return redirect_response(&url);
     }
-    let mut outcome = proxy.v115.resolve(&target, &agent, false).await;
-    if outcome.is_err() {
-        outcome = proxy.v115.resolve(&target, &agent, true).await;
-    }
-    match outcome {
+    // `resolve` refreshes the index itself when a link turns out stale, so a
+    // failure here is final: asking a second time would only list again.
+    match proxy.v115.resolve(&target, &agent, false).await {
         Ok(url) if relay.is_some() => relay_bytes(proxy, &url, headers).await,
         Ok(url) => {
             proxy.redirects.put(&cache_key, &agent, "", &url);

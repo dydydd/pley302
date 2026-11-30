@@ -10,6 +10,7 @@ pub mod config;
 pub mod emby;
 pub mod library;
 pub mod mapping;
+pub mod metrics;
 pub mod proxy;
 pub mod resolver;
 pub mod v115;

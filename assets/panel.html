@@ -266,7 +266,8 @@
           <div class="grid cols-2">
             <label class="field"><span>直链复用窗口（秒）</span><input id="url_reuse_seconds" type="number" min="0"><div class="hint">这段时间内同一个文件复用刚换到的直链。</div></label>
             <label class="field"><span>同一链接共享次数</span><input id="url_share_limit" type="number" min="1"><div class="hint">115 对同一文件的并发开流很敏感，突发请求超过就换新链。</div></label>
-            <label class="field"><span>文件 id 缓存（秒）</span><input id="file_id_ttl" type="number" min="60"><div class="hint">115 路径 → 文件 id，省掉每次 0.6 秒的目录遍历。</div></label>
+            <label class="field"><span>索引过期（秒，0 = 永不过期）</span><input id="file_id_ttl" type="number" min="0"><div class="hint">默认 0：索引一直用，坏路径才重新列一次目录。</div></label>
+            <label class="field"><span>坏路径重列的最短间隔（秒）</span><input id="relist_guard_seconds" type="number" min="0"><div class="hint">同一个目录刚列过又没有这个文件，这段时间内不再重复问 115。</div></label>
             <label class="field"><span>直链缓存（秒）</span><input id="redirect_cache_ttl" type="number" min="0"><div class="hint">清单里显示的 302 记录保留多久。</div></label>
             <label class="field"><span>播放信息缓存（秒）</span><input id="mediasources_cache_ttl" type="number" min="0"><div class="hint">PlaybackInfo 结果缓存，减少对上游的请求。</div></label>
             <label class="field"><span>文件 id 落盘（留空不落盘）</span><input id="file_id_cache_file" type="text"><div class="hint">重启后不用重新走目录。</div></label>
@@ -477,7 +478,7 @@ function renderServers() {
 function renderSettings() {
   const s = (state.settings && state.settings.server) || {};
   const p = (state.settings && state.settings.p115) || {};
-  for (const key of ["url_reuse_seconds", "url_share_limit", "file_id_ttl", "redirect_cache_ttl", "mediasources_cache_ttl", "file_id_cache_file"]) {
+  for (const key of ["url_reuse_seconds", "url_share_limit", "file_id_ttl", "relist_guard_seconds", "redirect_cache_ttl", "mediasources_cache_ttl", "file_id_cache_file"]) {
     if (el(key)) el(key).value = s[key] ?? "";
   }
   for (const key of ["prefetch", "verify_redirect", "rewrite_cors_js"]) {
@@ -552,7 +553,8 @@ async function saveSettings() {
     server: {
       url_reuse_seconds: Number(el("url_reuse_seconds").value || 0),
       url_share_limit: Number(el("url_share_limit").value || 1),
-      file_id_ttl: Number(el("file_id_ttl").value || 3600),
+      file_id_ttl: Number(el("file_id_ttl").value || 0),
+      relist_guard_seconds: Number(el("relist_guard_seconds").value || 0),
       redirect_cache_ttl: Number(el("redirect_cache_ttl").value || 0),
       mediasources_cache_ttl: Number(el("mediasources_cache_ttl").value || 0),
       file_id_cache_file: el("file_id_cache_file").value.trim(),

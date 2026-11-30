@@ -7,7 +7,8 @@ server:
   # 面板的令牌；为空时任何能连上管理端口的人都能改配置
   admin_token: "change-me"
   redirect_cache_ttl: 900        # 直链缓存多久（秒）
-  file_id_ttl: 3600              # 115 路径 -> 文件 id 缓存多久
+  file_id_ttl: 0                 # 索引多久过期；0 = 永不过期，坏路径才重建
+  relist_guard_seconds: 30       # 同一目录刚查过又没找到，这段时间内不再问
   # 115 目录树的 SQLite 数据库；旧版的 file_ids.json 会在首次打开时导入
   file_id_cache_file: /data/library.sqlite3
   url_reuse_seconds: 60          # 刚换到的直链在这段时间内复用

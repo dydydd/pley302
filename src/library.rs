@@ -22,6 +22,7 @@ pub struct FileId {
 #[derive(Debug, Clone)]
 pub struct Node {
     pub row: i64,
+    pub parent: i64,
     pub name: String,
     pub is_dir: bool,
     /// 115's id: a directory's cid, or a file's fid.
@@ -34,6 +35,7 @@ pub struct Node {
 pub struct Stats {
     pub directories: i64,
     pub files: i64,
+    pub listings: i64,
     pub legacy: i64,
 }
 
@@ -95,6 +97,15 @@ impl Library {
              );
              CREATE UNIQUE INDEX IF NOT EXISTS nodes_key ON nodes(parent, name);
              CREATE INDEX IF NOT EXISTS nodes_cid ON nodes(cid);
+             CREATE TABLE IF NOT EXISTS listings (
+                 row INTEGER PRIMARY KEY,
+                 cid TEXT NOT NULL,
+                 listed_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS absent (
+                 row INTEGER PRIMARY KEY,
+                 seen_at INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS flat (
                  path TEXT PRIMARY KEY,
                  cid TEXT,
@@ -150,8 +161,73 @@ impl Library {
         self.ttl
     }
 
-    pub fn fresh(&self, node: &Node) -> bool {
-        node.seen_at > 0 && now_epoch().saturating_sub(node.seen_at) < self.ttl
+    /// Has this folder ever been listed? The index is trusted from then on; a
+    /// path that turns out wrong is refreshed by asking again, not by a clock.
+    pub fn listed(&self, row: i64) -> bool {
+        let Ok(conn) = self.lock() else { return false };
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM listings WHERE row = ?",
+                params![row],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        count > 0
+    }
+
+    /// A folder we just refreshed and still did not find the file in: keep the
+    /// next attempt from listing it again for `guard` seconds.
+    pub fn absent_recently(&self, row: i64, guard: u64) -> bool {
+        if guard == 0 {
+            return false;
+        }
+        let Ok(conn) = self.lock() else { return false };
+        let seen_at: i64 = conn
+            .query_row(
+                "SELECT seen_at FROM absent WHERE row = ?",
+                params![row],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        seen_at > 0 && now_epoch().saturating_sub(seen_at as u64) < guard
+    }
+
+    pub fn mark_absent(&self, row: i64) {
+        if let Ok(conn) = self.lock() {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO absent (row, seen_at) VALUES (?, ?)",
+                params![row, now_epoch() as i64],
+            );
+        }
+    }
+
+    pub fn mark_present(&self, row: i64) {
+        if let Ok(conn) = self.lock() {
+            let _ = conn.execute("DELETE FROM absent WHERE row = ?", params![row]);
+        }
+    }
+
+    /// Forget what is known about a path, so the next attempt lists its folder.
+    pub fn forget(&self, path: &str) {
+        // Resolved first: `child` takes the same lock.
+        let mut parent = ROOT;
+        let mut segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        let Some(name) = segments.pop() else { return };
+        for segment in segments {
+            match self.child(parent, segment) {
+                Ok(Some(node)) => parent = node.row,
+                _ => return,
+            }
+        }
+        let row = self.child(parent, name).ok().flatten().map(|node| node.row);
+        let Ok(conn) = self.lock() else { return };
+        let _ = conn.execute("DELETE FROM flat WHERE path = ?", params![path]);
+        if let Some(row) = row {
+            let _ = conn.execute("DELETE FROM nodes WHERE row = ?", params![row]);
+            let _ = conn.execute("DELETE FROM listings WHERE row = ?", params![row]);
+            let _ = conn.execute("DELETE FROM absent WHERE row = ?", params![row]);
+        }
+        let _ = conn.execute("DELETE FROM listings WHERE row = ?", params![parent]);
     }
 
     pub fn child(&self, parent: i64, name: &str) -> Result<Option<Node>, String> {
@@ -168,6 +244,7 @@ impl Library {
         if let Some(row) = rows.next().map_err(|err| err.to_string())? {
             return Ok(Some(Node {
                 row: row.get(0).map_err(|e| e.to_string())?,
+                parent,
                 name: row.get(1).map_err(|e| e.to_string())?,
                 is_dir: row.get::<_, i64>(2).map_err(|e| e.to_string())? != 0,
                 cid: row.get(3).ok(),
@@ -196,7 +273,12 @@ impl Library {
     }
 
     /// Replace a folder's children with what 115 just answered.
-    pub fn store(&self, parent: i64, items: &[driver115::driver::Item115]) -> Result<(), String> {
+    pub fn store(
+        &self,
+        parent: i64,
+        cid: &str,
+        items: &[driver115::driver::Item115],
+    ) -> Result<(), String> {
         let conn = self.lock()?;
         let seen = now_epoch() as i64;
         let transaction = conn
@@ -225,20 +307,51 @@ impl Library {
                 )
                 .map_err(|err| format!("写入 {}: {err}", item.name))?;
         }
+        // Whatever 115 no longer lists is gone from the tree as well, so a
+        // refresh corrects the index instead of only adding to it.
+        transaction
+            .execute(
+                "CREATE TEMP TABLE IF NOT EXISTS seen (name TEXT PRIMARY KEY)",
+                [],
+            )
+            .ok();
+        transaction.execute("DELETE FROM seen", []).ok();
+        for item in items {
+            let _ = transaction.execute(
+                "INSERT OR IGNORE INTO seen (name) VALUES (?)",
+                params![item.name],
+            );
+        }
+        transaction
+            .execute(
+                "DELETE FROM nodes WHERE parent = ? AND name NOT IN (SELECT name FROM seen)",
+                params![parent],
+            )
+            .map_err(|err| format!("清掉 {parent} 下已不存在的条目: {err}"))?;
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO listings (row, cid, listed_at) VALUES (?, ?, ?)",
+                params![parent, cid, seen],
+            )
+            .map_err(|err| format!("记下列目录 {cid}: {err}"))?;
+        transaction
+            .execute("DELETE FROM absent WHERE row = ?", params![parent])
+            .ok();
         transaction.commit().map_err(|err| err.to_string())
     }
 
-    /// Walk the rows; every level must be present and fresh.
+    /// Walk the rows. The index is trusted once written; a path that turns out
+    /// wrong is refreshed by asking again, not by waiting for a clock.
     pub fn find(&self, path: &str) -> Result<Option<Node>, String> {
         let mut parent = ROOT;
         let mut found: Option<Node> = None;
         for segment in path.split('/').filter(|part| !part.is_empty()) {
             match self.child(parent, segment)? {
-                Some(node) if self.fresh(&node) => {
+                Some(node) => {
                     parent = node.row;
                     found = Some(node);
                 }
-                _ => return Ok(None),
+                None => return Ok(None),
             }
         }
         Ok(found)
@@ -260,7 +373,7 @@ impl Library {
                 ))
             })
             .ok()?;
-        if now_epoch().saturating_sub(saved_at.max(0) as u64) >= self.ttl {
+        if self.ttl > 0 && now_epoch().saturating_sub(saved_at.max(0) as u64) >= self.ttl {
             return None;
         }
         Some((cid, pickcode))
@@ -289,12 +402,16 @@ impl Library {
                 r.get(0)
             })
             .unwrap_or(0);
+        let listings: i64 = conn
+            .query_row("SELECT COUNT(*) FROM listings", [], |r| r.get(0))
+            .unwrap_or(0);
         let legacy: i64 = conn
             .query_row("SELECT COUNT(*) FROM flat", [], |r| r.get(0))
             .unwrap_or(0);
         Stats {
             directories,
             files,
+            listings,
             legacy,
         }
     }
@@ -321,6 +438,7 @@ mod tests {
         library
             .store(
                 ROOT,
+                "0",
                 &[
                     item("媒体库", "c1", true, None),
                     item("其它", "c9", true, None),
@@ -329,11 +447,11 @@ mod tests {
             .unwrap();
         let media = library.child(ROOT, "媒体库").unwrap().unwrap();
         library
-            .store(media.row, &[item("电影", "c2", true, None)])
+            .store(media.row, "c1", &[item("电影", "c2", true, None)])
             .unwrap();
         let films = library.child(media.row, "电影").unwrap().unwrap();
         library
-            .store(films.row, &[item("片.mkv", "f1", false, Some("pc1"))])
+            .store(films.row, "c2", &[item("片.mkv", "f1", false, Some("pc1"))])
             .unwrap();
 
         let found = library.find("/媒体库/电影/片.mkv").unwrap().unwrap();
@@ -351,7 +469,7 @@ mod tests {
     fn listing_ids_come_from_the_row() {
         let library = Library::memory(3600).unwrap();
         library
-            .store(ROOT, &[item("电影", "c2", true, None)])
+            .store(ROOT, "0", &[item("电影", "c2", true, None)])
             .unwrap();
         let films = library.child(ROOT, "电影").unwrap().unwrap();
         assert_eq!(library.listing_id(films.row), "c2");
@@ -362,10 +480,10 @@ mod tests {
     fn storing_twice_updates_in_place() {
         let library = Library::memory(3600).unwrap();
         library
-            .store(ROOT, &[item("片.mkv", "f1", false, Some("old"))])
+            .store(ROOT, "0", &[item("片.mkv", "f1", false, Some("old"))])
             .unwrap();
         library
-            .store(ROOT, &[item("片.mkv", "f1", false, Some("new"))])
+            .store(ROOT, "0", &[item("片.mkv", "f1", false, Some("new"))])
             .unwrap();
         let found = library.find("/片.mkv").unwrap().unwrap();
         assert_eq!(found.pickcode.as_deref(), Some("new"));
@@ -398,16 +516,67 @@ mod tests {
     }
 
     #[test]
-    fn an_aged_row_is_not_trusted() {
-        let library = Library::memory(60).unwrap();
+    fn the_index_does_not_age() {
+        let library = Library::memory(3600).unwrap();
         library
-            .store(ROOT, &[item("片.mkv", "f1", false, Some("pc"))])
+            .store(ROOT, "0", &[item("片.mkv", "f1", false, Some("pc"))])
             .unwrap();
         {
             let conn = library.lock().unwrap();
             conn.execute("UPDATE nodes SET seen_at = 1 WHERE name = '片.mkv'", [])
                 .unwrap();
+            conn.execute("UPDATE listings SET listed_at = 1", [])
+                .unwrap();
         }
-        assert!(library.find("/片.mkv").unwrap().is_none());
+        // No clock decides anything: rows stay until a refresh replaces them.
+        assert!(library.find("/片.mkv").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_refresh_drops_what_115_no_longer_lists() {
+        let library = Library::memory(0).unwrap();
+        library
+            .store(
+                ROOT,
+                "0",
+                &[
+                    item("片.mkv", "f1", false, Some("pc1")),
+                    item("旧.mkv", "f2", false, Some("pc2")),
+                ],
+            )
+            .unwrap();
+        assert!(library.child(ROOT, "旧.mkv").unwrap().is_some());
+        library
+            .store(ROOT, "0", &[item("片.mkv", "f1", false, Some("pc1"))])
+            .unwrap();
+        assert!(library.child(ROOT, "旧.mkv").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_folder_that_came_back_empty_is_left_alone_for_a_while() {
+        let library = Library::memory(0).unwrap();
+        assert!(!library.absent_recently(ROOT, 30));
+        library.mark_absent(ROOT);
+        assert!(library.absent_recently(ROOT, 30));
+        assert!(!library.absent_recently(ROOT, 0), "0 表示不留缓冲");
+        library.mark_present(ROOT);
+        assert!(!library.absent_recently(ROOT, 30));
+    }
+
+    #[test]
+    fn forgetting_drops_the_row() {
+        let library = Library::memory(0).unwrap();
+        library
+            .store(ROOT, "0", &[item("电影", "c1", true, None)])
+            .unwrap();
+        let films = library.child(ROOT, "电影").unwrap().unwrap();
+        library
+            .store(films.row, "c1", &[item("片.mkv", "f1", false, Some("pc"))])
+            .unwrap();
+        assert!(library.child(films.row, "片.mkv").unwrap().is_some());
+        library.forget("/电影/片.mkv");
+        assert!(library.child(films.row, "片.mkv").unwrap().is_none());
+        // The folder itself must be listed again, so the row comes back.
+        assert!(!library.listed(films.row));
     }
 }
