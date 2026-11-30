@@ -413,15 +413,22 @@ async fn direct(
     if target.kind == crate::mapping::Kind::Local {
         return local_file(&target.value, headers).await;
     }
-    // A link minted for this path a moment ago is fine to hand out again; only
-    // mint a new one when there is none or it turns out to be stale.
+    // The same cache the play route uses, so the panel lists these too and a
+    // sequential request does not mint a link it already has.
+    let cache_key = format!("d:{path}:{agent}");
+    if let Some(url) = proxy.redirects.reuse(&cache_key, &agent, "") {
+        return redirect_response(&url);
+    }
     let mut outcome = proxy.v115.resolve(&target, &agent, false).await;
     if outcome.is_err() {
         outcome = proxy.v115.resolve(&target, &agent, true).await;
     }
     match outcome {
         Ok(url) if relay.is_some() => relay_bytes(proxy, &url, headers).await,
-        Ok(url) => redirect_response(&url),
+        Ok(url) => {
+            proxy.redirects.put(&cache_key, &agent, "", &url);
+            redirect_response(&url)
+        }
         Err(message) => {
             tracing::warn!("/d/{path} failed: {message}");
             error(StatusCode::BAD_GATEWAY, &message)

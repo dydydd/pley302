@@ -2,8 +2,6 @@
 //! URL. Listing, path lookup and the sealed `downurl` call all live in the
 //! crate; what stays here is caching and the per-player rules.
 
-use std::sync::Mutex;
-
 use driver115::{Client, driver};
 use serde_json::{Value, json};
 
@@ -15,7 +13,6 @@ pub struct V115 {
     ua: String,
     ids: IdCache,
     urls: Redirects,
-    dirs: Mutex<Vec<(String, std::time::Instant)>>,
 }
 
 fn now_epoch() -> u64 {
@@ -32,16 +29,12 @@ impl V115 {
             ua: ua.to_string(),
             ids,
             urls: Redirects::new(reuse_secs, share_limit, 4096),
-            dirs: Mutex::new(Vec::new()),
         }
     }
 
     pub fn clear(&self) {
         self.ids.clear();
         self.urls.clear();
-        if let Ok(mut dirs) = self.dirs.lock() {
-            dirs.clear();
-        }
     }
 
     /// Ask 115 who this cookie is: the root listing is the cheapest check.
