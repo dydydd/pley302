@@ -1,4 +1,4 @@
-.venv/
-__pycache__/
-*.pyc
-config.yaml
+target
+*.log
+file_ids.json
+/data

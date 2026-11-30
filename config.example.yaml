@@ -1,37 +1,37 @@
-# Point this at an Emby-compatible server (Emby, Jellyfin, Pley) and give it the
-# 115 account the library lives in.
+# pley302 的配置。改完保存后，管里面板会写回同一份文件；
+# 旧版（Python）的配置也能直接读——不认识的字段会被忽略。
+
 server:
   host: 0.0.0.0
-  admin_port: 15896          # admin panel and cache API
-  admin_token: ""            # optional; when set, send "Authorization: Bearer <token>"
-  redirect_cache_ttl: 900    # seconds a resolved 302 is reused (115 URLs expire)
-  mediasources_cache_ttl: 3600
-  rewrite_cors_js: true      # patch Emby's basehtmlplayer.js for remote direct play
-  forward_client_ua: true    # ask 115 for a URL that accepts the player's User-Agent
-  log_level: INFO
+  admin_port: 15896
+  # 面板的令牌；为空时任何能连上管理端口的人都能改配置
+  admin_token: "change-me"
+  redirect_cache_ttl: 900        # 直链缓存多久（秒）
+  file_id_ttl: 3600              # 115 路径 -> 文件 id 缓存多久
+  file_id_cache_file: /data/file_ids.json
+  url_reuse_seconds: 60          # 刚换到的直链在这段时间内复用
+  url_share_limit: 2             # 同一文件在突发里的共享次数，115 对并发开流敏感
+  mediasources_cache_ttl: 3600   # PlaybackInfo 结果缓存
+  rewrite_cors_js: true          # 修补网页播放器的 crossorigin
+  verify_redirect: false         # 回 302 前先 HEAD 一下直链
+  prefetch: true                 # 拿到 PlaybackInfo 后预热直链
+  log_level: info
 
 p115:
-  cookie: "UID=...; CID=...; SEID=...; KID=..."
-  # 115 binds a download URL to the User-Agent that asked for it, so this is the
-  # UA used for API calls; the player's own UA is passed through per request.
+  # 浏览器里登录 115 后从开发者工具里取，整段贴进来
+  cookie: ""
+  # 换直链时用的 UA；播放器自己的 UA 会逐请求透传
   user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-  api: web                   # web | app
-  timeout: 20
+  api: web
 
 emby_servers:
-  - name: emby
-    host: http://127.0.0.1:8096      # the Emby-compatible server
-    public_address: ""               # 公网地址，留空则用请求的 Host
-    proxy_port: 8098                 # 反代端口：客户端连这个端口
+  - name: pley
+    host: http://127.0.0.1:7539     # 上游 Emby/Pley 的地址
+    proxy_port: 8096                # 客户端连这个端口
+    public_address: ""              # 反代后的公网地址，留空则用请求头推断
     switch: true
-    # Path replacement, one `a => b` per line: left is the path the server
-    # reports, right is the 115 path (or an OpenList link, or pickcode:xxxx).
-    filepath_mapping: |
-      /CloudNAS/CloudDrive/115open/Media => /Media
-      /mnt/alist/115 => https://openlist.example.com/d/115open
-    # Local paths: served as bytes by this service
-    local_filepath: |
-      /mnt/local
-    # Ignored paths: passed to the server untouched
-    direct_path: |
-      /mnt/ignore
+    # 一行一个 a => b，最长前缀优先；b 可以是 115 路径、pickcode:xxx 或 https 地址
+    filepath_mapping: /CloudNAS/CloudDrive/115open(dy) => /
+    local_filepath: ""              # 这些前缀由本服务发字节
+    direct_path: ""                 # 这些前缀直接交给上游
+    library_roots: /media           # 扫这里的 .strm，按文件名还原路径

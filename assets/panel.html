@@ -1,11 +1,4 @@
-"""The admin page: a small console for servers, the 115 account and the cache.
-
-Self-contained on purpose — one HTML document, inline CSS and JavaScript, no
-build step and no asset fetched from anywhere else, so the page works on a
-server that can only be reached from inside the network.
-"""
-
-INDEX_HTML = r"""<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -666,4 +659,3 @@ setInterval(() => { if (!el("shell").hidden) loadCache().catch(() => {}); }, 150
 </script>
 </body>
 </html>
-"""

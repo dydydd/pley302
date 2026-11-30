@@ -1,0 +1,18 @@
+[Unit]
+Description=pley302 - 302 redirects for an Emby library stored in 115
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/pley302
+Environment=PLEY302_CONFIG=/opt/pley302/config.yaml
+Environment=RUST_LOG=info
+ExecStart=/opt/pley302/pley302
+Restart=always
+RestartSec=3
+# The config holds the 115 cookie: keep it off other accounts.
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

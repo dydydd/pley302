@@ -1,0 +1,12 @@
+services:
+  pley302:
+    build: .
+    image: pley302:latest
+    restart: unless-stopped
+    ports:
+      - "8096:8096"
+      - "15896:15896"
+    volumes:
+      - ./data:/data
+      # 扫 .strm 用的媒体目录，只读就够
+      - ./media:/media:ro

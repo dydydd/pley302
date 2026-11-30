@@ -1,12 +1,16 @@
-FROM python:3.12-slim
+# syntax=docker/dockerfile:1
+FROM rust:1-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY assets ./assets
+RUN cargo build --release && strip target/release/pley302
 
-WORKDIR /app
-COPY pyproject.toml requirements.txt ./
-COPY pley302 ./pley302
-RUN pip install --no-cache-dir -r requirements.txt
-
-ENV PLEY302_CONFIG=/app/config.yaml
-VOLUME ["/app/config"]
-EXPOSE 15896 8098
-
-CMD ["python", "-m", "pley302"]
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/pley302 /usr/local/bin/pley302
+WORKDIR /data
+ENV PLEY302_CONFIG=/data/config.yaml
+EXPOSE 8096 15896
+ENTRYPOINT ["pley302"]

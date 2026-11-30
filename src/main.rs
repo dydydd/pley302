@@ -1,0 +1,63 @@
+//! pley302: 302 redirects for a media library kept in 115.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use pley302::admin;
+use pley302::config::Config;
+
+fn config_path() -> PathBuf {
+    if let Some(path) = std::env::args().nth(1) {
+        return PathBuf::from(path);
+    }
+    if let Ok(path) = std::env::var("PLEY302_CONFIG") {
+        return PathBuf::from(path);
+    }
+    PathBuf::from("config.yaml")
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let path = config_path();
+    let config = match Config::load(&path) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("读取配置失败: {err}");
+            std::process::exit(1);
+        }
+    };
+    let host = config.server.host.clone();
+    let admin_port = config.server.admin_port;
+
+    let runtime: Arc<admin::Runtime> = admin::Runtime::new(path.clone(), config);
+    if let Err(err) = runtime.start().await {
+        eprintln!("启动失败: {err}");
+        std::process::exit(1);
+    }
+
+    let address = format!("{host}:{admin_port}");
+    let listener = match tokio::net::TcpListener::bind(&address).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("管理面板 {address} 监听失败: {err}");
+            std::process::exit(1);
+        }
+    };
+    tracing::info!("admin panel on {address}");
+    let app = admin::app(runtime.clone());
+    if let Err(err) = axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+    {
+        eprintln!("管理面板退出: {err}");
+    }
+}

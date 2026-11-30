@@ -1,0 +1,34 @@
+[package]
+name = "pley302"
+version = "2.0.0"
+edition = "2024"
+description = "302 redirects for an Emby-compatible library kept in 115, with an admin panel"
+license = "AGPL-3.0-only"
+repository = "https://github.com/dydydd/pley302"
+readme = "README.md"
+keywords = ["115", "emby", "302", "streaming"]
+categories = ["web-programming::http-server"]
+
+[dependencies]
+axum = "0.8.9"
+base64 = "0.23.1"
+driver115 = { git = "https://github.com/dydydd/driver115", rev = "a4cf9b7d324a7894bea879ee3a03e3e84331a4e4" }
+num-bigint = "0.5.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde_yaml = "0.9.34"
+thiserror = "2.0.21"
+tower = "0.5"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+urlencoding = "2.1.3"
+url = "2.5.9"
+tokio-util = { version = "0.7.20", features = ["io"] }
+bytes = "1.12.2"
+regex = "1.13.2"
+async-trait = "0.1.92"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
