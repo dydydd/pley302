@@ -5,10 +5,19 @@
 //! however many of its files are played. A library of a hundred thousand files
 //! is a few megabytes, and the whole thing is one file on disk.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use diesel::connection::SimpleConnection;
+use diesel::prelude::*;
+use diesel::upsert::excluded;
+use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+use libsqlite3_sys as _;
+
+use crate::schema::{absent, flat, listings, nodes, pley_usernames, rapid_copies};
+
+const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 pub const ROOT: i64 = 0;
 
@@ -19,7 +28,8 @@ pub struct FileId {
     pub pickcode: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Queryable, Selectable)]
+#[diesel(table_name = nodes)]
 pub struct Node {
     pub row: i64,
     pub parent: i64,
@@ -28,7 +38,7 @@ pub struct Node {
     /// 115's id: a directory's cid, or a file's fid.
     pub cid: Option<String>,
     pub pickcode: Option<String>,
-    pub seen_at: u64,
+    pub seen_at: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,7 +50,7 @@ pub struct Stats {
 }
 
 pub struct Library {
-    conn: Mutex<Connection>,
+    conn: Mutex<SqliteConnection>,
     path: Option<PathBuf>,
     ttl: u64,
 }
@@ -57,7 +67,8 @@ impl Library {
         if let Some(directory) = path.parent() {
             let _ = std::fs::create_dir_all(directory);
         }
-        let conn = Connection::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let conn = SqliteConnection::establish(&path.to_string_lossy())
+            .map_err(|err| format!("{}: {err}", path.display()))?;
         let library = Self {
             conn: Mutex::new(conn),
             path: Some(path.to_path_buf()),
@@ -70,7 +81,7 @@ impl Library {
 
     /// A throwaway index, for checks that never touch the account.
     pub fn memory(ttl: u64) -> Result<Self, String> {
-        let conn = Connection::open_in_memory().map_err(|err| err.to_string())?;
+        let conn = SqliteConnection::establish(":memory:").map_err(|err| err.to_string())?;
         let library = Self {
             conn: Mutex::new(conn),
             path: None,
@@ -81,74 +92,23 @@ impl Library {
     }
 
     fn prepare(&self) -> Result<(), String> {
-        let conn = self.lock()?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS nodes (
-                 row INTEGER PRIMARY KEY,
-                 parent INTEGER NOT NULL,
-                 name TEXT NOT NULL,
-                 is_dir INTEGER NOT NULL,
-                 cid TEXT,
-                 pickcode TEXT,
-                 size INTEGER,
-                 seen_at INTEGER NOT NULL
-             );
-             CREATE UNIQUE INDEX IF NOT EXISTS nodes_key ON nodes(parent, name);
-             CREATE INDEX IF NOT EXISTS nodes_cid ON nodes(cid);
-             CREATE TABLE IF NOT EXISTS listings (
-                 row INTEGER PRIMARY KEY,
-                 cid TEXT NOT NULL,
-                 listed_at INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS absent (
-                 row INTEGER PRIMARY KEY,
-                 seen_at INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS flat (
-                 path TEXT PRIMARY KEY,
-                 cid TEXT,
-                 pickcode TEXT,
-                 saved_at INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS rapid_copies (
-                 scope TEXT NOT NULL,
-                 source_pickcode TEXT NOT NULL,
-                 destination_pickcode TEXT NOT NULL,
-                 PRIMARY KEY (scope, source_pickcode)
-             );
-             CREATE TABLE IF NOT EXISTS pley_usernames (
-                 server TEXT NOT NULL,
-                 user_id TEXT NOT NULL,
-                 username TEXT NOT NULL,
-                 PRIMARY KEY (server, user_id)
-             );",
-        )
-        .map_err(|err| format!("建表失败: {err}"))?;
-        conn.execute(
-            "INSERT OR IGNORE INTO nodes (row, parent, name, is_dir, cid, seen_at)
-             VALUES (0, 0, '', 1, '0', 0)",
-            [],
-        )
-        .map_err(|err| format!("根节点: {err}"))?;
+        let mut conn = self.lock()?;
+        conn.batch_execute(include_str!("../migrations/connection.sql"))
+            .map_err(|e| e.to_string())?;
+        conn.run_pending_migrations(MIGRATIONS)
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, SqliteConnection>, String> {
         self.conn.lock().map_err(|_| "索引库被锁死".to_string())
     }
 
-    /// The old `file_ids.json` next to the database, imported once.
     fn import_legacy_json(&self) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let legacy = path.with_extension("json");
-        if !legacy.is_file() {
-            return Ok(());
-        }
-        let Ok(text) = std::fs::read_to_string(&legacy) else {
+        let Ok(text) = std::fs::read_to_string(path.with_extension("json")) else {
             return Ok(());
         };
         let Ok(map) =
@@ -156,200 +116,180 @@ impl Library {
         else {
             return Ok(());
         };
-        let conn = self.lock()?;
-        for (path, entry) in map {
-            let cid = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let pickcode = entry.get("pickcode").and_then(|v| v.as_str()).unwrap_or("");
-            let saved_at = entry.get("saved_at").and_then(|v| v.as_u64()).unwrap_or(0) as i64;
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO flat (path, cid, pickcode, saved_at) VALUES (?, ?, ?, ?)",
-                params![path, cid, pickcode, saved_at],
-            );
-        }
-        Ok(())
+        let mut conn = self.lock()?;
+        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            for (path, entry) in map {
+                diesel::replace_into(flat::table)
+                    .values((
+                        flat::path.eq(path),
+                        flat::cid.eq(entry["id"].as_str().unwrap_or("")),
+                        flat::pickcode.eq(entry["pickcode"].as_str().unwrap_or("")),
+                        flat::saved_at.eq(entry["saved_at"].as_i64().unwrap_or(0)),
+                    ))
+                    .execute(conn)?;
+            }
+            Ok(())
+        })
+        .map_err(|err| err.to_string())
     }
 
     pub fn ttl(&self) -> u64 {
         self.ttl
     }
 
-    /// Has this folder ever been listed? The index is trusted from then on; a
-    /// path that turns out wrong is refreshed by asking again, not by a clock.
     pub fn listed(&self, row: i64) -> bool {
-        let Ok(conn) = self.lock() else { return false };
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM listings WHERE row = ?",
-                params![row],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        count > 0
+        self.lock().ok().is_some_and(|mut conn| {
+            listings::table
+                .find(row)
+                .select(listings::row)
+                .first::<i64>(&mut *conn)
+                .is_ok()
+        })
     }
 
-    /// A folder we just refreshed and still did not find the file in: keep the
-    /// next attempt from listing it again for `guard` seconds.
     pub fn absent_recently(&self, row: i64, guard: u64) -> bool {
-        if guard == 0 {
-            return false;
-        }
-        let Ok(conn) = self.lock() else { return false };
-        let seen_at: i64 = conn
-            .query_row(
-                "SELECT seen_at FROM absent WHERE row = ?",
-                params![row],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        seen_at > 0 && now_epoch().saturating_sub(seen_at as u64) < guard
+        guard > 0
+            && self.lock().ok().is_some_and(|mut conn| {
+                absent::table
+                    .find(row)
+                    .select(absent::seen_at)
+                    .first::<i64>(&mut *conn)
+                    .is_ok_and(|seen| seen > 0 && now_epoch().saturating_sub(seen as u64) < guard)
+            })
     }
 
     pub fn mark_absent(&self, row: i64) {
-        if let Ok(conn) = self.lock() {
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO absent (row, seen_at) VALUES (?, ?)",
-                params![row, now_epoch() as i64],
-            );
+        if let Ok(mut conn) = self.lock() {
+            let _ = diesel::replace_into(absent::table)
+                .values((absent::row.eq(row), absent::seen_at.eq(now_epoch() as i64)))
+                .execute(&mut *conn);
         }
     }
 
     pub fn mark_present(&self, row: i64) {
-        if let Ok(conn) = self.lock() {
-            let _ = conn.execute("DELETE FROM absent WHERE row = ?", params![row]);
+        if let Ok(mut conn) = self.lock() {
+            let _ = diesel::delete(absent::table.find(row)).execute(&mut *conn);
         }
     }
 
-    /// Forget what is known about a path, so the next attempt lists its folder.
     pub fn forget(&self, path: &str) {
-        // Resolved first: `child` takes the same lock.
-        let mut parent = ROOT;
-        let mut segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-        let Some(name) = segments.pop() else { return };
-        for segment in segments {
-            match self.child(parent, segment) {
-                Ok(Some(node)) => parent = node.row,
-                _ => return,
-            }
-        }
+        let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = if directory.is_empty() {
+            ROOT
+        } else {
+            let Ok(Some(parent)) = self.find(directory) else {
+                return;
+            };
+            parent.row
+        };
         let row = self.child(parent, name).ok().flatten().map(|node| node.row);
-        let Ok(conn) = self.lock() else { return };
-        let _ = conn.execute("DELETE FROM flat WHERE path = ?", params![path]);
-        if let Some(row) = row {
-            let _ = conn.execute("DELETE FROM nodes WHERE row = ?", params![row]);
-            let _ = conn.execute("DELETE FROM listings WHERE row = ?", params![row]);
-            let _ = conn.execute("DELETE FROM absent WHERE row = ?", params![row]);
-        }
-        let _ = conn.execute("DELETE FROM listings WHERE row = ?", params![parent]);
+        let Ok(mut conn) = self.lock() else { return };
+        let _ = conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            diesel::delete(flat::table.find(path)).execute(conn)?;
+            if let Some(row) = row {
+                Self::delete_children(conn, vec![row])?;
+            }
+            diesel::delete(listings::table.find(parent)).execute(conn)?;
+            Ok(())
+        });
     }
 
     pub fn child(&self, parent: i64, name: &str) -> Result<Option<Node>, String> {
-        let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT row, name, is_dir, cid, pickcode, seen_at FROM nodes
-                 WHERE parent = ? AND name = ?",
-            )
-            .map_err(|err| err.to_string())?;
-        let mut rows = statement
-            .query(params![parent, name])
-            .map_err(|err| err.to_string())?;
-        if let Some(row) = rows.next().map_err(|err| err.to_string())? {
-            return Ok(Some(Node {
-                row: row.get(0).map_err(|e| e.to_string())?,
-                parent,
-                name: row.get(1).map_err(|e| e.to_string())?,
-                is_dir: row.get::<_, i64>(2).map_err(|e| e.to_string())? != 0,
-                cid: row.get(3).ok(),
-                pickcode: row.get(4).ok(),
-                seen_at: row.get::<_, i64>(5).map_err(|e| e.to_string())? as u64,
-            }));
-        }
-        Ok(None)
+        let mut conn = self.lock()?;
+        nodes::table
+            .filter(nodes::parent.eq(parent).and(nodes::name.eq(name)))
+            .select(Node::as_select())
+            .first(&mut *conn)
+            .optional()
+            .map_err(|e| e.to_string())
     }
 
-    /// The 115 id to list for this row (`"0"` at the root).
     pub fn listing_id(&self, row: i64) -> String {
-        let Ok(conn) = self.lock() else {
-            return "0".into();
-        };
-        let cid = conn
-            .prepare_cached("SELECT cid FROM nodes WHERE row = ?")
+        self.lock()
             .ok()
-            .and_then(|mut statement| {
-                statement
-                    .query_row(params![row], |r| r.get::<_, String>(0))
+            .and_then(|mut conn| {
+                nodes::table
+                    .find(row)
+                    .select(nodes::cid)
+                    .first::<Option<String>>(&mut *conn)
                     .ok()
+                    .flatten()
+                    .filter(|cid| !cid.is_empty())
             })
-            .unwrap_or_default();
-        if cid.is_empty() { "0".into() } else { cid }
+            .unwrap_or_else(|| "0".into())
     }
 
-    /// Replace a folder's children with what 115 just answered.
+    /// Keep row identities for entries that still exist, and drop removed subtrees.
     pub fn store(
         &self,
         parent: i64,
         cid: &str,
         items: &[driver115::driver::Item115],
     ) -> Result<(), String> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         let seen = now_epoch() as i64;
-        let transaction = conn
-            .unchecked_transaction()
-            .map_err(|err| err.to_string())?;
-        for item in items {
-            transaction
-                .execute(
-                    "INSERT INTO nodes (parent, name, is_dir, cid, pickcode, size, seen_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)
-                     ON CONFLICT(parent, name) DO UPDATE SET
-                       is_dir = excluded.is_dir,
-                       cid = excluded.cid,
-                       pickcode = excluded.pickcode,
-                       size = excluded.size,
-                       seen_at = excluded.seen_at",
-                    params![
-                        parent,
-                        item.name,
-                        i64::from(item.is_dir),
-                        item.id,
-                        item.pickcode,
-                        item.size as i64,
-                        seen
-                    ],
-                )
-                .map_err(|err| format!("写入 {}: {err}", item.name))?;
+        let incoming: HashSet<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            let obsolete = nodes::table
+                .filter(nodes::parent.eq(parent).and(nodes::row.ne(ROOT)))
+                .select((nodes::row, nodes::name))
+                .load::<(i64, String)>(conn)?
+                .into_iter()
+                .filter_map(|(row, name)| (!incoming.contains(name.as_str())).then_some(row))
+                .collect();
+            Self::delete_children(conn, obsolete)?;
+            for item in items {
+                diesel::insert_into(nodes::table)
+                    .values((
+                        nodes::parent.eq(parent),
+                        nodes::name.eq(&item.name),
+                        nodes::is_dir.eq(item.is_dir),
+                        nodes::cid.eq(&item.id),
+                        nodes::pickcode.eq(item.pickcode.as_deref()),
+                        nodes::size.eq(item.size as i64),
+                        nodes::seen_at.eq(seen),
+                    ))
+                    .on_conflict((nodes::parent, nodes::name))
+                    .do_update()
+                    .set((
+                        nodes::is_dir.eq(excluded(nodes::is_dir)),
+                        nodes::cid.eq(excluded(nodes::cid)),
+                        nodes::pickcode.eq(excluded(nodes::pickcode)),
+                        nodes::size.eq(excluded(nodes::size)),
+                        nodes::seen_at.eq(excluded(nodes::seen_at)),
+                    ))
+                    .execute(conn)?;
+            }
+            diesel::replace_into(listings::table)
+                .values((
+                    listings::row.eq(parent),
+                    listings::cid.eq(cid),
+                    listings::listed_at.eq(seen),
+                ))
+                .execute(conn)?;
+            diesel::delete(absent::table.find(parent)).execute(conn)?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    fn delete_children(conn: &mut SqliteConnection, mut level: Vec<i64>) -> QueryResult<()> {
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            for rows in level.chunks(500) {
+                next.extend(
+                    nodes::table
+                        .filter(nodes::parent.eq_any(rows))
+                        .select(nodes::row)
+                        .load::<i64>(conn)?,
+                );
+                diesel::delete(nodes::table.filter(nodes::row.eq_any(rows))).execute(conn)?;
+                diesel::delete(listings::table.filter(listings::row.eq_any(rows))).execute(conn)?;
+                diesel::delete(absent::table.filter(absent::row.eq_any(rows))).execute(conn)?;
+            }
+            level = next;
         }
-        // Whatever 115 no longer lists is gone from the tree as well, so a
-        // refresh corrects the index instead of only adding to it.
-        transaction
-            .execute(
-                "CREATE TEMP TABLE IF NOT EXISTS seen (name TEXT PRIMARY KEY)",
-                [],
-            )
-            .ok();
-        transaction.execute("DELETE FROM seen", []).ok();
-        for item in items {
-            let _ = transaction.execute(
-                "INSERT OR IGNORE INTO seen (name) VALUES (?)",
-                params![item.name],
-            );
-        }
-        transaction
-            .execute(
-                "DELETE FROM nodes WHERE parent = ? AND name NOT IN (SELECT name FROM seen)",
-                params![parent],
-            )
-            .map_err(|err| format!("清掉 {parent} 下已不存在的条目: {err}"))?;
-        transaction
-            .execute(
-                "INSERT OR REPLACE INTO listings (row, cid, listed_at) VALUES (?, ?, ?)",
-                params![parent, cid, seen],
-            )
-            .map_err(|err| format!("记下列目录 {cid}: {err}"))?;
-        transaction
-            .execute("DELETE FROM absent WHERE row = ?", params![parent])
-            .ok();
-        transaction.commit().map_err(|err| err.to_string())
+        Ok(())
     }
 
     /// Walk the rows. The index is trusted once written; a path that turns out
@@ -372,43 +312,36 @@ impl Library {
     /// What the JSON file said, while it is still fresh: the tree is filled in
     /// lazily, so a restart should not re-walk folders the old cache knew.
     pub fn legacy(&self, path: &str) -> Option<(String, String)> {
-        let conn = self.lock().ok()?;
-        let mut statement = conn
-            .prepare_cached("SELECT cid, pickcode, saved_at FROM flat WHERE path = ?")
+        let mut conn = self.lock().ok()?;
+        let (cid, pickcode, saved_at) = flat::table
+            .find(path)
+            .select((flat::cid, flat::pickcode, flat::saved_at))
+            .first::<(Option<String>, Option<String>, i64)>(&mut *conn)
             .ok()?;
-        let (cid, pickcode, saved_at) = statement
-            .query_row(params![path], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .ok()?;
-        if self.ttl > 0 && now_epoch().saturating_sub(saved_at.max(0) as u64) >= self.ttl {
+        if now_epoch().saturating_sub(saved_at.max(0) as u64) >= self.ttl {
             return None;
         }
-        Some((cid, pickcode))
+        Some((cid?, pickcode?))
     }
 
     pub(crate) fn rapid_copy(&self, scope: &str, source: &str) -> Result<Option<String>, String> {
-        self.lock()?
-            .prepare_cached(
-                "SELECT destination_pickcode FROM rapid_copies WHERE scope = ? AND source_pickcode = ?",
-            )
-            .and_then(|mut statement| statement.query_row(params![scope, source], |row| row.get(0)).optional())
-            .map_err(|err| format!("读取秒传记录失败: {err}"))
+        let mut conn = self.lock()?;
+        rapid_copies::table
+            .find((scope, source))
+            .select(rapid_copies::destination_pickcode)
+            .first(&mut *conn)
+            .optional()
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn pley_username(&self, server: &str, id: &str) -> Result<Option<String>, String> {
-        self.lock()?
-            .query_row(
-                "SELECT username FROM pley_usernames WHERE server = ? AND user_id = ?",
-                params![server, id],
-                |row| row.get(0),
-            )
+        let mut conn = self.lock()?;
+        pley_usernames::table
+            .find((server, id))
+            .select(pley_usernames::username)
+            .first(&mut *conn)
             .optional()
-            .map_err(|err| format!("读取 Pley 登录用户名失败: {err}"))
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn store_pley_username(
@@ -417,14 +350,16 @@ impl Library {
         id: &str,
         name: &str,
     ) -> Result<(), String> {
-        self.lock()?
-            .execute(
-                "INSERT INTO pley_usernames (server, user_id, username) VALUES (?, ?, ?)
-                 ON CONFLICT(server, user_id) DO UPDATE SET username = excluded.username",
-                params![server, id, name],
-            )
+        let mut conn = self.lock()?;
+        diesel::replace_into(pley_usernames::table)
+            .values((
+                pley_usernames::server.eq(server),
+                pley_usernames::user_id.eq(id),
+                pley_usernames::username.eq(name),
+            ))
+            .execute(&mut *conn)
             .map(|_| ())
-            .map_err(|err| format!("保存 Pley 登录用户名失败: {err}"))
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn store_rapid_copy(
@@ -433,50 +368,47 @@ impl Library {
         source: &str,
         destination: &str,
     ) -> Result<(), String> {
-        self.lock()?
-            .execute(
-                "INSERT INTO rapid_copies (scope, source_pickcode, destination_pickcode) VALUES (?, ?, ?)
-                 ON CONFLICT(scope, source_pickcode) DO UPDATE SET destination_pickcode = excluded.destination_pickcode",
-                params![scope, source, destination],
-            )
+        let mut conn = self.lock()?;
+        diesel::replace_into(rapid_copies::table)
+            .values((
+                rapid_copies::scope.eq(scope),
+                rapid_copies::source_pickcode.eq(source),
+                rapid_copies::destination_pickcode.eq(destination),
+            ))
+            .execute(&mut *conn)
             .map(|_| ())
-            .map_err(|err| format!("保存秒传记录失败: {err}"))
+            .map_err(|e| e.to_string())
     }
 
     pub fn clear(&self) {
-        if let Ok(conn) = self.lock() {
-            let _ = conn.execute("DELETE FROM nodes WHERE row <> 0", []);
-            let _ = conn.execute("DELETE FROM flat", []);
+        if let Ok(mut conn) = self.lock() {
+            let _ = conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                diesel::delete(nodes::table.filter(nodes::row.ne(ROOT))).execute(conn)?;
+                diesel::delete(flat::table).execute(conn)?;
+                diesel::delete(listings::table).execute(conn)?;
+                diesel::delete(absent::table).execute(conn)?;
+                Ok(())
+            });
         }
     }
 
     pub fn stats(&self) -> Stats {
-        let Ok(conn) = self.lock() else {
+        let Ok(mut conn) = self.lock() else {
             return Stats::default();
         };
-        let directories: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM nodes WHERE is_dir = 1 AND row <> 0",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let files: i64 = conn
-            .query_row("SELECT COUNT(*) FROM nodes WHERE is_dir = 0", [], |r| {
-                r.get(0)
-            })
-            .unwrap_or(0);
-        let listings: i64 = conn
-            .query_row("SELECT COUNT(*) FROM listings", [], |r| r.get(0))
-            .unwrap_or(0);
-        let legacy: i64 = conn
-            .query_row("SELECT COUNT(*) FROM flat", [], |r| r.get(0))
-            .unwrap_or(0);
         Stats {
-            directories,
-            files,
-            listings,
-            legacy,
+            directories: nodes::table
+                .filter(nodes::is_dir.eq(true).and(nodes::row.ne(ROOT)))
+                .count()
+                .get_result(&mut *conn)
+                .unwrap_or(0),
+            files: nodes::table
+                .filter(nodes::is_dir.eq(false))
+                .count()
+                .get_result(&mut *conn)
+                .unwrap_or(0),
+            listings: listings::table.count().get_result(&mut *conn).unwrap_or(0),
+            legacy: flat::table.count().get_result(&mut *conn).unwrap_or(0),
         }
     }
 }
@@ -612,10 +544,14 @@ mod tests {
             .store(ROOT, "0", &[item("片.mkv", "f1", false, Some("pc"))])
             .unwrap();
         {
-            let conn = library.lock().unwrap();
-            conn.execute("UPDATE nodes SET seen_at = 1 WHERE name = '片.mkv'", [])
+            let mut conn = library.lock().unwrap();
+            diesel::update(nodes::table.filter(nodes::name.eq("片.mkv")))
+                .set(nodes::seen_at.eq(1))
+                .execute(&mut *conn)
                 .unwrap();
-            conn.execute("UPDATE listings SET listed_at = 1", [])
+            diesel::update(listings::table)
+                .set(listings::listed_at.eq(1))
+                .execute(&mut *conn)
                 .unwrap();
         }
         // No clock decides anything: rows stay until a refresh replaces them.

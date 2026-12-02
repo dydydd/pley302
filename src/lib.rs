@@ -14,4 +14,5 @@ pub mod metrics;
 pub mod proxy;
 mod rapid115;
 pub mod resolver;
+mod schema;
 pub mod v115;
