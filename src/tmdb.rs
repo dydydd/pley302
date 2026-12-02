@@ -111,6 +111,7 @@ impl Media {
 pub(crate) struct Tmdb<'a> {
     http: &'a Client,
     token: String,
+    origin: &'a str,
 }
 
 pub(crate) enum TmdbError {
@@ -123,7 +124,21 @@ pub(crate) enum TmdbError {
 
 impl<'a> Tmdb<'a> {
     pub(crate) fn new(http: &'a Client, token: String) -> Self {
-        Self { http, token }
+        Self {
+            http,
+            token,
+            origin: API,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_origin(mut self, origin: &'a str) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    pub(crate) fn is_configured(&self) -> bool {
+        !self.token.trim().is_empty()
     }
 
     pub(crate) async fn get(
@@ -137,7 +152,7 @@ impl<'a> Tmdb<'a> {
         }
         let request = self
             .http
-            .get(format!("{API}{path}"))
+            .get(format!("{}{path}", self.origin))
             .query(params)
             .query(&[("language", "zh-CN")])
             .timeout(Duration::from_secs(10));

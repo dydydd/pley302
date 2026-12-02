@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,8 @@ pub struct Server {
     /// How long a folder that turned out not to hold a path is left alone.
     pub relist_guard_seconds: u64,
     pub file_id_cache_file: String,
+    pub geoip_database: String,
+    pub trusted_proxies: Vec<IpAddr>,
     pub url_reuse_seconds: u64,
     pub url_share_limit: usize,
     pub mediasources_cache_ttl: u64,
@@ -41,6 +44,8 @@ impl Default for Server {
             file_id_ttl: 0,
             relist_guard_seconds: 30,
             file_id_cache_file: "library.sqlite3".into(),
+            geoip_database: String::new(),
+            trusted_proxies: Vec::new(),
             url_reuse_seconds: 60,
             url_share_limit: 2,
             mediasources_cache_ttl: 3600,
@@ -130,6 +135,9 @@ pub struct EmbyServer {
     pub library_roots: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub portal_admins: Vec<String>,
+    /// An empty value explicitly clears any management key saved before this field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub management_api_key: Option<String>,
 }
 
 impl Default for EmbyServer {
@@ -145,7 +153,36 @@ impl Default for EmbyServer {
             direct_path: String::new(),
             library_roots: String::new(),
             portal_admins: Vec::new(),
+            management_api_key: None,
         }
+    }
+}
+
+/// MoviePilot v3 dispatch settings for approved media requests and missing episodes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaAutomation {
+    pub moviepilot_url: String,
+    pub moviepilot_key: String,
+    pub auto_repair: bool,
+}
+
+impl MediaAutomation {
+    pub fn check(&self) -> Result<(), String> {
+        if self.moviepilot_url.trim().is_empty() {
+            return Ok(());
+        }
+        let url = url::Url::parse(self.moviepilot_url.trim()).map_err(|_| "MoviePilot 地址无效")?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("MoviePilot 地址须为无凭据、无查询参数的 HTTP(S) 后端地址".into());
+        }
+        Ok(())
     }
 }
 
@@ -154,6 +191,7 @@ impl Default for EmbyServer {
 pub struct Config {
     pub server: Server,
     pub tmdb_token: String,
+    pub media_automation: MediaAutomation,
     pub p115: P115,
     pub emby_servers: Vec<EmbyServer>,
 }
@@ -220,6 +258,7 @@ impl Config {
     }
 
     pub fn check(&self) -> Result<(), String> {
+        self.media_automation.check()?;
         if normalize_username(&self.server.admin_username).is_none() {
             return Err("本地管理员用户名无效".into());
         }

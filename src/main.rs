@@ -59,6 +59,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    runtime.start_media_automation();
     tracing::info!("admin panel on {address}");
     let app = admin::app(runtime.clone());
     if let Err(err) = axum::serve(listener, app)

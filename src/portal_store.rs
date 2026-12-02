@@ -1,9 +1,13 @@
+use std::sync::Arc;
+
 use diesel::dsl::sum;
 use diesel::prelude::*;
 use serde::Serialize;
 
+use crate::geoip::GeoIp;
 use crate::library::Library;
-use crate::schema::{personal_115, pley_usernames, viewings};
+use crate::playback::LiveDetails;
+use crate::schema::{personal_115, pley_usernames, viewing_regions, viewings};
 use crate::watch::{self, WatchStore};
 
 #[derive(Clone, PartialEq, Eq, Queryable, Selectable)]
@@ -36,6 +40,10 @@ pub(crate) struct Viewing {
     pub paused: bool,
     #[serde(skip_serializing)]
     pub stopped: bool,
+    #[serde(skip_serializing)]
+    pub user_agent: String,
+    #[serde(skip_serializing)]
+    pub playback_device: String,
 }
 
 #[derive(Serialize)]
@@ -181,7 +189,12 @@ impl WatchStore for Library {
         })
     }
 
-    fn record_viewing(&self, mut event: Viewing, started: bool) -> Result<(), String> {
+    fn record_viewing(
+        &self,
+        mut event: Viewing,
+        started: bool,
+        region: Option<(String, String)>,
+    ) -> Result<bool, String> {
         let mut conn = self.lock()?;
         conn.transaction::<_, diesel::result::Error, _>(|conn| {
             let previous = viewings::table
@@ -191,41 +204,66 @@ impl WatchStore for Library {
                 .optional()?;
             if let Some(previous) = previous {
                 if event.last_at <= previous.last_at || (previous.stopped && !started) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if previous.stopped && started {
+                    let archived = format!("{}-{}", event.key, previous.started_at);
                     diesel::update(viewings::table.find(&event.key))
-                        .set(viewings::key.eq(format!("{}-{}", event.key, previous.started_at)))
+                        .set(viewings::key.eq(&archived))
                         .execute(conn)?;
-                    diesel::insert_into(viewings::table)
-                        .values(&event)
+                    diesel::update(viewing_regions::table.find(&event.key))
+                        .set(viewing_regions::viewing_key.eq(archived))
                         .execute(conn)?;
-                    return Ok(());
-                }
-                let elapsed = event.last_at.saturating_sub(previous.last_at);
-                let progress = event.position_ticks.saturating_sub(previous.position_ticks);
-                let seconds = if !previous.paused && elapsed <= 120_000 && progress > 0 {
-                    (elapsed.min(progress / 10_000 + 2_000) / 1000) as i32
                 } else {
-                    0
-                };
-                event.started_at = previous.started_at;
-                event.watched = previous.watched.saturating_add(seconds);
-                if event.title.is_empty() {
-                    event.title = previous.title;
-                    event.series = previous.series;
-                    event.kind = previous.kind;
-                }
-                if event.username.is_empty() {
-                    event.username = previous.username;
+                    let elapsed = event.last_at.saturating_sub(previous.last_at);
+                    let progress = event.position_ticks.saturating_sub(previous.position_ticks);
+                    let seconds = if !previous.paused && elapsed <= 120_000 && progress > 0 {
+                        (elapsed.min(progress / 10_000 + 2_000) / 1000) as i32
+                    } else {
+                        0
+                    };
+                    event.started_at = previous.started_at;
+                    event.watched = previous.watched.saturating_add(seconds);
+                    if event.title.is_empty() {
+                        event.title = previous.title;
+                        event.series = previous.series;
+                        event.kind = previous.kind;
+                    }
+                    if event.username.is_empty() {
+                        event.username = previous.username;
+                    }
+                    if event.user_agent.is_empty() {
+                        event.user_agent = previous.user_agent;
+                    }
                 }
             }
-            diesel::replace_into(viewings::table)
+            diesel::insert_into(viewings::table)
                 .values(&event)
+                .on_conflict(viewings::key)
+                .do_update()
+                .set(&event)
                 .execute(conn)?;
-            Ok(())
+            if let Some((country, region)) = region {
+                diesel::insert_into(viewing_regions::table)
+                    .values((
+                        viewing_regions::viewing_key.eq(&event.key),
+                        viewing_regions::country_code.eq(country),
+                        viewing_regions::region.eq(region),
+                    ))
+                    .on_conflict_do_nothing()
+                    .execute(conn)?;
+            }
+            Ok(true)
         })
         .map_err(|err| err.to_string())
+    }
+
+    fn geoip(&self) -> Option<Arc<GeoIp>> {
+        self.geoip()
+    }
+
+    fn note_playback(&self, key: String, details: LiveDetails, stopped: bool) {
+        self.live_playback.update(key, details, stopped);
     }
 }
 
@@ -249,27 +287,29 @@ mod tests {
             position_ticks: seconds * 10_000_000,
             paused,
             stopped,
+            user_agent: String::new(),
+            playback_device: String::new(),
         }
     }
 
     #[test]
     fn watch_totals_are_owner_scoped_and_ignore_pauses_backward_seeks_and_duplicate_stops() {
         let db = Library::memory(0).unwrap();
-        db.record_viewing(event("alice", 1_000, 0, false, false), true)
+        db.record_viewing(event("alice", 1_000, 0, false, false), true, None)
             .unwrap();
-        db.record_viewing(event("alice", 11_000, 10, true, false), false)
+        db.record_viewing(event("alice", 11_000, 10, true, false), false, None)
             .unwrap();
-        db.record_viewing(event("alice", 51_000, 10, false, false), false)
+        db.record_viewing(event("alice", 51_000, 10, false, false), false, None)
             .unwrap();
-        db.record_viewing(event("alice", 61_000, 1, false, false), false)
+        db.record_viewing(event("alice", 61_000, 1, false, false), false, None)
             .unwrap();
-        db.record_viewing(event("alice", 71_000, 11, false, true), false)
+        db.record_viewing(event("alice", 71_000, 11, false, true), false, None)
             .unwrap();
-        db.record_viewing(event("alice", 81_000, 21, false, true), false)
+        db.record_viewing(event("alice", 81_000, 21, false, true), false, None)
             .unwrap();
-        db.record_viewing(event("bob", 1_000, 0, false, false), true)
+        db.record_viewing(event("bob", 1_000, 0, false, false), true, None)
             .unwrap();
-        db.record_viewing(event("bob", 31_000, 30, false, true), false)
+        db.record_viewing(event("bob", 31_000, 30, false, true), false, None)
             .unwrap();
         assert_eq!(
             db.watch_dashboard(Some(("test", "alice"))).unwrap().watched,

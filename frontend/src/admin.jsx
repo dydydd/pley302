@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Activity, ArrowUpRight, Bell, ChartNoAxesColumn, Clock3, Cloud, Film, Gauge, LayoutGrid, Link2,
-  ListVideo, RefreshCw, Server, Settings2, Terminal,
+  ListVideo, RefreshCw, ScanSearch, Server, Settings2, Terminal, Users,
 } from 'lucide-react';
 import {
   Badge, Button, Empty, Feedback, Metric, PageHeading, Panel, ResourceState, Shell,
@@ -10,6 +10,8 @@ import {
 import { Announcements, Cache, Logs, Requests, WatchStatistics, cacheEntries, redirectHost, shortPath } from './operations.jsx';
 import { Configuration, savePayload } from './configuration.jsx';
 import { adminApi, returnToPortal } from './admin-api.js';
+import { MissingEpisodes } from './media-automation.jsx';
+import { UserManagement } from './user-management.jsx';
 
 const settingsPath = '/api/v1/settings';
 const healthPath = '/api/v1/health';
@@ -21,12 +23,16 @@ const groups = [
     { id: 'overview', label: '概览', icon: LayoutGrid },
     { id: 'activity', label: '观影统计', icon: ChartNoAxesColumn },
     { id: 'requests', label: '求片管理', icon: ListVideo },
+    { id: 'missing', label: '缺集工单', icon: ScanSearch, localOnly: true },
     { id: 'announcements', label: '全站公告', icon: Bell },
     { id: 'logs', label: '实时日志', icon: Terminal },
   ] },
+  { label: '账号与网盘', items: [
+    { id: 'users', label: '用户管理', icon: Users, localOnly: true },
+    { id: 'p115', label: '115 网盘', icon: Cloud },
+  ] },
   { label: '配置', items: [
     { id: 'servers', label: '服务器', icon: Server },
-    { id: 'p115', label: '115 网盘', icon: Cloud },
     { id: 'cache', label: '直链缓存', icon: Link2 },
     { id: 'settings', label: '设置', icon: Settings2 },
   ] },
@@ -101,7 +107,7 @@ function AdminWorkspace({ user, theme }) {
     setSaving(true);
     setFeedback(null);
     try {
-      const { data } = await adminApi(settingsPath, { method: 'POST', body: savePayload(settings) });
+      const { data } = await adminApi(settingsPath, { method: 'POST', body: savePayload(settings, !user.media) });
       setDraft(null);
       config.refresh();
       health.refresh();
@@ -122,23 +128,26 @@ function AdminWorkspace({ user, theme }) {
     }
   }
 
+  const visibleGroups = user.media ? groups.map((group) => ({ ...group, items: group.items.filter((item) => !item.localOnly) })) : groups;
   const canEdit = editable.has(page);
   const canSave = draft && !saving;
   const notice = feedback && <div className="workspace-feedback">
     <Feedback tone={feedback.tone}>{feedback.message}</Feedback>
     <Button variant="ghost" onClick={() => setFeedback(null)}>关闭提示</Button>
   </div>;
-  return <Shell label="管理控制台" groups={groups} page={page} onNavigate={navigate}
+  return <Shell label="管理控制台" groups={visibleGroups} page={page} onNavigate={navigate}
     profile={user} theme={theme} link={user.media ? portalLink : undefined} onLogout={logout}>
     {!canEdit && notice}
     {page === 'overview' && <Overview health={health} cache={cache} config={config} onRefresh={refresh} onNavigate={navigate} />}
-    {page === 'activity' && <WatchStatistics />}
+    {page === 'activity' && <WatchStatistics local={!user.media} theme={theme.theme} />}
     {page === 'requests' && <Requests />}
+    {page === 'missing' && !user.media && <MissingEpisodes onSettings={() => navigate('settings')} onServers={() => navigate('servers')} />}
+    {page === 'users' && !user.media && <UserManagement onServers={() => navigate('servers')} onSettings={() => navigate('settings')} />}
     {page === 'announcements' && <Announcements />}
     <Logs active={page === 'logs'} />
     {page === 'cache' && <Cache resource={cache} />}
     {canEdit && <Configuration page={page} settings={settings} resource={config} onEdit={edit}
-      saving={saving || (!draft && config.loading)}>
+      saving={saving || (!draft && config.loading)} canManageCredentials={!user.media}>
       {settings && <div className="configuration-actions">
         {notice}
         <div className="actions">

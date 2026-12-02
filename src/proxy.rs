@@ -6,12 +6,13 @@
 //! everything else passed through while the body streams.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use regex::Regex;
@@ -20,14 +21,16 @@ use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
 
+use crate::account_store::EXPIRED_MESSAGE;
 use crate::cache::{Redirects, Ttl};
-use crate::config::EmbyServer;
+use crate::config::{EmbyServer, normalize_user_id};
 use crate::emby::{
-    self, PlaybackLogins, UpstreamError, api_key_from, device_id_from, media_source_path,
-    pick_source,
+    self, PlaybackLogins, PlaybackUser, UpstreamError, api_key_from, device_id_from,
+    media_source_path, pick_source,
 };
 use crate::library::Library;
 use crate::mapping::{self, Kind, Mapping, StrmIndex, Target};
+use crate::playback;
 use crate::resolver::Resolver;
 use crate::watch::{self, Observation, Report};
 
@@ -39,6 +42,9 @@ static STREAM: LazyLock<Regex> = LazyLock::new(|| {
 });
 static DOWNLOAD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^/(?:emby/)?items/(?P<item>[^/]+)/download$").unwrap());
+static PLAYBACK_SEGMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^/(?:emby/)?(?:(?:videos|audio)/[^/]+/(?:hls[^/]*(?:/|$)|[^/]+\.(?:m3u8|mpd|ts|m4s)$)|livetv/livestreamfiles/)").unwrap()
+});
 static DIRECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/d/(?P<path>.+)$").unwrap());
 static RELAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/r/(?P<path>.+)$").unwrap());
 static BASEHTML: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)basehtmlplayer\.js").unwrap());
@@ -76,6 +82,7 @@ pub struct Proxy {
     pub http: reqwest::Client,
     pub rewrite_cors_js: bool,
     pub verify: bool,
+    pub trusted_proxies: Vec<IpAddr>,
 }
 
 enum DirectMode {
@@ -127,6 +134,24 @@ impl Proxy {
             return cors_no_content();
         }
 
+        let policy_path = urlencoding::decode(&path).unwrap_or_else(|_| path.as_str().into());
+        let account_playback = PLAYBACKINFO.is_match(&policy_path)
+            || STREAM.is_match(&policy_path)
+            || DOWNLOAD.is_match(&policy_path)
+            || PLAYBACK_SEGMENT.is_match(&policy_path);
+        let verified =
+            if account_playback || DIRECT.is_match(&policy_path) || RELAY.is_match(&policy_path) {
+                match self
+                    .playback_access(account_playback, &query, &headers, &agent)
+                    .await
+                {
+                    Ok(user) => user,
+                    Err((status, message)) => return error(status, &message),
+                }
+            } else {
+                None
+            };
+
         let body = if parts.method == Method::POST
             || parts.method == Method::PUT
             || parts.method == Method::PATCH
@@ -167,15 +192,84 @@ impl Proxy {
                 .or_else(|| DOWNLOAD.captures(&path))
                 .and_then(|c| c.name("item").map(|m| m.as_str().to_string()))
                 .unwrap_or_default();
-            return self.play(&item, &query, &headers).await;
+            return self
+                .play(&item, &query, &headers, verified, DOWNLOAD.is_match(&path))
+                .await;
         }
         let force_buffer = self.rewrite_cors_js && BASEHTML.is_match(&path);
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0);
+        let ip = if parts.method == Method::POST && Report::parse(&path).is_some() {
+            playback::client_ip(peer, &parts.headers, &self.trusted_proxies)
+        } else {
+            None
+        };
         self.passthrough(
             &parts.method,
             &parts.uri,
             &headers,
             body.as_deref(),
             force_buffer,
+            ip,
+        )
+        .await
+    }
+
+    /// Check player preferences before returning playback metadata or any direct URL.
+    async fn playback_access(
+        &self,
+        account_playback: bool,
+        query: &HashMap<String, String>,
+        headers: &HashMap<String, String>,
+        agent: &str,
+    ) -> Result<Option<PlaybackUser>, (StatusCode, String)> {
+        let Some(library) = &self.login_names else {
+            return Ok(None);
+        };
+        let host = self.server.host.trim_end_matches('/');
+        let unavailable = || (StatusCode::SERVICE_UNAVAILABLE, "无法检查播放权限".into());
+        if !library
+            .agent_rules(host)
+            .map_err(|_| unavailable())?
+            .permits(agent)
+        {
+            return Err((StatusCode::FORBIDDEN, "此播放器 UA 未获准播放".into()));
+        }
+        let now = watch::now_ms();
+        if !account_playback
+            || !library
+                .has_expired_accounts(host, now)
+                .map_err(|_| unavailable())?
+        {
+            return Ok(None);
+        }
+        // Resolve the identity from the token instead of accepting a user ID supplied by a player.
+        let token = api_key_from(query, headers);
+        let user = self.playback_user(&token).await.map_err(|err| {
+            (
+                StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                err.message,
+            )
+        })?;
+        if library
+            .account_expired(host, &user.id, now)
+            .map_err(|_| unavailable())?
+        {
+            return Err((StatusCode::FORBIDDEN, EXPIRED_MESSAGE.into()));
+        }
+        Ok(Some(user))
+    }
+
+    async fn playback_user(&self, token: &str) -> Result<PlaybackUser, UpstreamError> {
+        emby::current_user(
+            &self.http,
+            self.login_names
+                .as_deref()
+                .map(|store| store as &dyn PlaybackLogins),
+            &self.server.host,
+            token,
         )
         .await
     }
@@ -259,20 +353,27 @@ impl Proxy {
         item: &str,
         query: &HashMap<String, String>,
         headers: &HashMap<String, String>,
+        verified: Option<PlaybackUser>,
+        download: bool,
     ) -> Response {
         let agent = headers.get("user-agent").cloned().unwrap_or_default();
         let device = device_id_from(query, headers);
         let wanted = query.get("MediaSourceId").cloned().unwrap_or_default();
         let token = api_key_from(query, headers);
-        let user = emby::current_user(
-            &self.http,
-            self.login_names
-                .as_deref()
-                .map(|store| store as &dyn PlaybackLogins),
-            &self.server.host,
-            &token,
-        )
-        .await;
+        let user = match verified {
+            Some(user) => Ok(user),
+            None => self.playback_user(&token).await,
+        };
+
+        if let Ok(user) = &user
+            && !(if download {
+                user.can_download
+            } else {
+                user.can_play
+            })
+        {
+            return error(StatusCode::FORBIDDEN, "当前账号的上游权限禁止此操作");
+        }
 
         // For a verified user, check item access with the same identity and token.
         let (mut authorized_query, mut authorized_headers);
@@ -449,6 +550,7 @@ impl Proxy {
         headers: &HashMap<String, String>,
         body: Option<&[u8]>,
         force_buffer: bool,
+        ip: Option<IpAddr>,
     ) -> Response {
         let observed_at = watch::now_ms();
         let mut target = format!("{}{}", self.server.host.trim_end_matches('/'), uri.path());
@@ -498,6 +600,10 @@ impl Proxy {
                 report,
                 payload,
                 observed_at,
+                ip,
+                user_agent: headers
+                    .get("user-agent")
+                    .map_or_else(String::new, |agent| truncate(agent, 256)),
             }
             .record(
                 &self.http,
@@ -510,7 +616,7 @@ impl Proxy {
         }
         if let Some(library) = &self.login_names
             && *method == Method::POST
-            && SIGN_IN.is_match(uri.path())
+            && urlencoding::decode(uri.path()).is_ok_and(|path| SIGN_IN.is_match(&path))
             && upstream.status().is_success()
             && let Some(body) = body
         {
@@ -520,6 +626,22 @@ impl Proxy {
                 Ok(bytes) => bytes,
                 Err(_) => return error(StatusCode::BAD_GATEWAY, "无法读取登录响应"),
             };
+            if let Some(id) = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|reply| reply["User"]["Id"].as_str().and_then(normalize_user_id))
+            {
+                match library.account_expired(
+                    self.server.host.trim_end_matches('/'),
+                    &id,
+                    watch::now_ms(),
+                ) {
+                    Ok(true) => return error(StatusCode::FORBIDDEN, EXPIRED_MESSAGE),
+                    Ok(false) => {}
+                    Err(_) => {
+                        return error(StatusCode::SERVICE_UNAVAILABLE, "无法检查账号到期状态");
+                    }
+                }
+            }
             if let Err(err) =
                 emby::remember_playback_login(library.as_ref(), &self.server.host, body, &bytes)
             {

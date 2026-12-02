@@ -95,8 +95,22 @@ diesel::table! {
         position_ticks -> BigInt,
         paused -> Bool,
         stopped -> Bool,
+        user_agent -> Text,
+        playback_device -> Text,
+
     }
 }
+
+diesel::table! {
+    viewing_regions (viewing_key) {
+        viewing_key -> Text,
+        country_code -> Text,
+        region -> Text,
+    }
+}
+
+diesel::joinable!(viewing_regions -> viewings (viewing_key));
+diesel::allow_tables_to_appear_in_same_query!(viewings, viewing_regions);
 
 diesel::table! {
     media_requests (id) {
@@ -112,6 +126,10 @@ diesel::table! {
         note -> Text,
         created_at -> BigInt,
         updated_at -> BigInt,
+        automation_status -> Text,
+        automation_note -> Text,
+        automation_target -> Text,
+        automation_checked_at -> BigInt,
     }
 }
 
@@ -156,3 +174,72 @@ diesel::table! {
 }
 
 diesel::allow_tables_to_appear_in_same_query!(media_requests, request_support);
+
+diesel::table! {
+    media_administration (server) {
+        server -> Text,
+        token -> Text,
+        allowed_agents -> Text,
+        blocked_agents -> Text,
+    }
+}
+
+diesel::table! {
+    media_account_expirations (server, user_id) {
+        server -> Text,
+        user_id -> Text,
+        expires_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    account_templates (id) {
+        id -> BigInt,
+        server -> Text,
+        name -> Text,
+        valid_days -> Nullable<Integer>,
+        all_libraries -> Bool,
+        library_ids -> Text,
+        permissions -> Text,
+        note -> Text,
+    }
+}
+
+diesel::table! {
+    tracked_episodes (server, tmdb_id, season, episode) {
+        server -> Text,
+        tmdb_id -> BigInt,
+        season -> Integer,
+        episode -> Integer,
+        series_id -> Text,
+        series_title -> Text,
+        episode_title -> Text,
+        air_date -> Text,
+        available -> Bool,
+        repair_state -> Text,
+        checked_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    media_scan_progress (server) {
+        server -> Text,
+        next_offset -> Integer,
+        next_at -> BigInt,
+        last_scan -> BigInt,
+        error -> Text,
+    }
+}
+
+diesel::table! {
+    moviepilot_submissions (origin, kind, tmdb_id, season) {
+        origin -> Text,
+        kind -> Text,
+        tmdb_id -> BigInt,
+        season -> Integer,
+        remote_id -> BigInt,
+        submitted_at -> BigInt,
+    }
+}
+
+diesel::allow_tables_to_appear_in_same_query!(tracked_episodes, portal_favorites);

@@ -50,6 +50,24 @@ async fn mock_media(request: Request<Body>) -> axum::response::Response {
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if path == "/Sessions" && token == "fixture-management" {
+        return axum::Json(json!([
+            {"Id":"s1","UserId":"alice","UserName":"Alice","DeviceId":"tv-1","DeviceName":"客厅电视","Client":"Infuse",
+             "RemoteEndPoint":"192.168.1.21:2333",
+             "PlayState":{"PositionTicks":900_000_000,"PlayMethod":"DirectPlay"},
+             "NowPlayingItem":{"Id":"movie-one","Name":"Library movie","Type":"Movie","RunTimeTicks":3_600_000_000_i64,"ImageTags":{"Primary":"tag"}}},
+            {"Id":"s2","UserId":"bob","UserName":"Bob","DeviceId":"tv-2","Client":"VidHub",
+             "RemoteEndPoint":"[fd12::1]:5050","PlayState":{"IsPaused":true},
+             "NowPlayingItem":{"Id":"show-02","Name":"Pilot","Type":"Episode","SeriesName":"Example Show",
+               "ParentIndexNumber":1,"IndexNumber":2,"SeriesId":"example-series","SeriesPrimaryImageTag":"series"}}
+        ])).into_response();
+    }
+    if path == "/Users/Me" && token == "alice" {
+        return axum::Json(json!({"Id":"alice","Name":"Alice"})).into_response();
+    }
+    if path == "/Sessions/Playing" && token == "alice" {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let items = format!("/Users/{token}/Items");
     let movie = json!({
         "Id":"movie-one","Type":"Movie","Name":"Library movie","Overview":"From the upstream library",
@@ -87,12 +105,17 @@ async fn setup(dir: &TempDir) -> (Router, String) {
     let mut config = Config::default();
     config.server.host = "127.0.0.1".into();
     config.server.admin_token = ADMIN.into();
+    config
+        .server
+        .trusted_proxies
+        .push("127.0.0.1".parse().unwrap());
     let database = dir.0.join("data.sqlite");
     config.server.file_id_cache_file = database.to_str().unwrap().into();
     config.emby_servers = vec![EmbyServer {
         host: host.clone(),
         proxy_port: port,
         public_address: "https://media.example/".into(),
+        management_api_key: Some("fixture-management".into()),
         ..EmbyServer::default()
     }];
     let runtime = Runtime::new(dir.0.join("config.yaml"), config).unwrap();
@@ -446,4 +469,85 @@ async fn joining_and_processing_a_ticket_notifies_only_its_participants() {
         .0,
         StatusCode::CONFLICT
     );
+}
+
+#[tokio::test]
+async fn playback_details_require_local_admin_and_use_the_authenticated_proxy_address() {
+    let dir = TempDir::create();
+    let (app, port) = setup(&dir).await;
+    let alice = login(&app, &port, "alice").await;
+    let path = format!("/api/v1/accounts/{port}/playback");
+    let poster = format!("{path}/poster/movie-one");
+    let http = reqwest::Client::new();
+    let observed = http
+        .post(format!("http://127.0.0.1:{port}/Sessions/Playing"))
+        .header(
+            "X-Emby-Authorization",
+            "MediaBrowser Client=Infuse, DeviceId=tv-1, Token=alice",
+        )
+        .header("X-Emby-Token", "alice")
+        .header("X-Forwarded-For", "203.0.113.10, 1.1.1.1")
+        .json(
+            &json!({"ItemId":"movie-one", "PositionTicks":800_000_000, "PlaySessionId":"observed"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(observed.status(), StatusCode::NO_CONTENT);
+
+    let (status, _, data) = request(&app, "GET", &path, Some(ADMIN), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["streams"], 1);
+    assert_eq!(data["viewers"], 1);
+    assert_eq!(data["source"], "upstream");
+    let active = &data["items"][0];
+    assert_eq!(active["username"], "Alice");
+    assert_eq!(active["ip"], "1.1.1.1");
+    assert_eq!(active["position_seconds"], 90);
+    assert_eq!(active["duration_seconds"], 360);
+    assert_eq!(active["method"], "DirectPlay");
+    assert_eq!(active["poster_id"], "movie-one");
+    let paused = &data["paused_items"][0];
+    assert_eq!(paused["episode"], "S01E02");
+    assert_eq!(paused["ip"], "fd12::1");
+    assert_eq!(paused["region"], "内网");
+    assert_eq!(paused["poster_id"], "example-series");
+    assert!(paused["position_seconds"].is_null());
+
+    let (status, headers, _) = request(&app, "GET", &poster, Some(ADMIN), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    for target in [path, poster] {
+        assert_eq!(
+            request(&app, "GET", &target, Some(&alice), Value::Null)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let history = request(&app, "GET", "/api/v1/watch", Some(ADMIN), Value::Null)
+        .await
+        .2;
+    assert!(history["recent"][0].get("ip").is_none());
+}
+
+#[tokio::test]
+async fn personal_analytics_and_regional_analytics_have_separate_access() {
+    let dir = TempDir::create();
+    let (app, port) = setup(&dir).await;
+    let alice = login(&app, &port, "alice").await;
+    let path = "/api/portal/watch/analytics?days=7";
+    let public = request(&app, "GET", path, None, Value::Null).await;
+    assert_eq!(public.0, StatusCode::UNAUTHORIZED);
+    let own = request(&app, "GET", path, Some(&alice), Value::Null).await;
+    assert_eq!(own.0, StatusCode::OK);
+    assert_eq!(own.1[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(own.2["days"].as_array().unwrap().len(), 7);
+    let location = "/api/v1/watch/geography?days=7";
+    let denied = request(&app, "GET", location, Some(&alice), Value::Null).await;
+    assert_eq!(denied.0, StatusCode::FORBIDDEN);
+    let admin = request(&app, "GET", location, Some(ADMIN), Value::Null).await;
+    assert_eq!(admin.0, StatusCode::OK);
+    assert_eq!(admin.2["unlocated_sessions"], 0);
+    assert_eq!(admin.2["countries"], json!([]));
 }

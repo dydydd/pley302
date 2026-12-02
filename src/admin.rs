@@ -16,6 +16,8 @@ use tokio::sync::oneshot;
 
 use crate::cache::{Redirects, Ttl};
 use crate::config::{Config, EmbyServer, mask_cookie};
+use crate::emby_admin::EmbyAdmin;
+use crate::geoip::GeoIp;
 use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
 use crate::portal::{self, ApiError, ApiResult};
@@ -23,7 +25,11 @@ use crate::portal_store::WatchDashboard;
 use crate::proxy::{self, Proxy};
 use crate::tmdb::Tmdb;
 use crate::v115::V115;
-use crate::{logs, media_requests, metrics, portal_media, portal_notices};
+use crate::watch_analytics;
+use crate::{
+    account_management, logs, media_automation, media_requests, metrics, portal_media,
+    portal_notices,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PANEL: &str = include_str!("../assets/panel.html");
@@ -40,7 +46,8 @@ pub struct Runtime {
     pub config: RwLock<Config>,
     listeners: Mutex<HashMap<u16, Listener>>,
     library: RwLock<Arc<Library>>,
-    settings_update: tokio::sync::Mutex<()>,
+    pub(crate) settings_update: tokio::sync::Mutex<()>,
+    pub(crate) media_sync: media_automation::Coordinator,
     pub(crate) http: reqwest::Client,
     pub(crate) sessions: portal::Sessions,
     started: Instant,
@@ -56,12 +63,18 @@ pub struct Saved {
 impl Runtime {
     pub fn new(config_path: PathBuf, config: Config) -> Result<Arc<Self>, String> {
         let library = Self::build_library(&config)?;
+        let geoip = GeoIp::open(&config.server.geoip_database).unwrap_or_else(|err| {
+            tracing::warn!(%err, "could not load GeoIP database");
+            None
+        });
+        library.set_geoip(geoip);
         Ok(Arc::new(Self {
             config_path,
             config: RwLock::new(config),
             listeners: Mutex::new(HashMap::new()),
             library: RwLock::new(library),
             settings_update: tokio::sync::Mutex::new(()),
+            media_sync: media_automation::Coordinator::default(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()
@@ -75,11 +88,19 @@ impl Runtime {
         self.library.read().expect("library handle").clone()
     }
 
+    pub(crate) fn geoip(&self) -> Option<Arc<GeoIp>> {
+        self.library().geoip()
+    }
+
     pub fn config(&self) -> Config {
         self.config
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    pub fn start_media_automation(self: &Arc<Self>) {
+        media_automation::spawn(self);
     }
 
     pub(crate) fn tmdb(&self) -> Tmdb<'_> {
@@ -88,6 +109,30 @@ impl Runtime {
             .filter(|token| !token.trim().is_empty())
             .unwrap_or_else(|| self.config().tmdb_token);
         Tmdb::new(&self.http, token)
+    }
+
+    pub(crate) fn management_key(&self, server: &EmbyServer) -> ApiResult<String> {
+        match &server.management_api_key {
+            Some(key) => Ok(key.trim().into()),
+            None => self
+                .library()
+                .administration_token(server.host.trim_end_matches('/'))
+                .map_err(ApiError::storage),
+        }
+    }
+
+    pub(crate) fn save_management_key(&self, port: u16, key: String) -> ApiResult<()> {
+        let mut config = self.config.write().map_err(ApiError::storage)?;
+        let mut next = config.clone();
+        let server = next
+            .emby_servers
+            .iter_mut()
+            .find(|item| item.proxy_port == port && item.switch)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "找不到启用中的媒体服务器"))?;
+        server.management_api_key = Some(key);
+        next.save(&self.config_path).map_err(ApiError::storage)?;
+        *config = next;
+        Ok(())
     }
 
     pub fn proxy_for(&self, port: u16) -> Option<Arc<Proxy>> {
@@ -145,6 +190,11 @@ impl Runtime {
             http: self.http.clone(),
             rewrite_cors_js: shared.rewrite_cors_js,
             verify: shared.verify_redirect,
+            trusted_proxies: shared
+                .trusted_proxies
+                .iter()
+                .map(|ip| ip.to_canonical())
+                .collect(),
         }
     }
 
@@ -177,11 +227,14 @@ impl Runtime {
         let (stop, stopped) = oneshot::channel();
         let port = server.proxy_port;
         let handle = tokio::spawn(async move {
-            let served = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = stopped.await;
-                })
-                .await;
+            let served = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await;
             if let Err(err) = served {
                 tracing::error!(port, %err, "proxy listener stopped");
             }
@@ -255,6 +308,14 @@ impl Runtime {
         let before = self.ports();
         let previous = self.config();
         let previous_library = self.library();
+        let geoip = if new_config.server.geoip_database == previous.server.geoip_database {
+            self.geoip().map_or_else(
+                || GeoIp::open(&new_config.server.geoip_database),
+                |db| Ok(Some(db)),
+            )?
+        } else {
+            GeoIp::open(&new_config.server.geoip_database)?
+        };
         let library = if new_config.server.file_id_cache_file == previous.server.file_id_cache_file
             && new_config.server.file_id_ttl == previous.server.file_id_ttl
         {
@@ -276,6 +337,7 @@ impl Runtime {
             return Err(err);
         }
         if let Ok(mut guard) = self.config.write() {
+            library.set_geoip(geoip);
             *self.library.write().expect("library handle") = library;
             *guard = new_config.clone();
         }
@@ -306,32 +368,52 @@ impl Runtime {
     }
 }
 
-fn authorize_request(runtime: &Runtime, request: &Request) -> ApiResult<()> {
-    // Retain token-in-query support for the existing settings and cache API.
-    if let Err(err) = require_admin(runtime, request.headers()) {
-        let token = runtime.config().server.admin_token;
-        let query = request.uri().query().unwrap_or_default();
-        if !token.trim().is_empty()
-            && url::form_urlencoded::parse(query.as_bytes())
-                .any(|(key, value)| key == "token" && value == token)
-        {
-            return Ok(());
-        }
-        return Err(err);
-    }
-    Ok(())
+fn legacy_query_token(runtime: &Runtime, request: &Request) -> bool {
+    let token = runtime.config().server.admin_token;
+    !token.trim().is_empty()
+        && url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+            .any(|(key, value)| key == "token" && value == token)
 }
 
-pub(crate) fn require_admin(runtime: &Runtime, headers: &HeaderMap) -> ApiResult<()> {
+fn authorize_request(runtime: &Runtime, request: &Request) -> ApiResult<()> {
+    // Retain token-in-query support for the existing settings and cache API.
+    require_admin(runtime, request.headers()).or_else(|err| {
+        if legacy_query_token(runtime, request) {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    })
+}
+
+fn has_admin_token(runtime: &Runtime, headers: &HeaderMap) -> bool {
     let token = runtime.config().server.admin_token;
-    if !token.trim().is_empty()
+    !token.trim().is_empty()
         && headers
             .get(header::AUTHORIZATION)
             .and_then(|header| header.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .map(str::trim)
             == Some(token.as_str())
-    {
+}
+
+pub(crate) fn require_local_admin(runtime: &Runtime, headers: &HeaderMap) -> ApiResult<()> {
+    if has_admin_token(runtime, headers) {
+        return Ok(());
+    }
+    let (_, access) = portal::session_access(runtime, headers)?;
+    if matches!(access, portal::Access::LocalAdmin) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "请使用本地管理员入口管理媒体账号",
+        ))
+    }
+}
+
+pub(crate) fn require_admin(runtime: &Runtime, headers: &HeaderMap) -> ApiResult<()> {
+    if has_admin_token(runtime, headers) {
         return Ok(());
     }
     let (_, access) = portal::session_access(runtime, headers)?;
@@ -382,6 +464,7 @@ pub fn settings_view(config: &Config) -> Value {
             "file_id_ttl": config.server.file_id_ttl,
             "relist_guard_seconds": config.server.relist_guard_seconds,
             "file_id_cache_file": config.server.file_id_cache_file,
+            "geoip_database": config.server.geoip_database,
             "url_reuse_seconds": config.server.url_reuse_seconds,
             "url_share_limit": config.server.url_share_limit,
             "mediasources_cache_ttl": config.server.mediasources_cache_ttl,
@@ -394,6 +477,11 @@ pub fn settings_view(config: &Config) -> Value {
             "user_agent": config.p115.user_agent,
         },
         "emby_servers": servers,
+        "media_automation": {
+            "moviepilot_url": config.media_automation.moviepilot_url,
+            "moviepilot_key_set": !config.media_automation.moviepilot_key.trim().is_empty(),
+            "auto_repair": config.media_automation.auto_repair,
+        },
         "tmdb_token_set": !config.tmdb_token.trim().is_empty()
             || std::env::var("PLEY302_TMDB_TOKEN").is_ok_and(|value| !value.trim().is_empty()),
     })
@@ -410,7 +498,35 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
     {
         next.tmdb_token = token.to_string();
     }
+    if let Some(automation) = payload["media_automation"].as_object() {
+        let settings = &mut next.media_automation;
+        if let Some(url) = automation.get("moviepilot_url").and_then(Value::as_str) {
+            let url = url.trim().trim_end_matches('/');
+            if url != settings.moviepilot_url.trim().trim_end_matches('/') {
+                // Credentials belong to the old MoviePilot destination.
+                settings.moviepilot_key.clear();
+            }
+            settings.moviepilot_url = url.into();
+        }
+        if let Some(key) = automation
+            .get("moviepilot_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            if key.len() > 4096 || header::HeaderValue::from_str(key).is_err() {
+                return Err("MoviePilot API Key 格式无效".into());
+            }
+            settings.moviepilot_key = key.into();
+        }
+        if let Some(enabled) = automation.get("auto_repair").and_then(Value::as_bool) {
+            settings.auto_repair = enabled;
+        }
+    }
     if let Some(server) = payload.get("server").and_then(Value::as_object) {
+        if let Some(path) = server.get("geoip_database").and_then(Value::as_str) {
+            next.server.geoip_database = path.trim().into();
+        }
         let pick_u64 =
             |key: &str, fallback: u64| server.get(key).and_then(Value::as_u64).unwrap_or(fallback);
         next.server.admin_port = server
@@ -512,6 +628,16 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                     .map(|server| server.portal_admins.clone())
                     .unwrap_or_default(),
             };
+            let management_api_key = if entry["clear_management_api_key"] == true {
+                Some(String::new())
+            } else {
+                entry["management_api_key"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| previous.and_then(|server| server.management_api_key.clone()))
+            };
             parsed.push(EmbyServer {
                 name: if name.is_empty() { "emby".into() } else { name },
                 host,
@@ -523,6 +649,7 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                 direct_path: text("direct_path"),
                 library_roots: text("library_roots"),
                 portal_admins,
+                management_api_key,
             });
         }
         if parsed.is_empty() {
@@ -538,7 +665,10 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
     Router::new()
         .route("/admin", get(panel))
         .merge(portal::routes())
+        .merge(account_management::routes())
         .merge(media_requests::routes())
+        .merge(media_automation::routes())
+        .merge(watch_analytics::routes())
         .route("/api/v1/watch", get(watch_stats))
         .merge(portal_media::routes())
         .merge(portal_notices::routes())
@@ -564,6 +694,18 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
                         (header::CACHE_CONTROL, "no-cache"),
                     ],
                     include_str!("../assets/console.css"),
+                )
+            }),
+        )
+        .route(
+            "/assets/world-regions.json",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::CACHE_CONTROL, "public, max-age=86400"),
+                    ],
+                    include_str!("../assets/world-regions.json"),
                 )
             }),
         )
@@ -645,13 +787,25 @@ async fn get_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> 
     if let Err(err) = authorize_request(&runtime, &request) {
         return err.into_response();
     }
-    Json(json!({"success": true, "data": settings_view(&runtime.config())})).into_response()
+    let config = runtime.config();
+    let mut view = settings_view(&config);
+    if let Some(items) = view["emby_servers"].as_array_mut() {
+        for (item, server) in items.iter_mut().zip(&config.emby_servers) {
+            match runtime.management_key(server) {
+                Ok(key) => item["management_key_set"] = json!(!key.is_empty()),
+                Err(err) => return err.into_response(),
+            }
+        }
+    }
+    Json(json!({"success": true, "data": view})).into_response()
 }
 
 async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
     if let Err(err) = authorize_request(&runtime, &request) {
         return err.into_response();
     }
+    let local = require_local_admin(&runtime, request.headers()).is_ok()
+        || legacy_query_token(&runtime, &request);
     let bytes = match axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024).await {
         Ok(bytes) => bytes,
         Err(err) => return bad(&format!("body: {err}")),
@@ -666,16 +820,56 @@ async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> 
         Ok(next) => next,
         Err(err) => return bad(&err),
     };
+    let edited_keys = payload["emby_servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(&next.emby_servers)
+        .filter(|(entry, _)| {
+            entry["clear_management_api_key"] == true
+                || entry["management_api_key"]
+                    .as_str()
+                    .is_some_and(|key| !key.trim().is_empty())
+        });
+    if !local
+        && (next.server.admin_token != current.server.admin_token
+            || next.server.admin_username != current.server.admin_username
+            || next.server.file_id_cache_file != current.server.file_id_cache_file
+            || next.server.geoip_database != current.server.geoip_database
+            || edited_keys.clone().next().is_some()
+            || payload["media_automation"].is_object())
+    {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "请使用本地管理员入口修改管理凭据或数据库路径",
+        )
+        .into_response();
+    }
+    for (_, server) in edited_keys {
+        if let Some(key) = server
+            .management_api_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            && let Err(err) = EmbyAdmin::new(server.host.trim_end_matches('/'), key)
+                .validate_key()
+                .await
+        {
+            return ApiError::from(err).into_response();
+        }
+    }
     match runtime.apply(next).await {
-        Ok(saved) => Json(json!({
-            "success": true,
-            "data": {
-                "ports": saved.ports,
-                "removed": saved.removed,
-                "admin_port_changed": saved.admin_port_changed,
-            }
-        }))
-        .into_response(),
+        Ok(saved) => {
+            runtime.media_sync.wake();
+            Json(json!({
+                "success": true,
+                "data": {
+                    "ports": saved.ports,
+                    "removed": saved.removed,
+                    "admin_port_changed": saved.admin_port_changed,
+                }
+            }))
+            .into_response()
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"success": false, "error": err})),
@@ -814,4 +1008,39 @@ async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
         }
     }
     Json(json!({"success": true, "message": "已清空所有缓存"})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_credentials_are_masked_and_only_reused_for_the_same_host() {
+        let config = Config {
+            emby_servers: vec![EmbyServer {
+                management_api_key: Some("test-fixture-key".into()),
+                ..EmbyServer::default()
+            }],
+            ..Config::default()
+        };
+        let mut payload = settings_view(&config);
+        assert!(!payload.to_string().contains("test-fixture-key"));
+        let restored = config_from_payload(&payload, &config).unwrap();
+        assert_eq!(
+            restored.emby_servers[0].management_api_key.as_deref(),
+            Some("test-fixture-key")
+        );
+
+        payload["emby_servers"][0]["host"] = json!("http://127.0.0.1:9000");
+        let different_host = config_from_payload(&payload, &config).unwrap();
+        assert_eq!(different_host.emby_servers[0].management_api_key, None);
+
+        payload["emby_servers"][0]["host"] = json!(config.emby_servers[0].host);
+        payload["emby_servers"][0]["clear_management_api_key"] = json!(true);
+        let cleared = config_from_payload(&payload, &config).unwrap();
+        assert_eq!(
+            cleared.emby_servers[0].management_api_key.as_deref(),
+            Some("")
+        );
+    }
 }

@@ -339,6 +339,7 @@ fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>
         http: reqwest::Client::new(),
         rewrite_cors_js: false,
         verify: false,
+        trusted_proxies: Vec::new(),
         server,
     });
     (proxy, stub)

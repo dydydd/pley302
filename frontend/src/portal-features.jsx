@@ -20,9 +20,10 @@ function mediaInput(item) {
   };
 }
 
-export function Poster({ src }) {
-  const [failed, setFailed] = useState(false);
-  return src && !failed ? <img src={src} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
+export function Poster({ src, fallback }) {
+  const [failed, setFailed] = useState([]);
+  const image = [src, fallback].find((candidate) => candidate && !failed.includes(candidate));
+  return image ? <img src={image} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setFailed((previous) => [...previous, image])} />
     : <span className="poster-fallback"><Film size={24} aria-hidden="true" /><span>暂无海报</span></span>;
 }
 

@@ -1,9 +1,13 @@
+use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 
 use crate::emby::{self, PlaybackLogins};
+use crate::geoip::GeoIp;
+use crate::playback::{LiveDetails, device_key, poster_item};
 use crate::portal_store::Viewing;
 
 pub(crate) fn now_ms() -> i64 {
@@ -37,13 +41,22 @@ pub(crate) struct Observation {
     pub(crate) report: Report,
     pub(crate) payload: Value,
     pub(crate) observed_at: i64,
+    pub(crate) user_agent: String,
+    pub(crate) ip: Option<IpAddr>,
 }
 
 /// Database operations the viewing history recorder needs.
 pub(crate) trait WatchStore: PlaybackLogins {
     fn pley_username(&self, server: &str, id: &str) -> Result<Option<String>, String>;
     fn known_viewing(&self, key: &str) -> bool;
-    fn record_viewing(&self, event: Viewing, started: bool) -> Result<(), String>;
+    fn record_viewing(
+        &self,
+        event: Viewing,
+        started: bool,
+        region: Option<(String, String)>,
+    ) -> Result<bool, String>;
+    fn geoip(&self) -> Option<Arc<GeoIp>>;
+    fn note_playback(&self, key: String, details: LiveDetails, stopped: bool);
 }
 
 impl Observation {
@@ -59,6 +72,8 @@ impl Observation {
             report,
             payload,
             observed_at,
+            user_agent,
+            ip,
         } = self;
         let item = payload["ItemId"]
             .as_str()
@@ -110,9 +125,12 @@ impl Observation {
                 .take(240)
                 .collect::<String>()
         };
-        if let Err(err) = store.record_viewing(
+        let playback_device = device_key(&user.id, device);
+        let stopped = matches!(report, Report::Stopped);
+        let region = ip.and_then(|ip| store.geoip()?.audience_region(ip));
+        let result = store.record_viewing(
             Viewing {
-                key,
+                key: key.clone(),
                 server: server.into(),
                 user_id: user.id,
                 username,
@@ -125,11 +143,26 @@ impl Observation {
                 watched: 0,
                 position_ticks: payload["PositionTicks"].as_i64().unwrap_or(0),
                 paused: payload["IsPaused"].as_bool().unwrap_or(false),
-                stopped: matches!(report, Report::Stopped),
+                stopped,
+                user_agent,
+                playback_device,
             },
             matches!(report, Report::Started),
-        ) {
-            tracing::warn!(%err, "could not record playback");
+            region,
+        );
+        match result {
+            Ok(true) => store.note_playback(
+                key,
+                LiveDetails {
+                    observed_at,
+                    ip,
+                    runtime: item_info["RunTimeTicks"].as_i64(),
+                    poster_id: poster_item(&item_info),
+                },
+                stopped,
+            ),
+            Ok(false) => {}
+            Err(err) => tracing::warn!(%err, "could not record playback"),
         }
     }
 }

@@ -19,7 +19,7 @@ const toggles = {
   rewrite_cors_js: '修补网页播放器 CORS',
 };
 
-export function savePayload(settings) {
+export function savePayload(settings, canManageCredentials) {
   const { server, p115 } = settings;
   const numbers = Object.fromEntries(numericFields.map(({ key, label, min = 0 }) => {
     const value = Number(server[key] || min);
@@ -32,6 +32,7 @@ export function savePayload(settings) {
       admin_token: server.admin_token?.trim() ?? '',
       admin_username: server.admin_username?.trim() ?? '',
       file_id_cache_file: server.file_id_cache_file?.trim() ?? '',
+      ...(canManageCredentials && { geoip_database: server.geoip_database?.trim() ?? '' }),
       ...numbers,
       verify_redirect: Boolean(server.verify_redirect),
       rewrite_cors_js: Boolean(server.rewrite_cors_js),
@@ -41,23 +42,24 @@ export function savePayload(settings) {
       user_agent: p115.user_agent?.trim() ?? '',
     },
     emby_servers: settings.emby_servers,
+    ...(canManageCredentials && settings.media_automation && { media_automation: settings.media_automation }),
   };
 }
 
 const pages = {
-  servers: ['SERVERS', '服务器', '管理媒体服务器、反代端口和路径规则。更改在「保存并应用」后生效。'],
+  servers: ['SERVERS', '服务器', '管理媒体服务器地址、管理 API Key、反代端口和路径规则。'],
   p115: ['CLOUD DRIVE', '115 网盘', '配置提供影片文件的 115 主号。用户在「我的」扫码绑定个人播放账号。'],
-  settings: ['SETTINGS', '设置', '管理控制台访问、TMDB 凭据与缓存参数。'],
+  settings: ['SETTINGS', '设置', '管理控制台访问、媒体订阅与缓存参数。'],
 };
 
-export function Configuration({ page, settings, resource, onEdit, saving, children }) {
+export function Configuration({ page, settings, resource, onEdit, saving, canManageCredentials, children }) {
   const [eyebrow, title, description] = pages[page];
   return <>
     <PageHeading eyebrow={eyebrow} title={title} description={description} />
     {!settings ? <ResourceState resource={resource} loading="正在读取配置…" /> : <fieldset className="configuration" disabled={saving}>
-      {page === 'servers' && <Servers servers={settings.emby_servers} onEdit={onEdit} />}
+      {page === 'servers' && <Servers servers={settings.emby_servers} onEdit={onEdit} canManageCredentials={canManageCredentials} />}
       {page === 'p115' && <Drive settings={settings} onEdit={onEdit} />}
-      {page === 'settings' && <Settings settings={settings} onEdit={onEdit} />}
+      {page === 'settings' && <Settings settings={settings} onEdit={onEdit} canManageCredentials={canManageCredentials} />}
     </fieldset>}
     {children}
   </>;
@@ -65,7 +67,7 @@ export function Configuration({ page, settings, resource, onEdit, saving, childr
 
 const defaultServer = { name: 'emby', host: 'http://127.0.0.1:8096', proxy_port: 8098, switch: true };
 
-function Servers({ servers, onEdit }) {
+function Servers({ servers, onEdit, canManageCredentials }) {
   const [editing, setEditing] = useState(null);
   const [removing, setRemoving] = useState(null);
 
@@ -81,6 +83,9 @@ function Servers({ servers, onEdit }) {
         <div><dt>路径替换</dt><dd>{(server.filepath_mapping ?? '').split('\n').filter(Boolean).length} 条</dd></div>
         <div><dt>strm 目录</dt><dd>{(server.library_roots ?? '').split('\n').find(Boolean) || '—'}</dd></div>
         <div><dt>公网地址</dt><dd>{server.public_address || '—'}</dd></div>
+        {canManageCredentials && <div><dt>管理 API Key</dt>
+          <dd>{server.clear_management_api_key ? '待清除' : server.management_api_key ? '待验证' : server.management_key_set ? '已配置' : '待配置'}</dd>
+        </div>}
       </dl>
       <footer className="actions">
         <Button onClick={() => setEditing(index)}>编辑</Button>
@@ -90,7 +95,7 @@ function Servers({ servers, onEdit }) {
         <Button variant="ghost" onClick={() => setRemoving(index)}>删除</Button>
       </footer>
     </article>)}</div> : <Empty icon={Server}>还没有服务器。点击「添加服务器」创建配置。</Empty>}
-    {editing != null && <ServerEditor server={servers[editing] ?? defaultServer} isNew={editing === -1} onClose={() => setEditing(null)}
+    {editing != null && <ServerEditor server={servers[editing] ?? defaultServer} isNew={editing === -1} canManageCredentials={canManageCredentials} onClose={() => setEditing(null)}
       onSave={(server) => {
         onEdit((next) => {
           if (editing === -1) next.emby_servers.push(server);
@@ -106,14 +111,21 @@ function Servers({ servers, onEdit }) {
   </Panel>;
 }
 
-function ServerEditor({ server, isNew, onClose, onSave }) {
+function ServerEditor({ server, isNew, canManageCredentials, onClose, onSave }) {
+  const [clearKey, setClearKey] = useState(Boolean(server.clear_management_api_key));
   function submit(event) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
+    const host = fields.get('host').trim().replace(/\/+$/, '');
+    const sameHost = host === server.host?.replace(/\/+$/, '');
+    const newKey = fields.get('management_api_key')?.trim();
     onSave({
       ...server,
+      management_key_set: sameHost && server.management_key_set,
+      management_api_key: clearKey ? undefined : newKey || (sameHost ? server.management_api_key : undefined),
+      clear_management_api_key: canManageCredentials && clearKey,
       name: fields.get('name').trim() || 'emby',
-      host: fields.get('host').trim(),
+      host,
       proxy_port: Number(fields.get('proxy_port')),
       public_address: fields.get('public_address').trim(),
       filepath_mapping: fields.get('filepath_mapping'),
@@ -136,6 +148,17 @@ function ServerEditor({ server, isNew, onClose, onSave }) {
           </Field>
           <Field label="公网地址（可选）"><input name="public_address" defaultValue={server.public_address} placeholder="https://media.example.com" /></Field>
         </div>
+        {canManageCredentials && <div className="form-stack server-management-key">
+          <Field label="上游管理 API Key" hint={server.management_key_set || server.management_api_key
+            ? '留空保留现有密钥。保存并应用时验证新密钥。'
+            : '填写此服务器签发的密钥，用于用户管理和上游播放会话。'}>
+            <input name="management_api_key" type="password" autoComplete="new-password" maxLength={1024}
+              placeholder={server.management_key_set || server.management_api_key ? '已配置 · 输入可替换' : ''}
+              disabled={clearKey} />
+          </Field>
+          {(server.management_key_set || server.management_api_key) && <Check checked={clearKey}
+            onChange={(event) => setClearKey(event.target.checked)}>保存时清除此服务器的管理 API Key</Check>}
+        </div>}
         <Field label="路径替换" hint="每行一条，格式为 a => b。">
           <textarea name="filepath_mapping" rows={2} defaultValue={server.filepath_mapping} placeholder="/mnt/cloud/115/Media => /Media" />
         </Field>
@@ -156,8 +179,12 @@ function ServerEditor({ server, isNew, onClose, onSave }) {
   </Modal>;
 }
 
-function Settings({ settings, onEdit }) {
+function Settings({ settings, onEdit, canManageCredentials }) {
   const server = settings.server;
+  const automation = settings.media_automation ?? {};
+  const setAutomation = (key, value) => onEdit((next) => {
+    next.media_automation = { ...next.media_automation, [key]: value };
+  });
   const field = (key) => ({
     value: server[key] ?? '',
     onChange: (event) => {
@@ -178,6 +205,33 @@ function Settings({ settings, onEdit }) {
         </Field>
       </div>
     </Panel>
+    {canManageCredentials && <Panel title="MoviePilot">
+      <div className="panel-body form-stack">
+        <div className="form-grid">
+          <Field label="MoviePilot v3 地址" hint="填写 pley302 可访问的 MoviePilot 地址。">
+            <input type="url" placeholder="http://192.168.1.10:3000" value={automation.moviepilot_url ?? ''}
+              onChange={(event) => setAutomation('moviepilot_url', event.target.value)} />
+          </Field>
+          <Field label="MoviePilot API Key" hint={automation.moviepilot_key_set ? '留空保留密钥，更换地址时请重新填写。' : '填写 MoviePilot 的 API_TOKEN。'}>
+            <input type="password" autoComplete="new-password" value={automation.moviepilot_key ?? ''}
+              onChange={(event) => setAutomation('moviepilot_key', event.target.value)} />
+          </Field>
+        </div>
+        <div>
+          <Check checked={Boolean(automation.auto_repair)} onChange={(event) => setAutomation('auto_repair', event.target.checked)}>
+            自动补全扫描到的缺集
+          </Check>
+          <p className="muted">开启后，扫描发现的缺集会自动按季交给 MoviePilot。求片仍需要管理员审批。</p>
+        </div>
+      </div>
+    </Panel>}
+    {canManageCredentials && <Panel title="播放地区">
+      <div className="panel-body form-grid">
+        <Field label="GeoIP 数据库路径" hint="填写服务器上 City 或 Country .mmdb 文件的路径。地区在本机查询。">
+          <input {...field('geoip_database')} placeholder="/data/geoip.mmdb" spellCheck={false} />
+        </Field>
+      </div>
+    </Panel>}
     <Panel title="缓存与调优">
       <div className="panel-body form-stack">
         <div className="form-grid">

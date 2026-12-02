@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
@@ -17,6 +17,8 @@ use libsqlite3_sys as _;
 use sha1::{Digest, Sha1};
 
 use crate::emby::PlaybackLogins;
+use crate::geoip::GeoIp;
+use crate::playback::LivePlayback;
 use crate::schema::{absent, flat, listings, nodes, playback_logins, pley_usernames, rapid_copies};
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
@@ -54,6 +56,8 @@ pub struct Stats {
 /// The SQLite index and playback data shared by the proxy listeners.
 pub struct Library {
     conn: Mutex<SqliteConnection>,
+    pub(crate) live_playback: LivePlayback,
+    geoip: RwLock<Option<Arc<GeoIp>>>,
     path: Option<PathBuf>,
     ttl: u64,
 }
@@ -87,6 +91,8 @@ impl Library {
             .map_err(|err| format!("{}: {err}", path.display()))?;
         let library = Self {
             conn: Mutex::new(conn),
+            live_playback: LivePlayback::default(),
+            geoip: RwLock::default(),
             path: Some(path.to_path_buf()),
             ttl: ttl.max(60),
         };
@@ -100,11 +106,21 @@ impl Library {
         let conn = SqliteConnection::establish(":memory:").map_err(|err| err.to_string())?;
         let library = Self {
             conn: Mutex::new(conn),
+            live_playback: LivePlayback::default(),
+            geoip: RwLock::default(),
             path: None,
             ttl: ttl.max(60),
         };
         library.prepare()?;
         Ok(library)
+    }
+
+    pub(crate) fn geoip(&self) -> Option<Arc<GeoIp>> {
+        self.geoip.read().ok().and_then(|geoip| geoip.clone())
+    }
+
+    pub(crate) fn set_geoip(&self, database: Option<Arc<GeoIp>>) {
+        *self.geoip.write().expect("GeoIP handle") = database;
     }
 
     fn prepare(&self) -> Result<(), String> {

@@ -8,21 +8,54 @@ import {
   Badge, Button, Confirm, DashedEmpty, Empty, Feedback, Field, Metric, Modal, PageHeading, Pagination, Panel,
   REQUEST_STATES, RequestBadge, ResourceState, Table, duration, useResource, useToast,
 } from './shared.jsx';
+import { AutomationStatus } from './media-automation.jsx';
+import { WatchCharts, WatchGeography, WatchPeriod } from './watch-charts.jsx';
 import { WatchTable } from './portal.jsx';
 
-export function WatchStatistics() {
+export function WatchStatistics({ local, theme }) {
+  const [days, setDays] = useState('30');
+  const [viewer, setViewer] = useState('');
   const resource = useResource(adminApi, '/api/v1/watch');
+  const viewers = useResource(adminApi, '/api/v1/watch/viewers');
+  const params = new URLSearchParams({ days });
+  const owner = viewers.data?.find((item) => JSON.stringify([item.server, item.user_id]) === viewer);
+  if (owner) {
+    params.set('server', owner.server);
+    params.set('user_id', owner.user_id);
+  }
+  const analytics = useResource(adminApi, '/api/v1/watch/analytics?' + params);
+  const geography = useResource(adminApi, local ? '/api/v1/watch/geography?days=' + days : null);
+
+  function refresh() {
+    resource.refresh();
+    viewers.refresh();
+    analytics.refresh();
+    geography.refresh();
+  }
+
   return <>
-    <PageHeading eyebrow="ANALYTICS" title="观影统计" description="查看全站的观看时长、播放次数和最近播放记录。"
-      actions={<Button variant="primary" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
-    <ResourceState resource={resource} loading="正在读取观影记录…">{(data) => <>
-      <div className="metric-row">
-        <Metric label="累计观看" value={duration(data.watched)} icon={Clock3} tone="sky" />
-        <Metric label="播放次数" value={data.sessions} icon={Play} tone="emerald" />
-        <Metric label="观影用户" value={data.viewers} icon={Users} tone="violet" />
+    <PageHeading eyebrow="ANALYTICS" title="观影统计"
+      actions={<Button variant="primary" icon={RefreshCw} onClick={refresh} disabled={resource.loading}>刷新</Button>} />
+    <ResourceState resource={resource} loading="正在读取观影记录…">{(data) => <div className="metric-row">
+      <Metric label="累计观看" value={duration(data.watched)} icon={Clock3} tone="sky" />
+      <Metric label="累计播放" value={data.sessions} icon={Play} tone="emerald" />
+      <Metric label="累计观影用户" value={data.viewers} icon={Users} tone="violet" />
+    </div>}</ResourceState>
+    <div className="toolbar-card account-admin-toolbar">
+      <div className="actions">
+        <WatchPeriod value={days} onChange={setDays} />
+        <SelectMenu aria-label="观影用户" value={viewer} onChange={setViewer}
+          options={[[ '', '全站用户' ], ...(viewers.data ?? []).map((item) => [
+            JSON.stringify([item.server, item.user_id]),
+            [item.username || item.user_id, item.server_name].filter(Boolean).join(' · '),
+          ])]} />
       </div>
-      <Panel title="全站最近播放"><WatchTable recent={data.recent} admin /></Panel>
-    </>}</ResourceState>
+      <small className="muted">按北京时间的开播日统计</small>
+    </div>
+    <Feedback>{viewers.error}</Feedback>
+    <WatchCharts resource={analytics} />
+    {local && <WatchGeography resource={geography} theme={theme} />}
+    {resource.data && <Panel title="全站最近播放"><WatchTable recent={resource.data.recent} admin /></Panel>}
   </>;
 }
 
@@ -40,6 +73,14 @@ export function Requests() {
     if (data && data.page > pages) setPage(pages);
   }, [data, pages]);
 
+  useEffect(() => {
+    if (!data?.items.some((item) => item.automation_status && item.status === 'approved')) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') resource.refresh();
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [data, resource.refresh]);
+
   return <>
     <PageHeading eyebrow="REQUESTS" title="求片管理" description="审核用户提交的电影和剧集求片，更新状态与处理说明。"
       actions={<Button variant="primary" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
@@ -55,7 +96,7 @@ export function Requests() {
         ? <ul className="admin-request-list">{items.map((item) => <li key={item.id}>
           <span className="list-icon"><Film size={18} aria-hidden="true" /></span>
           <div className="request-title"><strong>{item.title}</strong><small>{item.kind === 'tv' ? '电视剧' : '电影'} · {item.username} · {item.support_count ?? 0} 人支持</small>
-            {item.note && <p>{item.note}</p>}</div>
+            {item.note && <p>{item.note}</p>}<AutomationStatus item={item} /></div>
           <time className="muted">{new Date(item.created_at).toLocaleString()}</time>
           <RequestBadge status={item.status} />
           <Button onClick={() => { setMessage(''); setEditing(item); }} aria-label={'处理 ' + item.title}>处理</Button>
@@ -153,6 +194,7 @@ function RequestEditor({ item, onClose, onSaved }) {
         <div><strong>{item.title}</strong><p className="muted">{item.username} · {new Date(item.created_at).toLocaleString()}</p></div>
         <Field label="处理状态"><SelectMenu name="status" data-initial-focus defaultValue={item.status}
           disabled={saving} options={Object.entries(REQUEST_STATES)} /></Field>
+        {item.status === 'pending' && <p className="muted">审批通过后将进入自动处理，Emby 核实入库后会自动完成。</p>}
         <Field label="处理说明" hint="说明会显示在用户的求片进度中。">
           <textarea name="note" defaultValue={item.note} maxLength={500} rows={4} disabled={saving} />
         </Field>

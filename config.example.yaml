@@ -18,6 +18,10 @@ server:
   rewrite_cors_js: true          # 修补网页播放器的 crossorigin
   verify_redirect: false         # 回 302 前先 HEAD 一下直链
   log_level: info
+  # 可选，部署机器上 City/Country MMDB 文件路径，用来离线查看播放 IP 的地区。
+  geoip_database: ""
+  # 只填写实际前置代理的对端 IP。仅信任这些地址送来的 X-Forwarded-For。
+  trusted_proxies: []
 
 p115:
   # 浏览器里登录 115 后从开发者工具里取，整段贴进来
@@ -28,6 +32,12 @@ p115:
 # TMDB v3 API Key 或 API 读取令牌，也可通过 PLEY302_TMDB_TOKEN 环境变量配置
 tmdb_token: ""
 
+# 审批通过的求片可由 MoviePilot v3 下载。自动补集默认关闭。
+media_automation:
+  moviepilot_url: ""
+  moviepilot_key: ""             # MoviePilot 的 API_TOKEN
+  auto_repair: false
+
 emby_servers:
   - name: pley
     host: http://127.0.0.1:7539     # 上游 Emby/Pley 的地址
@@ -36,6 +46,8 @@ emby_servers:
     switch: true
     # 此服务器拥有控制台权限的媒体用户名，大小写与媒体账号一致
     portal_admins: []
+    # 可选。在上游签发，用于管理媒体账号、读取会话和核实媒体入库
+    # management_api_key: ""
     # 一行一个 a => b，最长前缀优先；b 可以是 115 路径、pickcode:xxx 或 https 地址
     filepath_mapping: /CloudNAS/CloudDrive/115open/emby => /emby
     local_filepath: ""              # 这些前缀由本服务发字节

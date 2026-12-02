@@ -1,7 +1,7 @@
 import { SelectMenu } from './select-menu.jsx';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Activity, ArrowRight, CheckCircle2, Clapperboard, Clock3, Cloud, Compass, Film,
+  Activity, ArrowRight, CalendarDays, CheckCircle2, Clapperboard, Clock3, Cloud, Compass, Film,
   Heart, History as HistoryIcon, LayoutGrid, ListVideo, Play, Plus, RefreshCw, Search, Send, Server,
   Settings2, Sparkles, Tv, User,
 } from 'lucide-react';
@@ -10,6 +10,8 @@ import {
   Pagination, Panel, RequestBadge, ResourceState, Shell, Table, ThemeButton, duration,
   portalApi, useResource, useTheme,
 } from './shared.jsx';
+import { AutomationStatus, Calendar, RequestDownloads } from './media-automation.jsx';
+import { WatchCharts, WatchPeriod } from './watch-charts.jsx';
 import { Account } from './account.jsx';
 import { PortalCache, useCachedPortalResource } from './portal-cache.jsx';
 import {
@@ -25,6 +27,7 @@ const navigation = [
   ] },
   { label: '服务', items: [
     { id: 'requests', label: '求片', icon: ListVideo },
+    { id: 'calendar', label: '追剧日历', icon: CalendarDays },
     { id: 'lines', label: '播放线路', icon: Server },
   ] },
   { label: '账户', items: [
@@ -36,7 +39,6 @@ const adminLink = { href: '/admin', label: '管理控制台', icon: Settings2 };
 const requestKey = (kind, id) => kind + ':' + id;
 const requestPages = (total) => Math.max(1, Math.ceil(total / 30));
 const shortDate = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
-const dayLabel = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
 
 function Login({ onLogin, theme, adminOnly }) {
   const sources = useResource(portalApi, '/servers');
@@ -188,6 +190,7 @@ export function PortalApp() {
     {page === 'discover' && <Discover load={load} query={catalog} onQuery={setCatalog} submitted={submitted} onSelect={setSelectedMedia} />}
     {page === 'favorites' && <Favorites load={load} version={favoriteVersion} onSelect={setSelectedMedia} onChange={refreshFavorites} />}
     {page === 'lines' && <PlaybackLines load={load} />}
+    {page === 'calendar' && <Calendar load={load} favoriteVersion={favoriteVersion} onSelect={setSelectedMedia} />}
     {page === 'history' && <PlaybackHistory load={load} />}
     {page === 'requests' && <RequestWorkspace load={load} page={requestPage} onPage={setRequestPage}
       submitted={submitted} remember={remember} version={requestVersion} onRequest={recordRequest} onSelect={setSelectedMedia} />}
@@ -383,40 +386,20 @@ function Discover({ load, query, onQuery, submitted, onSelect }) {
   </>;
 }
 
-function WatchChart({ weekly }) {
-  const amounts = new Map();
-  for (const [start, watched] of weekly) {
-    const day = new Date(start).toDateString();
-    amounts.set(day, (amounts.get(day) ?? 0) + watched);
-  }
-  const today = new Date();
-  const days = Array.from({ length: 7 }, (_, index) => {
-    const date = new Date(today);
-    date.setDate(date.getDate() - 6 + index);
-    return { label: dayLabel.format(date), amount: amounts.get(date.toDateString()) ?? 0 };
-  });
-  const peak = Math.max(1, ...days.map(({ amount }) => amount));
-
-  return <Panel title="近 7 天观看趋势" className="chart-panel" actions={<span className="muted">观看时长</span>}>
-    <ul className="watch-chart">{days.map(({ label, amount }, index) => <li key={label}>
-      <span className="watch-value">{amount >= 60 ? Math.round(amount / 60) + ' 分' : amount + ' 秒'}</span>
-      <div className="watch-track" aria-hidden="true"><div style={{ '--bar-height': (amount / peak) * 100 + '%' }} /></div>
-      <span className={index === 6 ? 'watch-today' : ''}>{index === 6 ? '今天' : label}</span>
-    </li>)}</ul>
-  </Panel>;
-}
-
 function PlaybackHistory({ load }) {
   const resource = useCachedPortalResource(load, '/watch', 30_000);
   const [kind, setKind] = useState('all');
+  const [days, setDays] = useState('30');
+  const analytics = useCachedPortalResource(load, '/watch/analytics?days=' + days, 30_000);
+
+  function refresh() {
+    resource.refresh();
+    analytics.refresh();
+  }
 
   return <>
     <PageHeading eyebrow="PLAYBACK HISTORY" title="观影历史"
-      actions={<Button variant="primary" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
-    <div className="toolbar-card">
-      <SelectMenu aria-label="筛选媒体类型" value={kind} onChange={setKind}
-        options={[['all', '全部内容'], ['movie', '仅电影'], ['tv', '仅剧集']]} />
-    </div>
+      actions={<Button variant="primary" icon={RefreshCw} onClick={refresh} disabled={resource.loading}>刷新</Button>} />
     <ResourceState resource={resource} loading="正在读取观影历史…">{(data) => {
       const recent = data.recent ?? [];
       const movies = recent.filter((item) => !item.series);
@@ -430,9 +413,15 @@ function PlaybackHistory({ load }) {
           <Metric label="剧集历史" value={episodes.length} icon={Clapperboard} tone="sky" />
           <Metric label="最近播放" value={last} icon={Clock3} tone="sky" />
         </div>
-        <WatchChart weekly={data.weekly} />
-        <div className="section-head"><h2>播放时间线</h2></div>
-        <Panel title="最近播放记录"><WatchTable recent={filtered} /></Panel>
+        <div className="toolbar-card account-admin-toolbar">
+          <WatchPeriod value={days} onChange={setDays} />
+          <small className="muted">按北京时间的开播日统计</small>
+        </div>
+        <WatchCharts resource={analytics} />
+        <Panel title="最近播放记录" actions={<SelectMenu aria-label="筛选媒体类型" value={kind} onChange={setKind}
+          options={[[ 'all', '全部内容' ], [ 'movie', '仅电影' ], [ 'tv', '仅剧集' ]]} />}>
+          <WatchTable recent={filtered} />
+        </Panel>
       </>;
     }}</ResourceState>
   </>;
@@ -453,6 +442,15 @@ function RequestWorkspace({ load, page, onPage, submitted, remember, version, on
   useEffect(() => {
     if (tickets.data) remember(tickets.data.items.map((item) => requestKey(item.kind, item.tmdb_id)));
   }, [tickets.data, remember]);
+
+  const hasApproved = tickets.data?.items.some((item) => item.status === 'approved');
+  useEffect(() => {
+    if (!hasApproved) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') tickets.refresh();
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [hasApproved, tickets.refresh]);
 
   const results = useMemo(() => {
     const items = searchRes.data?.items ?? [];
@@ -560,6 +558,7 @@ function RequestWorkspace({ load, page, onPage, submitted, remember, version, on
     </div>
 
     <div className="settings-stack">
+      <RequestDownloads items={ticketItems} />
       <RequestBoard load={load} version={version} onJoin={onRequest} />
 
       <Panel title="我的求片记录" tone="violet" seamless>
@@ -568,7 +567,7 @@ function RequestWorkspace({ load, page, onPage, submitted, remember, version, on
             <span className="request-poster"><Poster src={item.poster} /></span>
             <div><strong>{item.title}</strong><div className="muted">
               {item.joined ? '同求 · ' : ''}{item.support_count ?? 0} 人支持 · {new Date(item.created_at).toLocaleString()}</div>
-              {item.note && <p>{item.note}</p>}</div>
+              {item.note && <p>{item.note}</p>}<AutomationStatus item={item} /></div>
             <RequestBadge status={item.status} />
           </li>)}</ul>
           : <div className="panel-body"><DashedEmpty icon={ListVideo} title="还没有求片记录" description="在上方搜索想看的电影或剧集即可发起求片。" /></div>}</ResourceState>

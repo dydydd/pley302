@@ -12,12 +12,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
+use crate::account_store::EXPIRED_MESSAGE;
 use crate::admin::Runtime;
 use crate::config::{Config, EmbyServer, Server, normalize_user_id, normalize_username};
 
 use crate::emby::{PLEY_COMPAT_TOKEN_PREFIX, PlaybackLogins};
 use crate::portal_store::WatchDashboard;
 use crate::tmdb::TmdbError;
+use crate::watch;
 
 mod folders;
 
@@ -198,6 +200,13 @@ pub(crate) fn session_access(
             authenticated_name, ..
         } => {
             let server = session.media_server(&config).ok_or_else(login)?;
+            if runtime
+                .library()
+                .account_expired(&session.server, &session.id, watch::now_ms())
+                .map_err(ApiError::storage)?
+            {
+                return Err(ApiError::new(StatusCode::UNAUTHORIZED, EXPIRED_MESSAGE));
+            }
             if authenticated_name.as_deref().is_some_and(|name| {
                 server
                     .portal_admins
@@ -371,6 +380,13 @@ async fn authenticate_media(
         .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "媒体服务器未返回用户身份"))?;
     if account["User"]["Policy"]["IsDisabled"] == true {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "此账号已被停用"));
+    }
+    if runtime
+        .library()
+        .account_expired(host, &id, watch::now_ms())
+        .map_err(ApiError::storage)?
+    {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, EXPIRED_MESSAGE));
     }
     let authenticated_name = if token.starts_with(PLEY_COMPAT_TOKEN_PREFIX) {
         runtime

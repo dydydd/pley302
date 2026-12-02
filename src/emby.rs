@@ -29,6 +29,15 @@ fn header<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a St
     })
 }
 
+fn authorization_field<'a>(fields: &'a str, name: &str) -> Option<&'a str> {
+    fields.split(',').find_map(|field| {
+        let (key, value) = field.trim().split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().trim_matches('"'))
+    })
+}
+
 pub fn api_key_from(query: &HashMap<String, String>, headers: &HashMap<String, String>) -> String {
     for name in [
         "api_key",
@@ -61,12 +70,8 @@ pub fn api_key_from(query: &HashMap<String, String>, headers: &HashMap<String, S
                 if scheme.eq_ignore_ascii_case("mediabrowser") && !fields.contains('=') {
                     return fields.trim().to_string();
                 }
-                for field in fields.split(',') {
-                    if let Some((key, value)) = field.trim().split_once('=')
-                        && key.trim().eq_ignore_ascii_case("token")
-                    {
-                        return value.trim().trim_matches('"').to_string();
-                    }
+                if let Some(token) = authorization_field(fields, "token") {
+                    return token.into();
                 }
             }
         }
@@ -87,6 +92,8 @@ pub(crate) trait PlaybackLogins: Sync {
 pub(crate) struct PlaybackUser {
     pub id: String,
     pub username: Option<String>,
+    pub can_play: bool,
+    pub can_download: bool,
 }
 
 pub(crate) async fn current_user(
@@ -177,7 +184,12 @@ pub(crate) async fn current_user(
                 .flatten()
         })
         .and_then(normalize_username);
-    Ok(PlaybackUser { id, username })
+    Ok(PlaybackUser {
+        id,
+        username,
+        can_play: user["Policy"]["EnableMediaPlayback"] != false,
+        can_download: user["Policy"]["EnableContentDownloading"] != false,
+    })
 }
 
 pub(crate) fn remember_playback_login(
@@ -240,6 +252,15 @@ pub fn device_id_from(
             && !value.is_empty()
         {
             return value.clone();
+        }
+    }
+    for name in ["x-emby-authorization", "authorization"] {
+        if let Some((scheme, fields)) =
+            header(headers, name).and_then(|value| value.split_once(' '))
+            && (scheme.eq_ignore_ascii_case("emby") || scheme.eq_ignore_ascii_case("mediabrowser"))
+            && let Some(id) = authorization_field(fields, "deviceid").filter(|id| !id.is_empty())
+        {
+            return id.into();
         }
     }
     String::new()

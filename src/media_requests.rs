@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::admin::{Runtime, require_admin};
+use crate::automation_store::{JobState, RequestTarget};
 use crate::library::Library;
+use crate::moviepilot::{ActiveDownload, DownloadProgress, Subscription};
 use crate::portal::{ApiError, ApiResult, Session, require_session};
 use crate::schema::{media_requests as rows, request_support as support};
 use crate::tmdb::{self, MediaKind};
@@ -82,8 +84,40 @@ struct MediaRequest {
     #[diesel(deserialize_as = String)]
     status: RequestStatus,
     note: String,
+    automation_status: String,
+    automation_note: String,
+    #[serde(skip_serializing)]
+    automation_target: String,
     created_at: i64,
     updated_at: i64,
+}
+
+impl MediaRequest {
+    fn downloads<'a>(&self, active: &'a [ActiveDownload]) -> Vec<&'a DownloadProgress> {
+        if self.status != RequestStatus::Approved
+            || self.automation_status != JobState::Submitted.value()
+        {
+            return Vec::new();
+        }
+        let season = if self.kind == MediaKind::Tv {
+            let Ok(target) = serde_json::from_str::<RequestTarget>(&self.automation_target) else {
+                return Vec::new();
+            };
+            Some(target.season)
+        } else {
+            None
+        };
+        let target = Subscription {
+            kind: self.kind,
+            tmdb_id: self.tmdb_id,
+            season,
+        };
+        active
+            .iter()
+            .filter_map(|item| item.progress(target))
+            .take(8)
+            .collect()
+    }
 }
 
 #[derive(Serialize)]
@@ -108,7 +142,12 @@ enum Scope<'a> {
 }
 
 impl Page {
-    fn load(db: &Library, scope: Scope<'_>, query: &PageQuery) -> ApiResult<Self> {
+    fn load(
+        db: &Library,
+        scope: Scope<'_>,
+        query: &PageQuery,
+        downloads: &[ActiveDownload],
+    ) -> ApiResult<Self> {
         let status = query
             .status
             .as_deref()
@@ -192,9 +231,12 @@ impl Page {
                     "joined": is_joined, "own": is_own, "created_at": row.created_at})
             } else {
                 let show_owner = is_own || matches!(scope, Scope::Admin);
+                let progress = row.downloads(downloads);
                 json!({ "id": row.id, "server": show_owner.then_some(row.server), "username": show_owner.then_some(row.username), "kind": row.kind,
                     "tmdb_id": row.tmdb_id, "title": row.title, "poster": row.poster, "status": row.status,
                     "note": row.note, "created_at": row.created_at, "updated_at": row.updated_at,
+                    "automation_status": row.automation_status,
+                    "automation_note": row.automation_note, "downloads": progress,
                     "support_count": count, "joined": is_joined, "own": is_own })
             }
         }).collect();
@@ -292,7 +334,14 @@ async fn user_list(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<Page>> {
     let session = require_session(&runtime, &headers)?;
-    Page::load(&runtime.library(), Scope::Mine(&session), &query).map(Json)
+    let downloads = runtime.media_sync.downloads(&runtime.config());
+    Page::load(
+        &runtime.library(),
+        Scope::Mine(&session),
+        &query,
+        &downloads,
+    )
+    .map(Json)
 }
 
 async fn active_list(
@@ -301,7 +350,7 @@ async fn active_list(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<Page>> {
     let user = require_session(&runtime, &headers)?;
-    Page::load(&runtime.library(), Scope::Active(&user), &query).map(Json)
+    Page::load(&runtime.library(), Scope::Active(&user), &query, &[]).map(Json)
 }
 
 async fn admin_list(
@@ -310,7 +359,7 @@ async fn admin_list(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<Page>> {
     require_admin(&runtime, &headers)?;
-    Page::load(&runtime.library(), Scope::Admin, &query).map(Json)
+    Page::load(&runtime.library(), Scope::Admin, &query, &[]).map(Json)
 }
 
 #[derive(Deserialize)]
@@ -521,6 +570,7 @@ async fn update(
                 "请选择处理结果，处理说明最多 500 字",
             )
         })?;
+    let _dispatch = runtime.media_sync.dispatch.lock().await;
     let db = runtime.library();
     let mut conn = db.lock().map_err(ApiError::storage)?;
     let current = conn
@@ -538,6 +588,29 @@ async fn update(
                     rows::updated_at.eq(watch::now_ms().max(input.updated_at.saturating_add(1))),
                 ))
                 .execute(conn)?;
+            if status == RequestStatus::Approved
+                && (previous.status != status
+                    || previous.automation_status.is_empty()
+                    || previous.automation_status == JobState::Error.value())
+            {
+                diesel::update(rows::table.find(id))
+                    .set((
+                        rows::automation_status.eq(JobState::Queued.value()),
+                        rows::automation_note.eq("等待自动处理"),
+                        rows::automation_target.eq(""),
+                        rows::automation_checked_at.eq(0),
+                    ))
+                    .execute(conn)?;
+            } else if status != RequestStatus::Approved && previous.status != status {
+                diesel::update(rows::table.find(id))
+                    .set((
+                        rows::automation_status.eq(""),
+                        rows::automation_note.eq(""),
+                        rows::automation_target.eq(""),
+                        rows::automation_checked_at.eq(0),
+                    ))
+                    .execute(conn)?;
+            }
             if previous.status != status
                 && let Some((title, summary)) = status.notice()
             {
@@ -559,6 +632,9 @@ async fn update(
             }
             err => ApiError::storage(err),
         })?;
+    if status == RequestStatus::Approved {
+        runtime.media_sync.wake();
+    }
     tracing::info!(id, "updated media request");
     Ok(Json(current))
 }
