@@ -117,34 +117,20 @@ cargo build --release
 
 systemd 单元见 `deploy/pley302.service`。
 
+## 用户面板与管理控制台
+
+- 管理端口上的 `/portal` 是用户入口。用户选择已启用的 Emby、Jellyfin 或 Pley 服务器，用自己的用户名和密码登录。原来的 `/` 是管理员入口，独立使用 `server.admin_token`。
+- 用户在「115 账号」里选目标目录，使用 115 App 扫码确认。Cookie 只保存在服务端，播放时优先使用扫码绑定的账号，公共小号配置继续服务其他用户。主号仍提供秒传片源。
+- 「观影记录」汇总经此代理上报的播放事件。观看时长根据播放进度和经过时间累计，暂停和向前拖进度不会把整段跳跃计入。历史从启用后开始记录。
+- 「求片」提供 TMDB 趋势、电影、电视剧和搜索。管理员在「设置 → 访问与求片」填入 TMDB API 读取令牌，或设置 `PLEY302_TMDB_TOKEN`。用户可以查看自己的求片状态，管理员在「求片管理」填写处理结果和说明。
+- 「观影统计」展示全站数据，「实时日志」使用 SSE 推送最近日志与新事件。反代管理端口时保留 SSE 流式响应并关闭响应缓冲。
+
+`server.file_id_cache_file` 指向包含个人绑定和记录的数据库，备份时保留该文件。若改用新路径，服务会打开新数据库。
+
 ## 索引
 
-115 那边的目录结构存在 SQLite 里，一行一个条目，树靠 `(parent, name)` 连起来：
-
-```sql
-CREATE TABLE nodes (            -- 目录树
-  row INTEGER PRIMARY KEY,      -- 0 是根
-  parent INTEGER NOT NULL,      -- 上一级目录的 row
-  name TEXT NOT NULL,
-  is_dir INTEGER NOT NULL,
-  cid TEXT,                     -- 115 的 id：目录是 cid，文件是 fid
-  pickcode TEXT,
-  size INTEGER,
-  seen_at INTEGER NOT NULL
-);
-CREATE UNIQUE INDEX nodes_key ON nodes(parent, name);
-
-CREATE TABLE listings (         -- 这个目录列过没有
-  row INTEGER PRIMARY KEY,
-  cid TEXT NOT NULL,
-  listed_at INTEGER NOT NULL
-);
-
-CREATE TABLE absent (           -- 刚查过、确实没有的目录
-  row INTEGER PRIMARY KEY,
-  seen_at INTEGER NOT NULL
-);
-```
+目录索引、个人 115 绑定、观影和求片保存在同一个 SQLite 文件。Rust 使用 Diesel 查询，
+建表和升级脚本放在 `migrations/`，进程启动时自动执行待应用的迁移。原有 SQLite 索引和秒传映射可以原地升级。
 
 **没有过期时间**：行一旦写进去就一直用，`file_id_ttl` 默认 `0`。索引只在两种情况下更新：
 
@@ -192,6 +178,6 @@ cookie 不会回显：接口只给 `cookie_set` 和一段提示（`UID=…`、�
 ## 测试
 
 ```bash
-cargo test        # 26 项：映射、缓存、封包（对官方客户端的已知向量）、PlaybackInfo 改写、端到端 302
+cargo test --all-targets
 cargo clippy --all-targets
 ```

@@ -204,6 +204,7 @@ impl Default for EmbyServer {
 #[serde(default)]
 pub struct Config {
     pub server: Server,
+    pub tmdb_token: String,
     pub p115: P115,
     pub emby_servers: Vec<EmbyServer>,
 }

@@ -9,7 +9,7 @@ server:
   redirect_cache_ttl: 900        # 直链缓存多久（秒）
   file_id_ttl: 0                 # 索引多久过期；0 = 永不过期，坏路径才重建
   relist_guard_seconds: 30       # 同一目录刚查过又没找到，这段时间内不再问
-  # 115 目录树的 SQLite 数据库；旧版的 file_ids.json 会在首次打开时导入
+  # SQLite 数据库，保存索引、观影、个人 115 绑定和求片；首次打开会导入旧索引
   file_id_cache_file: /data/library.sqlite3
   url_reuse_seconds: 60          # 刚换到的直链在这段时间内复用
   url_share_limit: 2             # 同一文件在突发里的共享次数，115 对并发开流敏感
@@ -29,6 +29,9 @@ p115:
     enabled: false        # 播放时将主号文件秒传到小号，再用小号取直链
     cookie: ""            # 另一个 115 账号的 Cookie
     target_cid: "0"       # 小号的目标目录 ID，0 代表根目录
+
+# TMDB API 读取令牌，也可通过 PLEY302_TMDB_TOKEN 环境变量配置
+tmdb_token: ""
 
 emby_servers:
   - name: pley

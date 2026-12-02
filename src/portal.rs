@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -17,8 +17,14 @@ const PORTAL: &str = include_str!("../assets/portal.html");
 const SESSION_COOKIE: &str = "pley302_portal";
 const SESSION_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 const QR_AGE: Duration = Duration::from_secs(180);
-type ApiError = (StatusCode, Json<Value>);
-type ApiResult<T> = Result<T, ApiError>;
+static LOGIN_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("login HTTP client")
+});
+pub(crate) type ApiError = (StatusCode, Json<Value>);
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 #[derive(Clone)]
 pub(crate) struct Session {
@@ -47,7 +53,7 @@ pub(crate) fn fail(status: StatusCode, message: &str) -> ApiError {
     (status, Json(json!({"error": message})))
 }
 
-fn storage_error(_: String) -> ApiError {
+pub(crate) fn storage_error(_: String) -> ApiError {
     fail(StatusCode::INTERNAL_SERVER_ERROR, "无法保存或读取面板数据")
 }
 
@@ -156,13 +162,14 @@ async fn login(
         .find(|server| server.proxy_port == input.server)
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "请选择已启用的服务器"))?;
     let host = server.host.trim_end_matches('/');
-    let reply = runtime
-        .http
+    use sha1::{Digest, Sha1};
+    let device = Sha1::digest(format!("{host}\n{username}"));
+    let authorization = format!(
+        r#"Emby Client="pley302", Device="Portal", DeviceId="pley302-{device:x}", Version="2.0""#
+    );
+    let reply = LOGIN_HTTP
         .post(format!("{host}/Users/AuthenticateByName"))
-        .header(
-            "X-Emby-Authorization",
-            r#"Emby Client="pley302", Device="Portal", DeviceId="pley302-portal", Version="2.0""#,
-        )
+        .header("X-Emby-Authorization", authorization)
         .json(&json!({"Username": input.username.trim(), "Pw": input.password}))
         .timeout(Duration::from_secs(15))
         .send()
@@ -190,6 +197,9 @@ async fn login(
         .as_str()
         .and_then(normalize_user_id)
         .ok_or_else(|| fail(StatusCode::BAD_GATEWAY, "媒体服务器未返回用户身份"))?;
+    if account["User"]["Policy"]["IsDisabled"] == true {
+        return Err(fail(StatusCode::UNAUTHORIZED, "此账号已被停用"));
+    }
     if token.starts_with(crate::emby::PLEY_COMPAT_TOKEN_PREFIX) {
         runtime
             .library()
@@ -331,6 +341,9 @@ async fn start_qr(
             .ok_or_else(unavailable)
     };
     let image = field("image_base64")?;
+    if !image.starts_with("iVBORw0KGgo") || image.len() > 512 * 1024 {
+        return Err(unavailable());
+    }
     *session = Some(Qr {
         uid: field("uid")?.into(),
         sign: field("sign")?.into(),

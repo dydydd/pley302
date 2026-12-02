@@ -78,3 +78,20 @@ diesel::table! {
         stopped -> Bool,
     }
 }
+
+diesel::table! {
+    media_requests (id) {
+        id -> BigInt,
+        server -> Text,
+        user_id -> Text,
+        username -> Text,
+        kind -> Text,
+        tmdb_id -> BigInt,
+        title -> Text,
+        poster -> Text,
+        status -> Text,
+        note -> Text,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+    }
+}

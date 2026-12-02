@@ -32,6 +32,8 @@
     </div>
     <nav class="nav" id="portal-nav" aria-label="用户面板">
       <button data-view="watch" aria-current="page">观影记录</button>
+      <button data-view="catalog">求片</button>
+      <button data-view="requests">我的求片</button>
       <button data-view="account">115 账号</button>
     </nav>
     <div class="side-foot"><button class="btn ghost" id="portal-theme" type="button">切换主题</button></div>
@@ -55,6 +57,42 @@
           <header><h2>最近播放</h2><span class="spacer"></span><button class="btn" id="watch-refresh">刷新</button></header>
           <div class="body overflow-table" id="watch-recent" aria-live="polite"><p class="section-note">正在载入观影记录…</p></div>
         </div>
+      </div>
+    </section>
+
+    <section class="view" data-page="catalog">
+      <div class="catalog-tools">
+        <div class="inline-actions" id="catalog-tabs" aria-label="求片分类">
+          <button class="btn primary" type="button" data-tab="trending" aria-pressed="true">趋势</button>
+          <button class="btn" type="button" data-tab="movie" aria-pressed="false">电影</button>
+          <button class="btn" type="button" data-tab="tv" aria-pressed="false">电视剧</button>
+        </div>
+        <form class="inline-actions" id="catalog-search">
+          <input id="catalog-query" type="search" aria-label="搜索片名" placeholder="搜索片名" maxlength="120" required>
+          <button class="btn" type="submit">搜索</button>
+        </form>
+      </div>
+      <div id="catalog-results" class="poster-grid" aria-live="polite"></div>
+      <div class="pagination inline-actions" id="catalog-pages" hidden>
+        <button class="btn" id="catalog-prev">上一页</button>
+        <span class="tabular" id="catalog-page"></span>
+        <button class="btn" id="catalog-next">下一页</button>
+      </div>
+      <footer class="tmdb-credit">
+        <a href="https://www.themoviedb.org/" aria-label="The Movie Database">
+          <img class="tmdb-logo" src="https://www.themoviedb.org/assets/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg" alt="TMDB">
+        </a>
+        <p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
+      </footer>
+    </section>
+
+    <section class="view" data-page="requests">
+      <div class="card">
+        <header><h2>求片进度</h2><span class="spacer"></span><button class="btn" id="my-requests-refresh">刷新</button></header>
+        <div class="body" id="my-requests-list" aria-live="polite"></div>
+      </div>
+      <div class="pagination inline-actions" id="my-requests-pages" hidden>
+        <button class="btn" id="my-requests-prev">上一页</button><span id="my-requests-page"></span><button class="btn" id="my-requests-next">下一页</button>
       </div>
     </section>
 

@@ -1,10 +1,11 @@
 const el = (id) => document.getElementById(id);
-const labels = { watch: '观影记录', account: '115 账号' };
+const labels = { watch: '观影记录', account: '115 账号', catalog: '求片', requests: '我的求片' };
 const clean = (text) => String(text ?? '').replace(/[&<>"']/g, (char) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 })[char]);
 let view = 'watch';
 let qrGeneration = 0;
+let sessionVersion = 0;
 let qrTimer;
 let account;
 
@@ -55,7 +56,12 @@ async function refreshProfile() {
 }
 
 async function showLogin() {
+  sessionVersion++;
   stopQr();
+  for (const id of ['watch-summary', 'watch-chart', 'watch-recent', 'catalog-results', 'my-requests-list']) el(id).replaceChildren();
+  submitted.clear();
+  requestPage = 1;
+  catalog = { tab: 'trending', q: '', page: 1 };
   el('portal-shell').hidden = true;
   el('login-view').hidden = false;
   el('login-pass').value = '';
@@ -86,6 +92,8 @@ async function navigate(next) {
   for (const page of document.querySelectorAll('[data-page]')) page.classList.toggle('active', page.dataset.page === view);
   feedback('portal-error', '');
   if (next === 'watch') await loadWatch();
+  if (next === 'catalog') await loadCatalog();
+  if (next === 'requests') await loadRequests();
 }
 
 function duration(seconds) {
@@ -100,21 +108,23 @@ function dayKey(date) {
 }
 
 async function loadWatch() {
+  const session = sessionVersion;
   el('watch-refresh').disabled = true;
   try {
     const data = await api('/watch');
+    if (session !== sessionVersion) return;
     el('watch-summary').innerHTML = [['累计观看', duration(data.watched)], ['播放次数', data.sessions]].map(([label, value]) =>
       `<div class="card stat"><div><div class="k">${clean(label)}</div><div class="v">${clean(value)}</div></div></div>`).join('');
     const days = Array.from({ length: 7 }, (_, index) => {
       const day = new Date();
       day.setDate(day.getDate() - 6 + index);
-      const amount = data.recent.filter((item) => dayKey(new Date(item.started_at)) === dayKey(day))
-        .reduce((total, item) => total + item.watched, 0);
+      const amount = data.weekly.filter(([start]) => dayKey(new Date(start)) === dayKey(day))
+        .reduce((total, [, watched]) => total + watched, 0);
       return { label: new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' }).format(day), amount };
     });
     const peak = Math.max(1, ...days.map(({ amount }) => amount));
     el('watch-chart').innerHTML = days.map(({ label, amount }) =>
-      `<div class="watch-bar"><span>${clean(label)}</span><div class="watch-track" aria-hidden="true"><span style="width:${amount * 100 / peak}%"></span></div><span class="watch-duration tabular">${Math.round(amount / 60)} 分</span></div>`).join('');
+      `<div class="watch-bar"><span>${clean(label)}</span><div class="watch-track" aria-hidden="true"><span style="width:${amount * 100 / peak}%"></span></div><span class="watch-duration tabular">${amount >= 60 ? Math.round(amount / 60) + ' 分' : amount + ' 秒'}</span></div>`).join('');
     el('watch-recent').innerHTML = data.recent.length
       ? `<table><thead><tr><th>片名</th><th>播放时间</th><th>观看时长</th></tr></thead><tbody>${
         data.recent.map((item) => `<tr><td>${clean(item.title || '媒体 ' + item.item_id)}${item.series ? `<div class="soft">${clean(item.series)}</div>` : ''}</td>
@@ -202,6 +212,119 @@ el('unbind').onclick = async () => {
     el('qr-status').textContent = '已解除绑定。';
   } catch (error) { el('qr-status').textContent = error.message; }
 };
+
+const statuses = { pending: '待处理', approved: '已通过', rejected: '未通过', fulfilled: '已完成' };
+const requestKey = (kind, id) => kind + ':' + id;
+const submitted = new Set();
+let catalog = { tab: 'trending', q: '', page: 1 };
+let catalogVersion = 0;
+let requestPage = 1;
+
+function poster(item) {
+  return item.poster
+    ? `<img loading="lazy" src="${clean(item.poster)}" alt="" referrerpolicy="no-referrer">`
+    : '<span class="poster-fallback">暂无海报</span>';
+}
+
+async function loadCatalog() {
+  const version = ++catalogVersion;
+  const mode = catalog.tab;
+  el('catalog-pages').hidden = true;
+  for (const button of el('catalog-tabs').querySelectorAll('[data-tab]')) {
+    const selected = mode === button.dataset.tab;
+    button.classList.toggle('primary', selected);
+    button.setAttribute('aria-pressed', String(selected));
+  }
+  el('catalog-results').innerHTML = '<p class="empty catalog-state">正在载入片单…</p>';
+  try {
+    const params = new URLSearchParams({ tab: mode, page: catalog.page, q: catalog.q });
+    const data = await api('/catalog?' + params);
+    if (version !== catalogVersion || view !== 'catalog') return;
+    el('catalog-results').innerHTML = data.items.length
+      ? data.items.map((item) => `<article class="card poster-card">
+          <div class="poster-image">${poster(item)}</div>
+          <div class="poster-info">
+            <h2 title="${clean(item.title)}">${clean(item.title)}</h2>
+            <div class="section-note">${item.kind === 'tv' ? '电视剧' : '电影'}${item.year ? ' · ' + clean(item.year) : ''}</div>
+            <button class="btn" type="button" data-tmdb="${item.id}" data-kind="${clean(item.kind)}" ${
+              submitted.has(requestKey(item.kind, item.id)) ? 'disabled>已提交' : '>求片'
+            }</button>
+          </div>
+        </article>`).join('')
+      : '<p class="empty catalog-state">暂无匹配的电影或电视剧。</p>';
+    el('catalog-pages').hidden = data.pages <= 1;
+    el('catalog-page').textContent = data.page + ' / ' + data.pages;
+    el('catalog-prev').disabled = data.page <= 1;
+    el('catalog-next').disabled = data.page >= data.pages;
+  } catch (error) {
+    if (version !== catalogVersion || view !== 'catalog') return;
+    if (error.status === 401) return showLogin();
+    el('catalog-results').innerHTML = `<p class="empty catalog-state">${clean(error.message)}</p>`;
+  }
+}
+el('catalog-tabs').onclick = (event) => {
+  const tab = event.target.closest('[data-tab]')?.dataset.tab;
+  if (tab) {
+    catalog = { tab, q: '', page: 1 };
+    el('catalog-query').value = '';
+    loadCatalog();
+  }
+};
+el('catalog-search').onsubmit = (event) => {
+  event.preventDefault();
+  const q = el('catalog-query').value.trim();
+  if (!q) return;
+  catalog = { tab: 'search', q, page: 1 };
+  loadCatalog();
+};
+el('catalog-prev').onclick = () => { catalog.page--; loadCatalog(); };
+el('catalog-next').onclick = () => { catalog.page++; loadCatalog(); };
+el('catalog-results').onclick = async (event) => {
+  const button = event.target.closest('button[data-tmdb]');
+  if (!button || button.disabled) return;
+  const { kind, tmdb } = button.dataset;
+  feedback('portal-error', '');
+  button.disabled = true;
+  button.textContent = '提交中…';
+  try {
+    await api('/requests', { method: 'POST', body: JSON.stringify({ kind, tmdb_id: Number(tmdb) }) });
+    submitted.add(requestKey(kind, tmdb));
+    button.textContent = '已提交';
+  } catch (error) {
+    button.textContent = '求片';
+    button.disabled = false;
+    feedback('portal-error', error.message);
+  }
+};
+async function loadRequests() {
+  const session = sessionVersion;
+  el('my-requests-refresh').disabled = true;
+  try {
+    const data = await api('/requests?page=' + requestPage);
+    if (session !== sessionVersion) return;
+    for (const item of data.items) submitted.add(requestKey(item.kind, item.tmdb_id));
+    const pages = Math.max(1, Math.ceil(data.total / 30));
+    el('my-requests-pages').hidden = pages <= 1;
+    el('my-requests-page').textContent = data.page + ' / ' + pages;
+    el('my-requests-prev').disabled = data.page <= 1;
+    el('my-requests-next').disabled = data.page >= pages;
+    el('my-requests-list').innerHTML = data.items.length
+      ? data.items.map((item) => `<article class="request-row">
+          <div class="request-poster">${poster(item)}</div>
+          <div><strong>${clean(item.title)}</strong>
+          <div class="section-note">${clean(new Date(item.created_at).toLocaleString())}</div>
+          ${item.note ? `<div class="section-note">${clean(item.note)}</div>` : ''}</div>
+          <span class="pill ${item.status === 'fulfilled' ? 'on' : ''}">${clean(statuses[item.status])}</span>
+        </article>`).join('')
+      : '<div class="empty">还没有求片记录。</div>';
+  } catch (error) {
+    if (error.status === 401) await showLogin();
+    else feedback('portal-error', error.message);
+  } finally { el('my-requests-refresh').disabled = false; }
+}
+el('my-requests-refresh').onclick = loadRequests;
+el('my-requests-prev').onclick = () => { requestPage--; loadRequests(); };
+el('my-requests-next').onclick = () => { requestPage++; loadRequests(); };
 
 theme(localStorage.getItem('pley302_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
 enter().catch(showLogin);

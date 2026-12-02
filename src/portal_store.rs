@@ -41,6 +41,7 @@ pub(crate) struct WatchDashboard {
     pub watched: i64,
     pub sessions: i64,
     pub viewers: i64,
+    pub weekly: Vec<(i64, i32)>,
     pub recent: Vec<Viewing>,
 }
 
@@ -185,10 +186,25 @@ impl Library {
             .select(Viewing::as_select())
             .load(&mut *conn)
             .map_err(|err| err.to_string())?;
+        let weekly = if let Some((server, user)) = owner {
+            viewings::table
+                .filter(
+                    viewings::server
+                        .eq(server)
+                        .and(viewings::user_id.eq(user))
+                        .and(viewings::started_at.ge(crate::watch::now_ms() - 8 * 86_400_000)),
+                )
+                .select((viewings::started_at, viewings::watched))
+                .load(&mut *conn)
+                .map_err(|err| err.to_string())?
+        } else {
+            Vec::new()
+        };
         Ok(WatchDashboard {
             watched: watched.unwrap_or(0),
             sessions,
             viewers,
+            weekly,
             recent,
         })
     }

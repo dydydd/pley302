@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -350,6 +350,34 @@ fn authorized(runtime: &Runtime, request: &Request) -> bool {
         .any(|(key, value)| key == "token" && value == token)
 }
 
+pub(crate) fn require_admin(runtime: &Runtime, headers: &HeaderMap) -> portal::ApiResult<()> {
+    let token = runtime.config().server.admin_token;
+    if token.is_empty() {
+        return Err(portal::fail(StatusCode::FORBIDDEN, "请先设置管理令牌"));
+    }
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        == Some(token.as_str())
+    {
+        return Ok(());
+    }
+    Err(portal::fail(StatusCode::UNAUTHORIZED, "管理令牌无效"))
+}
+
+async fn watch_stats(
+    State(runtime): State<Arc<Runtime>>,
+    headers: HeaderMap,
+) -> portal::ApiResult<Json<crate::portal_store::WatchDashboard>> {
+    require_admin(&runtime, &headers)?;
+    runtime
+        .library()
+        .watch_dashboard(None)
+        .map(Json)
+        .map_err(portal::storage_error)
+}
+
 fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -406,6 +434,8 @@ pub fn settings_view(config: &Config) -> Value {
             },
         },
         "emby_servers": servers,
+        "tmdb_token_set": !config.tmdb_token.trim().is_empty()
+            || std::env::var("PLEY302_TMDB_TOKEN").is_ok_and(|value| !value.trim().is_empty()),
     })
 }
 
@@ -490,6 +520,13 @@ fn user_accounts_from_payload(
 /// value, and a payload without `emby_servers` leaves the servers alone.
 pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, String> {
     let mut next = current.clone();
+    if let Some(token) = payload["tmdb_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        next.tmdb_token = token.to_string();
+    }
     if let Some(server) = payload.get("server").and_then(Value::as_object) {
         let pick_u64 =
             |key: &str, fallback: u64| server.get(key).and_then(Value::as_u64).unwrap_or(fallback);
@@ -633,6 +670,18 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
     Router::new()
         .route("/", get(panel))
         .merge(portal::routes())
+        .merge(crate::media_requests::routes())
+        .route("/api/v1/watch", get(watch_stats))
+        .route("/api/v1/logs", get(crate::logs::stream))
+        .route(
+            "/assets/admin.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../assets/admin.js"),
+                )
+            }),
+        )
         .route(
             "/assets/console.css",
             get(|| async {

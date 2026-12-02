@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use pley302::admin;
 use pley302::config::Config;
+use tracing_subscriber::prelude::*;
 
 fn config_path() -> PathBuf {
     if let Some(path) = std::env::args().nth(1) {
@@ -18,11 +19,13 @@ fn config_path() -> PathBuf {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    tracing_subscriber::registry()
+        .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .with(tracing_subscriber::fmt::layer())
+        .with(pley302::logs::Capture)
         .init();
 
     let path = config_path();
