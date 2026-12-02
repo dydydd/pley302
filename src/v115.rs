@@ -4,6 +4,7 @@
 
 use driver115::{Client, driver};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -13,12 +14,15 @@ use crate::cache::Redirects;
 use crate::library::{FileId, Library, Node, ROOT};
 use crate::mapping::{Kind, Target};
 use crate::metrics;
+use crate::rapid115::Rapid115;
 
 pub struct V115 {
     client: Client,
     ua: String,
     library: Arc<Library>,
     urls: Redirects,
+    rapid: Option<Arc<Rapid115>>,
+    rapid_users: Option<HashMap<String, Arc<Rapid115>>>,
     /// One gate per folder, so concurrent misses list it once.
     gates: Mutex<std::collections::HashMap<i64, Arc<AsyncMutex<()>>>>,
     /// How long a folder that came back without the file is left alone.
@@ -39,9 +43,27 @@ impl V115 {
             ua: ua.to_string(),
             library,
             urls: Redirects::new(reuse_secs, share_limit, 4096),
+            rapid: None,
+            rapid_users: None,
             gates: Mutex::new(std::collections::HashMap::new()),
             guard,
         }
+    }
+
+    pub(crate) fn with_rapid_accounts(
+        mut self,
+        rapid: Option<Arc<Rapid115>>,
+        users: Option<HashMap<String, Arc<Rapid115>>>,
+    ) -> Self {
+        self.rapid = rapid;
+        self.rapid_users = users;
+        self
+    }
+
+    pub(crate) fn has_user_account(&self, user_id: &str) -> bool {
+        self.rapid_users
+            .as_ref()
+            .is_some_and(|users| users.contains_key(user_id))
     }
 
     pub fn library(&self) -> &Arc<Library> {
@@ -81,6 +103,48 @@ impl V115 {
         user_agent: &str,
         fresh: bool,
     ) -> Result<String, String> {
+        self.resolve_for_user(target, user_agent, fresh, None).await
+    }
+
+    pub(crate) async fn resolve_for_user(
+        &self,
+        target: &Target,
+        user_agent: &str,
+        fresh: bool,
+        user_id: Option<&str>,
+    ) -> Result<String, String> {
+        let rapid = if let Some(users) = self.rapid_users.as_ref().filter(|_| target.needs_115()) {
+            Some(
+                user_id
+                    .and_then(|id| users.get(id))
+                    .ok_or("此用户没有配置自己的 115 Cookie")?,
+            )
+        } else {
+            self.rapid.as_ref().filter(|_| target.needs_115())
+        };
+        if let Some(rapid) = rapid {
+            let ua = if user_agent.is_empty() {
+                &self.ua
+            } else {
+                user_agent
+            };
+            let account = user_id.unwrap_or_default();
+            let key = &target.value;
+            if !fresh && let Some(url) = self.urls.reuse(key, ua, account) {
+                return Ok(url);
+            }
+            let file = if target.kind == Kind::Path {
+                self.lookup(key).await?
+            } else {
+                FileId {
+                    id: String::new(),
+                    pickcode: key.clone(),
+                }
+            };
+            let url = rapid.link(&self.client, &self.library, &file, ua).await?;
+            self.urls.put(key, ua, account, &url);
+            return Ok(url);
+        }
         match target.kind {
             Kind::Http => Ok(target.value.clone()),
             Kind::Local => Err("local paths are served by the proxy".into()),

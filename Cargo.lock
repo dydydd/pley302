@@ -1040,12 +1040,17 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "pley302"
 version = "2.0.0"
 dependencies = [
+ "aes",
  "async-trait",
  "axum",
  "base64 0.23.1",
  "bytes",
+ "cbc",
+ "crc32fast",
  "driver115",
  "http-body-util",
+ "lz4_flex",
+ "md5",
  "num-bigint",
  "regex",
  "reqwest",
@@ -1053,6 +1058,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha1",
  "thiserror",
  "tokio",
  "tokio-util",

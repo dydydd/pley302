@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::config::{normalize_user_id, normalize_username};
+
 #[derive(Debug, Clone)]
 pub struct UpstreamError {
     pub status: u16,
@@ -47,16 +49,115 @@ pub fn api_key_from(query: &HashMap<String, String>, headers: &HashMap<String, S
             return value.clone();
         }
     }
-    if let Some(value) = header(headers, "authorization") {
-        let lowered = value.to_ascii_lowercase();
-        if lowered.starts_with("mediabrowser ") || lowered.starts_with("bearer ") {
-            return value
-                .split_once(' ')
-                .map(|(_, rest)| rest.trim().to_string())
-                .unwrap_or_default();
+    for name in ["authorization", "x-emby-authorization"] {
+        if let Some((scheme, fields)) =
+            header(headers, name).and_then(|value| value.split_once(' '))
+        {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                return fields.trim().to_string();
+            }
+            if scheme.eq_ignore_ascii_case("emby") || scheme.eq_ignore_ascii_case("mediabrowser") {
+                if scheme.eq_ignore_ascii_case("mediabrowser") && !fields.contains('=') {
+                    return fields.trim().to_string();
+                }
+                for field in fields.split(',') {
+                    if let Some((key, value)) = field.trim().split_once('=')
+                        && key.trim().eq_ignore_ascii_case("token")
+                    {
+                        return value.trim().trim_matches('"').to_string();
+                    }
+                }
+            }
         }
     }
     String::new()
+}
+
+pub(crate) const PLEY_COMPAT_TOKEN_PREFIX: &str = "pley_ct_";
+
+pub(crate) struct PlaybackUser {
+    pub id: String,
+    pub username: Option<String>,
+}
+
+pub(crate) async fn current_user(
+    http: &reqwest::Client,
+    host: &str,
+    token: &str,
+) -> Result<PlaybackUser, UpstreamError> {
+    let unauthorized = || UpstreamError {
+        status: 401,
+        message: "请使用 Emby/Pley 用户登录令牌".into(),
+    };
+    let unavailable = || UpstreamError {
+        status: 502,
+        message: "Emby/Pley 无法验证当前登录用户（/Users/Me）".into(),
+    };
+    if token.is_empty() {
+        return Err(unauthorized());
+    }
+    let response = http
+        .get(format!("{}/Users/Me", host.trim_end_matches('/')))
+        .header("X-Emby-Token", token)
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    match response.status().as_u16() {
+        401 | 403 => return Err(unauthorized()),
+        status if !(200..300).contains(&status) => return Err(unavailable()),
+        _ => {}
+    }
+    let user: Value = response.json().await.map_err(|_| unavailable())?;
+    if user["Policy"]["IsDisabled"].as_bool() == Some(true) {
+        return Err(unauthorized());
+    }
+    let id = user
+        .get("Id")
+        .or_else(|| user.get("id"))
+        .and_then(Value::as_str)
+        .and_then(normalize_user_id)
+        .ok_or_else(unauthorized)?;
+    // Pley's compatibility DTO uses Name for the display name. Only an
+    // explicit username field or an observed successful login proves it.
+    let username = ["Username", "UserName", "username"]
+        .iter()
+        .find_map(|key| user[*key].as_str())
+        .or_else(|| {
+            (!token.starts_with(PLEY_COMPAT_TOKEN_PREFIX))
+                .then(|| {
+                    user.get("Name")
+                        .or_else(|| user.get("name"))
+                        .and_then(Value::as_str)
+                })
+                .flatten()
+        })
+        .and_then(normalize_username);
+    Ok(PlaybackUser { id, username })
+}
+
+/// Only a successful Pley login ties the submitted account name to the
+/// authenticated profile. Compatibility status and account ID come upstream.
+pub(crate) fn confirmed_pley_login(request: &[u8], response: &[u8]) -> Option<(String, String)> {
+    let reply: Value = serde_json::from_slice(response).ok()?;
+    if !reply["AccessToken"]
+        .as_str()?
+        .starts_with(PLEY_COMPAT_TOKEN_PREFIX)
+    {
+        return None;
+    }
+    let id = normalize_user_id(reply["User"]["Id"].as_str()?)?;
+    let request: Value = serde_json::from_slice(request).ok()?;
+    let mut names = request
+        .as_object()?
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("username"));
+    let username = normalize_username(names.next()?.1.as_str()?)?;
+    if names.next().is_some() {
+        return None;
+    }
+    Some((id, username))
 }
 
 pub fn device_id_from(
@@ -314,6 +415,11 @@ mod tests {
         headers.remove("X-Emby-Token");
         headers.insert("authorization".to_string(), "MediaBrowser abc".to_string());
         assert_eq!(api_key_from(&HashMap::new(), &headers), "abc");
+        headers.insert(
+            "authorization".into(),
+            "Emby UserId=\"unverified\", Token=\"account-token\"".into(),
+        );
+        assert_eq!(api_key_from(&HashMap::new(), &headers), "account-token");
     }
 
     #[test]

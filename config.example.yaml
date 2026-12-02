@@ -25,6 +25,10 @@ p115:
   # 换直链时用的 UA；播放器自己的 UA 会逐请求透传
   user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
   api: web
+  rapid_upload:
+    enabled: false        # 播放时将主号文件秒传到小号，再用小号取直链
+    cookie: ""            # 另一个 115 账号的 Cookie
+    target_cid: "0"       # 小号的目标目录 ID，0 代表根目录
 
 emby_servers:
   - name: pley
@@ -37,3 +41,9 @@ emby_servers:
     local_filepath: ""              # 这些前缀由本服务发字节
     direct_path: ""                 # 这些前缀直接交给上游
     library_roots: /media           # 扫这里的 .strm，按文件名还原路径
+    # 按用户秒传到各自的 115。省略此项使用共用设置。
+    # user_115_by_name:
+    #   "lin":                             # 用户登录播放器用的用户名
+    #     name: "小林"
+    #     cookie: "UID=...; CID=...; SEID=...; KID=..."
+    #     target_cid: "0"

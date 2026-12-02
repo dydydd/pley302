@@ -12,5 +12,6 @@ pub mod library;
 pub mod mapping;
 pub mod metrics;
 pub mod proxy;
+mod rapid115;
 pub mod resolver;
 pub mod v115;

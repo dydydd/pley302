@@ -10,14 +10,20 @@ keywords = ["115", "emby", "302", "streaming"]
 categories = ["web-programming::http-server"]
 
 [dependencies]
+aes = "0.8"
 axum = "0.8.9"
 base64 = "0.23.1"
+cbc = "0.1"
+crc32fast = "1"
 driver115 = { git = "https://github.com/dydydd/driver115", branch = "main" }
+lz4_flex = "0.11"
+md5 = "0.7"
 num-bigint = "0.5.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_yaml = "0.9.34"
+sha1 = "0.10"
 thiserror = "2.0.21"
 tower = "0.5"
 tokio = { version = "1.54.1", features = ["full"] }

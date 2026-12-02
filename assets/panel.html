@@ -90,6 +90,7 @@
   .btn.danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
   .btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
   .btn.icon { padding: 8px; }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
   .btn svg { width: 16px; height: 16px; }
   .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .toolbar .spacer { flex: 1; }
@@ -110,6 +111,7 @@
   .switch .track::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .15s; }
   .switch input:checked + .track { background: var(--accent); }
   .switch input:checked + .track::after { transform: translateX(18px); }
+  .switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 3px; }
 
   .srv-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
   .srv-head .ico { width: 34px; height: 34px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; }
@@ -139,6 +141,10 @@
   .pill { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-size: 12px; background: var(--surface-2); border: 1px solid var(--line); color: var(--muted); }
   .pill.on { background: var(--good-soft); border-color: transparent; color: var(--good); }
   .pill.off { background: var(--bad-soft); border-color: transparent; color: var(--bad); }
+  .user-accounts { margin-top: 16px; }
+  .user-tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+  .user-list { overflow-x: auto; }
+  .user-list td:last-child { white-space: nowrap; }
 
   @media (max-width: 860px) {
     .shell { grid-template-columns: 1fr; }
@@ -219,7 +225,7 @@
     <section class="view" data-page="p115">
       <div class="grid cols-2">
         <div class="card">
-          <header><h2>115 账号</h2><span class="spacer"></span><span class="pill" id="cookie-state">—</span></header>
+          <header><h2>115 主号</h2><span class="spacer"></span><span class="pill" id="cookie-state">—</span></header>
           <div class="body">
             <label class="field"><span>Cookie（留空表示不改动）</span>
               <textarea id="cookie" placeholder="UID=...; CID=...; SEID=...; KID=..."></textarea>
@@ -227,7 +233,27 @@
             </label>
             <div class="rowline">
               <button class="btn" id="test115">测试连通</button>
-              <span class="soft" id="test-result"></span>
+              <span class="soft" id="test-result" role="status"></span>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <header><h2>共用小号秒传</h2><span class="spacer"></span><span class="pill" id="rapid-cookie-state">—</span></header>
+          <div class="body">
+            <label class="field"><span>小号 Cookie（留空表示不改动）</span>
+              <textarea id="rapid-cookie" placeholder="UID=...; CID=...; SEID=...; KID=..." autocomplete="off" spellcheck="false"></textarea>
+              <div class="hint" id="rapid-cookie-hint">—</div>
+            </label>
+            <label class="field"><span>小号目标目录 ID</span>
+              <input id="rapid-target-cid" type="text" inputmode="numeric" placeholder="0 代表根目录">
+            </label>
+            <label class="switch">
+              <input id="rapid-enabled" type="checkbox"><span class="track" aria-hidden="true"></span>
+              <span>播放时秒传到小号</span>
+            </label>
+            <div class="rowline" style="margin-top:14px">
+              <button class="btn" id="test-rapid115">测试小号连通</button>
+              <span class="soft" id="test-rapid-result" role="status"></span>
             </div>
           </div>
         </div>
@@ -241,6 +267,22 @@
               <select id="api"><option value="web">web（网页版，登录态）</option><option value="app">app（客户端版）</option></select>
             </label>
           </div>
+        </div>
+      </div>
+      <div class="card user-accounts">
+        <header>
+          <h2>按用户绑定 115</h2>
+          <span class="pill" id="user-115-mode">共用设置</span>
+          <span class="spacer"></span>
+          <button class="btn primary" id="user-115-add">添加用户</button>
+        </header>
+        <div class="body">
+          <div class="user-tools">
+            <label class="field"><span>Emby/Pley 服务器</span><select id="user-115-server"></select></label>
+            <label class="field"><span>查找用户</span><input id="user-115-filter" type="search" placeholder="用户名或昵称"></label>
+          </div>
+          <div class="user-list" id="user-115-list"></div>
+          <button class="btn ghost" id="user-115-global" hidden>恢复共用设置</button>
         </div>
       </div>
     </section>
@@ -313,11 +355,42 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="user-115-editor" hidden>
+  <form class="modal" id="user-115-form" role="dialog" aria-modal="true" aria-labelledby="user-115-title">
+    <header><h3 id="user-115-title">添加用户绑定</h3></header>
+    <div class="body">
+      <label class="field"><span>Emby/Pley 登录用户名</span>
+        <input id="user-115-username" required maxlength="128" autocomplete="off" spellcheck="false">
+        <div class="hint">填写用户登录播放器时输入的用户名。</div>
+      </label>
+      <label class="field"><span>昵称（可选）</span><input id="user-115-name" maxlength="100"></label>
+      <label class="field"><span>用户自己的 115 Cookie</span>
+        <textarea id="user-115-cookie" placeholder="UID=...; CID=...; SEID=...; KID=..." autocomplete="off" spellcheck="false"></textarea>
+        <div class="hint" id="user-115-cookie-hint"></div>
+      </label>
+      <label class="field"><span>用户的目标目录 ID</span>
+        <input id="user-115-cid" required inputmode="numeric" pattern="[0-9]+" placeholder="0 代表根目录">
+      </label>
+      <div class="rowline">
+        <button class="btn" id="user-115-test" type="button">测试连通</button>
+        <span class="soft" id="user-115-test-result" role="status"></span>
+      </div>
+      <p class="hint" id="user-115-error" role="alert" hidden></p>
+    </div>
+    <footer>
+      <button class="btn" id="user-115-cancel" type="button">取消</button>
+      <button class="btn primary" type="submit">确定</button>
+    </footer>
+  </form>
+</div>
+
 <div class="toast-wrap" id="toasts"></div>
 
 <script>
 const el = (id) => document.getElementById(id);
 const state = { token: localStorage.getItem("pley302_token") || "", settings: null, health: null, cache: null, page: "overview", editing: -1, filter: "" };
+let editingUser = null;
+let userEditTrigger = null;
 const TITLES = { overview: "概览", servers: "服务器", p115: "115 网盘", cache: "直链缓存", settings: "设置" };
 const ICON = {
   server: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 1h16a1 1 0 011 1v6a1 1 0 01-1 1H4a1 1 0 01-1-1V2a1 1 0 011-1zm0 9h16a1 1 0 011 1v6a1 1 0 01-1 1H4a1 1 0 01-1-1v-6a1 1 0 011-1zm14 2a1.5 1.5 0 100 3 1.5 1.5 0 000-3zM4 19h16a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1v-2a1 1 0 011-1z"/></svg>',
@@ -405,6 +478,7 @@ async function loadSettings() {
   state.settings = body.data;
   renderSettings();
   renderServers();
+  renderUserAccounts();
   renderOverview();
 }
 async function loadCache() {
@@ -489,6 +563,49 @@ function renderSettings() {
   el("cookie-hint").textContent = p.cookie_hint || "还没有配置";
   el("cookie-state").textContent = p.cookie_set ? "已配置" : "未配置";
   el("cookie-state").className = "pill " + (p.cookie_set ? "on" : "off");
+  const rapid = p.rapid_upload || {};
+  el("rapid-enabled").checked = Boolean(rapid.enabled);
+  el("rapid-target-cid").value = rapid.target_cid ?? "0";
+  el("rapid-cookie-hint").textContent = rapid.cookie_hint || "还没有配置";
+  el("rapid-cookie-state").textContent = rapid.cookie_set ? "已配置" : "未配置";
+  el("rapid-cookie-state").className = "pill " + (rapid.cookie_set ? "on" : "off");
+}
+function selectedUserServer() {
+  return state.settings?.emby_servers[Number(el("user-115-server").value)];
+}
+function renderUserAccounts() {
+  const servers = state.settings?.emby_servers || [];
+  const select = el("user-115-server");
+  const selected = Number(select.value);
+  select.innerHTML = servers.map((server, i) =>
+    '<option value="' + i + '">' + esc(server.name || "Emby/Pley") + ' · ' + esc(server.proxy_port) + '</option>'
+  ).join("");
+  select.value = String(servers[selected] ? selected : 0);
+  const server = selectedUserServer();
+  const accounts = [
+    ...Object.entries(server?.user_115_by_name || {}).map(([key, account]) => ({ key, account, legacy: false })),
+    ...Object.entries(server?.user_115 || {}).map(([key, account]) => ({ key, account, legacy: true })),
+  ];
+  const privateMode = server?.user_115_by_name != null || server?.user_115 != null;
+  el("user-115-mode").textContent = privateMode ? accounts.length + " 个绑定 · 按用户" : "共用设置";
+  el("user-115-mode").className = "pill" + (privateMode ? " on" : "");
+  el("user-115-add").disabled = !server;
+  el("user-115-global").hidden = !privateMode || accounts.length > 0;
+  const filter = el("user-115-filter").value.trim().toLowerCase();
+  const shown = accounts.filter(({ key, account, legacy }) =>
+    (!legacy && key.toLowerCase().includes(filter)) || (account.name || "").toLowerCase().includes(filter)
+  );
+  el("user-115-list").innerHTML = shown.length
+    ? `<table><thead><tr><th>用户名</th><th>115 账号</th><th>目标目录 ID</th><th>操作</th></tr></thead><tbody>${
+        shown.map(({ key, account, legacy }) => `<tr>
+          <td>${esc(legacy ? (account.name || "旧绑定") : key)}${!legacy && account.name ? `<div class="soft">${esc(account.name)}</div>` : ""}</td>
+          <td>${esc(account.cookie_hint || (account.cookie ? "待保存" : "—"))}</td>
+          <td><code>${esc(account.target_cid ?? "0")}</code></td>
+          <td><button class="btn" data-user-edit="${esc(key)}" data-legacy="${legacy}">${legacy ? "改绑用户名" : "编辑"}</button>
+              <button class="btn ghost" data-user-remove="${esc(key)}" data-legacy="${legacy}">移除</button></td>
+        </tr>`).join("")
+      }</tbody></table>`
+    : '<div class="empty">' + (accounts.length ? "没有匹配的用户" : "添加用户后，播放时会使用该用户的 115 Cookie。") + '</div>';
 }
 function renderCache() {
   const data = (state.cache && state.cache.cache) || {};
@@ -539,13 +656,71 @@ function saveEditor() {
     local_filepath: el("f-local").value,
     direct_path: el("f-direct").value,
     library_roots: el("f-roots").value,
+    user_115: state.settings.emby_servers[state.editing]?.user_115 ?? null,
+    user_115_by_name: state.settings.emby_servers[state.editing]?.user_115_by_name ?? null,
     switch: el("f-switch").checked,
   };
   if (state.editing < 0) state.settings.emby_servers.push(item);
   else state.settings.emby_servers[state.editing] = item;
   closeEditor();
   renderServers();
+  renderUserAccounts();
 }
+
+function editUser(key, legacy = false) {
+  const server = selectedUserServer();
+  const account = key === null ? undefined : (legacy ? server.user_115 : server.user_115_by_name)?.[key];
+  editingUser = key === null ? null : { key, legacy, account };
+  userEditTrigger = document.activeElement;
+  el("user-115-title").textContent = legacy ? "改绑用户名" : key === null ? "添加用户绑定" : "编辑用户绑定";
+  el("user-115-username").value = legacy ? "" : key ?? "";
+  el("user-115-username").readOnly = key !== null && !legacy;
+  el("user-115-name").value = account?.name || "";
+  el("user-115-cookie").value = "";
+  el("user-115-cookie").required = !account?.cookie_set && !account?.cookie;
+  el("user-115-cookie-hint").textContent = account?.cookie_hint || (account?.cookie ? "已填写，留空保留本次修改" : "");
+  el("user-115-cid").value = account?.target_cid ?? "0";
+  el("user-115-error").hidden = true;
+  el("user-115-test-result").textContent = "";
+  el("user-115-editor").hidden = false;
+  el(key === null || legacy ? "user-115-username" : "user-115-name").focus();
+}
+function closeUserEditor() {
+  el("user-115-editor").hidden = true;
+  el("user-115-cookie").value = "";
+  userEditTrigger?.focus();
+}
+function normalizedUsername(name) {
+  return name.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+el("user-115-form").onsubmit = (event) => {
+  event.preventDefault();
+  const server = selectedUserServer();
+  const username = el("user-115-username").value.trim();
+  const previous = server.user_115_by_name || {};
+  const duplicate = Object.keys(previous).some((key) =>
+    (editingUser?.legacy || key !== editingUser?.key) && normalizedUsername(key) === normalizedUsername(username)
+  );
+  if (!username || /\p{Cc}/u.test(username) || duplicate) {
+    el("user-115-error").textContent = duplicate ? "该用户名已绑定，请编辑已有记录。" : "填写有效的 Emby/Pley 登录用户名。";
+    el("user-115-error").hidden = false;
+    return;
+  }
+  const saved = editingUser?.account || {};
+  server.user_115_by_name = { ...previous, [username]: {
+    ...saved,
+    name: el("user-115-name").value.trim(),
+    target_cid: el("user-115-cid").value.trim(),
+    cookie: el("user-115-cookie").value.trim() || saved.cookie || "",
+  }};
+  if (editingUser?.legacy) {
+    server.user_115_by_name[username].from_legacy_user = editingUser.key;
+    delete server.user_115[editingUser.key];
+    if (!Object.keys(server.user_115).length) server.user_115 = null;
+  }
+  closeUserEditor();
+  renderUserAccounts();
+};
 
 /* -- save ------------------------------------------------------------- */
 async function saveSettings() {
@@ -562,12 +737,22 @@ async function saveSettings() {
       verify_redirect: el("verify_redirect").checked,
       rewrite_cors_js: el("rewrite_cors_js").checked,
     },
-    p115: { cookie: el("cookie").value.trim(), user_agent: el("ua").value.trim(), api: el("api").value },
+    p115: {
+      cookie: el("cookie").value.trim(),
+      user_agent: el("ua").value.trim(),
+      api: el("api").value,
+      rapid_upload: {
+        cookie: el("rapid-cookie").value.trim(),
+        target_cid: el("rapid-target-cid").value.trim(),
+        enabled: el("rapid-enabled").checked,
+      },
+    },
     emby_servers: state.settings.emby_servers,
   };
   try {
     const body = await api("/api/v1/settings", { method: "POST", body: JSON.stringify(payload) });
     el("cookie").value = "";
+    el("rapid-cookie").value = "";
     toast("已保存，监听端口: " + ((body.data.ports || []).join(", ") || "—") + (body.data.admin_port_changed ? "（管理端口改动需重启）" : ""), "ok");
     await Promise.all([loadSettings(), loadHealth()]);
   } catch (error) { toast("保存失败: " + error.message, "bad"); }
@@ -600,9 +785,33 @@ el("servers").addEventListener("click", (event) => {
       if (!yes) return;
       state.settings.emby_servers.splice(index, 1);
       renderServers();
+      renderUserAccounts();
     });
   }
 });
+el("user-115-server").onchange = renderUserAccounts;
+el("user-115-filter").oninput = renderUserAccounts;
+el("user-115-add").onclick = () => editUser(null);
+el("user-115-cancel").onclick = closeUserEditor;
+el("user-115-editor").onkeydown = (event) => { if (event.key === "Escape") closeUserEditor(); };
+el("user-115-global").onclick = () => {
+  const server = selectedUserServer();
+  server.user_115 = null;
+  server.user_115_by_name = null;
+  renderUserAccounts();
+};
+el("user-115-list").onclick = async (event) => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  const server = selectedUserServer();
+  const legacy = button.dataset.legacy === "true";
+  if (button.dataset.userEdit !== undefined) {
+    editUser(button.dataset.userEdit, legacy);
+  } else if (button.dataset.userRemove !== undefined && await askConfirm("移除此用户的 115 绑定？")) {
+    delete (legacy ? server.user_115 : server.user_115_by_name)[button.dataset.userRemove];
+    renderUserAccounts();
+  }
+};
 el("cache").addEventListener("click", async (event) => {
   const key = event.target.closest("button") && event.target.closest("button").dataset.cacheKey;
   if (!key) return;
@@ -633,14 +842,32 @@ el("cache-clear").onclick = async () => {
   try { await api("/api/v1/reverse/cache/clear_all_url_cache", { method: "POST", body: "{}" }); await loadCache(); toast("缓存已清空", "ok"); }
   catch (error) { toast(error.message, "bad"); }
 };
-el("test115").onclick = async () => {
-  el("test-result").textContent = "测试中 …";
+async function test115(account, cookieId, resultId, buttonId, fields = {}) {
+  const result = el(resultId);
+  const button = el(buttonId);
+  result.textContent = "测试中 …";
+  button.disabled = true;
   try {
-    const body = await api("/api/v1/p115/test", { method: "POST", body: JSON.stringify({ cookie: el("cookie").value.trim() }) });
+    const cookie = el(cookieId).value.trim() || fields.cookie || "";
+    const body = await api("/api/v1/p115/test", { method: "POST", body: JSON.stringify({ ...fields, account, cookie }) });
     const data = body.data;
-    el("test-result").textContent = data.ok ? "user_id " + data.user_id + " · 根目录 " + (data.roots || []).join(" / ") : data.error;
+    result.textContent = data.ok ? "已连通" + (data.roots.length ? " · 根目录 " + data.roots.join(" / ") : "") : data.error;
     toast(data.ok ? "115 连通" : "115 测试失败", data.ok ? "ok" : "bad");
-  } catch (error) { el("test-result").textContent = error.message; toast(error.message, "bad"); }
+  } catch (error) {
+    result.textContent = error.message;
+    toast(error.message, "bad");
+  } finally { button.disabled = false; }
+}
+el("test115").onclick = () => test115("primary", "cookie", "test-result", "test115");
+el("test-rapid115").onclick = () => test115("secondary", "rapid-cookie", "test-rapid-result", "test-rapid115");
+el("user-115-test").onclick = () => {
+  const server = selectedUserServer();
+  const username = el("user-115-username").value.trim();
+  const legacy = editingUser?.legacy ? editingUser.key : editingUser?.account?.from_legacy_user;
+  return test115("user", "user-115-cookie", "user-115-test-result", "user-115-test", {
+    ...(legacy ? { user_id: legacy } : { username }),
+    host: server.host, proxy_port: server.proxy_port, cookie: editingUser?.account?.cookie,
+  });
 };
 el("gate-go").onclick = () => unlock(el("gate-token").value.trim());
 el("gate-token").addEventListener("keydown", (event) => { if (event.key === "Enter") el("gate-go").click(); });

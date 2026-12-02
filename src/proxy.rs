@@ -16,28 +16,33 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use regex::Regex;
 use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
 use crate::cache::{Redirects, Ttl};
 use crate::config::EmbyServer;
 use crate::emby::{
-    self, UpstreamError, api_key_from, device_id_from, media_source_path, pick_source,
+    self, PLEY_COMPAT_TOKEN_PREFIX, UpstreamError, api_key_from, device_id_from, media_source_path,
+    pick_source,
 };
+use crate::library::Library;
 use crate::mapping::{self, Mapping, StrmIndex, Target};
 use crate::resolver::Resolver;
 
 static PLAYBACKINFO: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^/items/(?P<item>[^/]+)/playbackinfo$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^/(?:emby/)?items/(?P<item>[^/]+)/playbackinfo$").unwrap());
 static STREAM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^/(?:videos|audio)/(?P<item>[^/]+)/(?:stream(?:\.[a-z0-9]{1,8})?|original)$")
+    Regex::new(r"(?i)^/(?:emby/)?(?:videos|audio)/(?P<item>[^/]+)/(?:stream(?:\.[a-z0-9]{1,8})?|original)$")
         .unwrap()
 });
 static DOWNLOAD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^/items/(?P<item>[^/]+)/download$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^/(?:emby/)?items/(?P<item>[^/]+)/download$").unwrap());
 static DIRECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/d/(?P<path>.+)$").unwrap());
 static RELAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/r/(?P<path>.+)$").unwrap());
 static BASEHTML: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)basehtmlplayer\.js").unwrap());
+static SIGN_IN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^/(?:emby/)?users/authenticatebyname$").unwrap());
 
 const HOP_HEADERS: [&str; 8] = [
     "connection",
@@ -56,6 +61,7 @@ pub struct Proxy {
     pub index: Mutex<StrmIndex>,
     pub redirects: Redirects,
     pub playback: Ttl<Value>,
+    pub login_names: Option<Arc<Library>>,
     pub v115: Arc<dyn Resolver>,
     pub http: reqwest::Client,
     pub rewrite_cors_js: bool,
@@ -232,11 +238,19 @@ async fn playback_info(
     let mut hasher = DefaultHasher::new();
     let mut pairs: Vec<(&String, &String)> = query.iter().collect();
     pairs.sort();
+    let token = api_key_from(query, headers);
+    let device = device_id_from(query, headers);
+    let base = base_url(proxy, headers);
     item.hash(&mut hasher);
     method.as_str().hash(&mut hasher);
     pairs.hash(&mut hasher);
+    token.hash(&mut hasher);
+    device.hash(&mut hasher);
+    base.hash(&mut hasher);
+    body.hash(&mut hasher);
     let key = format!("playback:{}:{:x}", item, hasher.finish());
-    if let Some(cached) = proxy.playback.get(&key) {
+    let cacheable = !proxy.server.uses_user_115();
+    if cacheable && let Some(cached) = proxy.playback.get(&key) {
         return axum::Json(cached).into_response();
     }
 
@@ -261,11 +275,10 @@ async fn playback_info(
         }
     };
 
-    let base = base_url(proxy, headers);
-    let token = api_key_from(query, headers);
-    let device = device_id_from(query, headers);
     let rewritten = emby::rewrite_playback_info(&answer, item, &base, &token, &device);
-    proxy.playback.put(&key, rewritten.clone());
+    if cacheable {
+        proxy.playback.put(&key, rewritten.clone());
+    }
 
     if proxy.prefetch
         && let Some(source) = pick_source(&answer, "")
@@ -312,20 +325,76 @@ async fn play(
     let agent = headers.get("user-agent").cloned().unwrap_or_default();
     let device = device_id_from(query, headers);
     let wanted = query.get("MediaSourceId").cloned().unwrap_or_default();
+    let token = api_key_from(query, headers);
+    let pley_login = token.starts_with(PLEY_COMPAT_TOKEN_PREFIX);
+    let user = if !proxy.server.uses_user_115() {
+        None
+    } else {
+        match emby::current_user(&proxy.http, &proxy.server.host, &token).await {
+            Ok(mut user) => {
+                if pley_login
+                    && user.username.is_none()
+                    && let Some(library) = &proxy.login_names
+                {
+                    match library.pley_username(proxy.server.host.trim_end_matches('/'), &user.id) {
+                        Ok(username) => user.username = username,
+                        Err(message) => return error(StatusCode::BAD_GATEWAY, &message),
+                    }
+                }
+                Some(user)
+            }
+            Err(err) => {
+                return error(
+                    StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                    &err.message,
+                );
+            }
+        }
+    };
 
-    let cache_key = format!("{item}:{wanted}:{agent}:{device}");
-    if let Some(url) = proxy.redirects.reuse(&cache_key, &agent, &device) {
+    let token_hash = Sha1::digest(&token);
+    let mut cache_key = format!(
+        "{item}:{wanted}:{}:{token_hash:x}",
+        user.as_ref().map_or("", |user| user.id.as_str())
+    );
+    if user.is_none()
+        && let Some(url) = proxy.redirects.reuse(&cache_key, &agent, &device)
+    {
         crate::metrics::add(&crate::metrics::URL_HITS);
         tracing::info!("302 from cache for {item}");
         return redirect_response(&url);
     }
 
+    // In user mode, identify the caller and check item access using the same credential.
+    let mut authorized_query;
+    let mut authorized_headers;
+    let (upstream_query, upstream_headers) = if let Some(user) = &user {
+        authorized_query = query.clone();
+        authorized_query.remove("userId");
+        authorized_query.remove("api_key");
+        authorized_query.insert("UserId".into(), user.id.clone());
+        authorized_headers = headers.clone();
+        authorized_headers.retain(|key, _| {
+            !matches!(
+                key.as_str(),
+                "authorization"
+                    | "x-emby-authorization"
+                    | "x-emby-token"
+                    | "x-mediabrowser-token"
+                    | "cookie"
+            )
+        });
+        authorized_headers.insert("x-emby-token".into(), token);
+        (&authorized_query, &authorized_headers)
+    } else {
+        (query, headers)
+    };
     let answer = match emby::playback_info(
         &proxy.http,
         &proxy.server.host,
         item,
-        query,
-        headers,
+        upstream_query,
+        upstream_headers,
         None,
     )
     .await
@@ -354,7 +423,41 @@ async fn play(
         return error(StatusCode::NOT_FOUND, "this path is left to the server");
     }
     let target = proxy.resolve(&path);
-    let mut url = match proxy.v115.resolve(&target, &agent, false).await {
+    let account_key = user.as_ref().and_then(|user| {
+        user.username
+            .as_ref()
+            .map(|name| format!("name:{name}"))
+            .filter(|key| proxy.v115.has_user_account(key))
+            .or_else(|| {
+                let key = format!("id:{}", user.id);
+                proxy.v115.has_user_account(&key).then_some(key)
+            })
+    });
+    if let Some(user) = &user {
+        if target.needs_115() && account_key.is_none() {
+            let message = if pley_login && user.username.is_none() {
+                "请通过当前代理重新登录 Pley 一次，以验证登录用户名"
+            } else {
+                "此 Emby/Pley 用户还没有配置 115 播放账号"
+            };
+            return error(StatusCode::FORBIDDEN, message);
+        }
+        if let Some(key) = &account_key {
+            cache_key.push(':');
+            cache_key.push_str(key);
+        }
+        cache_key.push(':');
+        cache_key.push_str(&target.value);
+        if let Some(url) = proxy.redirects.reuse(&cache_key, &agent, &device) {
+            crate::metrics::add(&crate::metrics::URL_HITS);
+            return redirect_response(&url);
+        }
+    }
+    let mut url = match proxy
+        .v115
+        .resolve_for_user(&target, &agent, false, account_key.as_deref())
+        .await
+    {
         Ok(url) => url,
         Err(message) => {
             tracing::warn!("play {item} failed: {message}");
@@ -363,7 +466,11 @@ async fn play(
     };
     if proxy.verify && !reachable(&proxy.http, &url, &agent).await {
         tracing::info!("the link for {item} did not answer; minting another");
-        url = match proxy.v115.resolve(&target, &agent, true).await {
+        url = match proxy
+            .v115
+            .resolve_for_user(&target, &agent, true, account_key.as_deref())
+            .await
+        {
             Ok(url) => url,
             Err(message) => return error(StatusCode::BAD_GATEWAY, &message),
         };
@@ -371,10 +478,7 @@ async fn play(
     if !url.starts_with("http") {
         return error(StatusCode::BAD_GATEWAY, "115 gave no URL");
     }
-    tracing::info!(
-        "302 for {item} -> {}",
-        url.chars().take(80).collect::<String>()
-    );
+    tracing::info!("302 for {item}");
     proxy.redirects.put(&cache_key, &agent, &device, &url);
     redirect_response(&url)
 }
@@ -408,6 +512,12 @@ async fn direct(
         return error(StatusCode::NOT_FOUND, "this path is left to the server");
     }
     let target = proxy.resolve(path);
+    if proxy.server.uses_user_115() && target.needs_115() {
+        return error(
+            StatusCode::FORBIDDEN,
+            "按用户播放时，请通过 Emby/Pley 媒体条目获取直链",
+        );
+    }
     if relay.is_none() && (target.kind == crate::mapping::Kind::Http) {
         return redirect_response(&target.value);
     }
@@ -566,20 +676,45 @@ async fn passthrough(
         Ok(response) => response,
         Err(err) => return error(StatusCode::BAD_GATEWAY, &format!("upstream: {err}")),
     };
+    if let Some(library) = &proxy.login_names
+        && *method == Method::POST
+        && SIGN_IN.is_match(uri.path())
+        && upstream.status().is_success()
+        && let Some(body) = body
+    {
+        let status = upstream.status();
+        let headers = upstream.headers().clone();
+        let bytes = match upstream.bytes().await {
+            Ok(bytes) => bytes,
+            Err(_) => return error(StatusCode::BAD_GATEWAY, "无法读取登录响应"),
+        };
+        if let Some((id, name)) = emby::confirmed_pley_login(body, &bytes)
+            && let Err(err) =
+                library.store_pley_username(proxy.server.host.trim_end_matches('/'), &id, &name)
+        {
+            tracing::warn!("{err}");
+        }
+        return upstream_response(status, headers, Body::from(bytes));
+    }
     stream_upstream(upstream, force_buffer).await
 }
 
 async fn stream_upstream(upstream: reqwest::Response, buffer: bool) -> Response {
     let status = upstream.status();
     let headers = upstream.headers().clone();
-    let mut response = if buffer {
+    let body = if buffer {
         let bytes = upstream.bytes().await.unwrap_or_default();
         let patched = patch_cors(&bytes);
-        Response::new(Body::from(patched))
+        Body::from(patched)
     } else {
-        Response::new(Body::from_stream(upstream.bytes_stream()))
+        Body::from_stream(upstream.bytes_stream())
     };
-    *response.status_mut() = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
+    upstream_response(status, headers, body)
+}
+
+fn upstream_response(status: StatusCode, headers: axum::http::HeaderMap, body: Body) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
     let head = response.headers_mut();
     for (name, value) in headers.iter() {
         if HOP_HEADERS.contains(&name.as_str()) {

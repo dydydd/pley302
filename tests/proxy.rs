@@ -12,7 +12,7 @@ use axum::response::IntoResponse;
 use axum::routing::any;
 use http_body_util::BodyExt;
 use pley302::cache::{Redirects, Ttl};
-use pley302::config::EmbyServer;
+use pley302::config::{EmbyServer, User115};
 use pley302::mapping::{Mapping, StrmIndex, Target};
 use pley302::proxy::{self, Proxy};
 use pley302::resolver::Resolver;
@@ -28,6 +28,27 @@ impl Resolver for Stub115 {
     async fn resolve(&self, target: &Target, _agent: &str, _fresh: bool) -> Result<String, String> {
         self.asked.lock().unwrap().push(target.value.clone());
         Ok(self.url.clone())
+    }
+
+    fn has_user_account(&self, user_id: &str) -> bool {
+        matches!(user_id, "name:alice" | "name:bob")
+    }
+
+    async fn resolve_for_user(
+        &self,
+        target: &Target,
+        agent: &str,
+        fresh: bool,
+        user_id: Option<&str>,
+    ) -> Result<String, String> {
+        let Some(user) = user_id.and_then(|key| key.strip_prefix("name:")) else {
+            return self.resolve(target, agent, fresh).await;
+        };
+        self.asked
+            .lock()
+            .unwrap()
+            .push(format!("{user}:{}", target.value));
+        Ok(format!("{}/{}", self.url, user))
     }
 
     fn clear(&self) {}
@@ -55,12 +76,180 @@ async fn upstream() -> String {
             _ => (StatusCode::NOT_FOUND, "no").into_response(),
         }
     }));
+    serve(app).await
+}
+
+async fn serve(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
     format!("http://{address}")
+}
+
+#[tokio::test]
+async fn uses_the_authenticated_users_115_account_and_isolates_cached_redirects() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let allow_alice = Arc::new(AtomicBool::new(true));
+    let app = Router::new().fallback(any({
+        let allow_alice = allow_alice.clone();
+        move |request: Request<Body>| {
+            let allow_alice = allow_alice.clone();
+            async move {
+                let user = match request
+                    .headers()
+                    .get("x-emby-token")
+                    .and_then(|value| value.to_str().ok())
+                {
+                    Some("alice-session") => "alice",
+                    Some("bob-session") => "bob",
+                    Some("carol-session") => "carol",
+                    _ => return StatusCode::UNAUTHORIZED.into_response(),
+                };
+                match request.uri().path() {
+                    "/Users/Me" => axum::Json(serde_json::json!({
+                        "Id": format!("uid-{user}"), "Name": user.to_ascii_uppercase()
+                    }))
+                    .into_response(),
+                    "/Items/42/PlaybackInfo" => {
+                        let expected = format!("UserId=uid-{user}");
+                        assert!(
+                            request
+                                .uri()
+                                .query()
+                                .unwrap()
+                                .split('&')
+                                .any(|p| p == expected)
+                        );
+                        assert!(!request.headers().contains_key("authorization"));
+                        if user == "alice" && !allow_alice.load(Ordering::Relaxed) {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        axum::Json(serde_json::json!({"MediaSources": [{
+                            "Id": "src-1",
+                            "Path": "/mnt/cloud/115/film.mkv",
+                        }]}))
+                        .into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }
+    }));
+    let host = serve(app).await;
+    let (mut proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://edge.example");
+    Arc::get_mut(&mut proxy).unwrap().server.user_115_by_name = Some(
+        ["alice", "bob"]
+            .into_iter()
+            .map(|id| (id.to_string(), User115::default()))
+            .collect(),
+    );
+
+    let (status, headers, _) = call(
+        proxy.clone(),
+        "GET",
+        "/emby/Videos/42/stream?DeviceId=shared&UserId=uid-bob&Username=bob&api_key=alice-session",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "https://edge.example/alice");
+    let (status, headers, _) = call(
+        proxy.clone(),
+        "GET",
+        "/Videos/42/stream?DeviceId=shared&UserId=alice&api_key=bob-session",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "https://edge.example/bob");
+    let (status, headers, _) = call(
+        proxy.clone(),
+        "GET",
+        "/Videos/42/stream?DeviceId=shared&api_key=alice-session",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "https://edge.example/alice");
+    assert_eq!(
+        *stub.asked.lock().unwrap(),
+        ["alice:/film.mkv", "bob:/film.mkv"]
+    );
+
+    allow_alice.store(false, Ordering::Relaxed);
+    let (status, _, _) = call(
+        proxy.clone(),
+        "GET",
+        "/Videos/42/stream?DeviceId=shared&api_key=alice-session",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(
+        proxy.clone(),
+        "GET",
+        "/Videos/42/stream?api_key=carol-session",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(proxy.clone(), "GET", "/Videos/42/stream?UserId=bob").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        proxy,
+        "GET",
+        "/d/mnt/cloud/115/film.mkv?api_key=bob-session",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn pley_uses_the_verified_login_name_instead_of_the_display_name() {
+    let host = serve(
+        Router::new().fallback(any(|request: Request<Body>| async move {
+            match request.uri().path() {
+                "/Users/AuthenticateByName" => axum::Json(serde_json::json!({
+                    "User": {"Id": "uid-alice", "Name": "bob"},
+                    "AccessToken": "pley_ct_alice",
+                }))
+                .into_response(),
+                "/Users/Me" => axum::Json(serde_json::json!({"Id": "uid-alice", "Name": "bob"}))
+                    .into_response(),
+                "/Items/42/PlaybackInfo" => axum::Json(serde_json::json!({"MediaSources": [{
+                    "Id": "src-1",
+                    "Path": "/mnt/cloud/115/film.mkv",
+                }]}))
+                .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        })),
+    )
+    .await;
+    let (mut proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://edge.example");
+    let config = Arc::get_mut(&mut proxy).unwrap();
+    config.server.user_115_by_name = Some(
+        ["alice", "bob"]
+            .into_iter()
+            .map(|name| (name.to_string(), User115::default()))
+            .collect(),
+    );
+    config.login_names = Some(Arc::new(pley302::library::Library::memory(0).unwrap()));
+
+    let stream = "/Videos/42/stream?api_key=pley_ct_alice";
+    let (status, _, _) = call(proxy.clone(), "GET", stream).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(stub.asked.lock().unwrap().is_empty());
+
+    let request = Request::post("/Users/AuthenticateByName")
+        .header("Content-Type", "application/json")
+        .body(Body::from(r#"{"Username":"Alice","Pw":"mock-password"}"#))
+        .unwrap();
+    let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (status, headers, _) = call(proxy, "GET", stream).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "https://edge.example/alice");
 }
 
 fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>) {
@@ -80,6 +269,7 @@ fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>
         index: Mutex::new(StrmIndex::new(&[])),
         redirects: Redirects::new(60, 2, 64),
         playback: Ttl::new(60),
+        login_names: None,
         v115: stub.clone(),
         http: reqwest::Client::new(),
         rewrite_cors_js: false,

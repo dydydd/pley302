@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub const ROOT: i64 = 0;
 
@@ -111,6 +111,18 @@ impl Library {
                  cid TEXT,
                  pickcode TEXT,
                  saved_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS rapid_copies (
+                 scope TEXT NOT NULL,
+                 source_pickcode TEXT NOT NULL,
+                 destination_pickcode TEXT NOT NULL,
+                 PRIMARY KEY (scope, source_pickcode)
+             );
+             CREATE TABLE IF NOT EXISTS pley_usernames (
+                 server TEXT NOT NULL,
+                 user_id TEXT NOT NULL,
+                 username TEXT NOT NULL,
+                 PRIMARY KEY (server, user_id)
              );",
         )
         .map_err(|err| format!("建表失败: {err}"))?;
@@ -379,6 +391,58 @@ impl Library {
         Some((cid, pickcode))
     }
 
+    pub(crate) fn rapid_copy(&self, scope: &str, source: &str) -> Result<Option<String>, String> {
+        self.lock()?
+            .prepare_cached(
+                "SELECT destination_pickcode FROM rapid_copies WHERE scope = ? AND source_pickcode = ?",
+            )
+            .and_then(|mut statement| statement.query_row(params![scope, source], |row| row.get(0)).optional())
+            .map_err(|err| format!("读取秒传记录失败: {err}"))
+    }
+
+    pub(crate) fn pley_username(&self, server: &str, id: &str) -> Result<Option<String>, String> {
+        self.lock()?
+            .query_row(
+                "SELECT username FROM pley_usernames WHERE server = ? AND user_id = ?",
+                params![server, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("读取 Pley 登录用户名失败: {err}"))
+    }
+
+    pub(crate) fn store_pley_username(
+        &self,
+        server: &str,
+        id: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        self.lock()?
+            .execute(
+                "INSERT INTO pley_usernames (server, user_id, username) VALUES (?, ?, ?)
+                 ON CONFLICT(server, user_id) DO UPDATE SET username = excluded.username",
+                params![server, id, name],
+            )
+            .map(|_| ())
+            .map_err(|err| format!("保存 Pley 登录用户名失败: {err}"))
+    }
+
+    pub(crate) fn store_rapid_copy(
+        &self,
+        scope: &str,
+        source: &str,
+        destination: &str,
+    ) -> Result<(), String> {
+        self.lock()?
+            .execute(
+                "INSERT INTO rapid_copies (scope, source_pickcode, destination_pickcode) VALUES (?, ?, ?)
+                 ON CONFLICT(scope, source_pickcode) DO UPDATE SET destination_pickcode = excluded.destination_pickcode",
+                params![scope, source, destination],
+            )
+            .map(|_| ())
+            .map_err(|err| format!("保存秒传记录失败: {err}"))
+    }
+
     pub fn clear(&self) {
         if let Ok(conn) = self.lock() {
             let _ = conn.execute("DELETE FROM nodes WHERE row <> 0", []);
@@ -513,6 +577,32 @@ mod tests {
         let library = Library::open(&db, 3600).unwrap();
         assert_eq!(library.stats().legacy, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rapid_copies_survive_reopening_and_are_scoped_to_both_accounts_and_the_folder() {
+        let dir = std::env::temp_dir().join(format!("pley302-rapid-{}", std::process::id()));
+        let db = dir.join("library.sqlite3");
+        {
+            let library = Library::open(&db, 0).unwrap();
+            library
+                .store_rapid_copy("1:2:0", "main-pc", "first")
+                .unwrap();
+            library
+                .store_rapid_copy("1:2:0", "main-pc", "updated")
+                .unwrap();
+        }
+        {
+            let library = Library::open(&db, 0).unwrap();
+            assert_eq!(
+                library.rapid_copy("1:2:0", "main-pc").unwrap().as_deref(),
+                Some("updated")
+            );
+            for other in ["3:2:0", "1:3:0", "1:2:3"] {
+                assert_eq!(library.rapid_copy(other, "main-pc").unwrap(), None);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

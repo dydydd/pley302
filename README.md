@@ -55,6 +55,59 @@ emby_servers:
 `filepath_mapping` 一行一个 `a => b`，按最长前缀匹配；`b` 可以是 115 里的路径、
 `pickcode:xxx`，或者一个 `https://` 地址（如 OpenList），后者直接 302 过去。
 
+## 用小号出播放直链
+
+在管理面板「115 网盘」里保留主号 Cookie，填入小号 Cookie 和小号目录 ID，打开
+「播放时秒传到小号」并保存。使用配置文件也可以启用，在现有 `p115` 下增加：
+
+```yaml
+  rapid_upload:
+    enabled: true
+    cookie: "UID=...; CID=...; SEID=...; KID=..."
+    target_cid: "0"
+```
+
+`target_cid` 是小号里已有的目录 ID，`0` 代表根目录。Emby 的路径映射仍然指向主号。
+点播放时才请求秒传，成功后用小号的 pickcode 和播放器的 User-Agent 获取直链。
+需要二次校验时，服务只读取主号文件指定的一段。秒传未命中或失败时，播放请求返回
+502，响应会给出失败原因。
+
+秒传文件在小号目录里以 `pley302-<文件标识哈希>.<原扩展名>` 命名。
+主号与小号的 pickcode 对应关系存进 SQLite，重启后可继续复用。
+也可以用 `/d/<主号路径>` 手动取链，响应的 `Location` 就是小号直链：
+
+```bash
+curl -sS -D - -o /dev/null -A '播放器的 User-Agent' \
+  'http://127.0.0.1:8096/d/Movies/movie.mkv'
+```
+
+### 按 Emby/Pley 用户使用各自的 115
+
+在管理面板「115 网盘 → 按用户绑定 115」选择服务器，填写用户登录播放器时使用的用户名、该用户的
+115 Cookie 和目标目录 ID，再点「保存并应用」。昵称仅用于管理列表。
+需要配置 `server.admin_token`。用户 Cookie 保存到配置文件，面板只显示掩码。
+
+第一条绑定保存后，该反代端口进入按用户播放模式。上游需要支持 `GET /Users/Me`，
+代理用播放请求的用户登录令牌确认身份，向上游获取该用户可访问的媒体源，然后秒传到该用户自己的 115。
+未绑定的用户请求 115 播放会收到 403。此模式使用媒体条目的播放或下载路由，
+例如 `/videos/<媒体 ID>/stream?api_key=<用户登录令牌>`。播放器打开的 302 直链按用户隔离。
+
+Pley 的兼容接口会把显示昵称填在用户资料里。为验证真实登录用户名，Pley 用户需要通过当前代理完成
+一次用户名密码登录。服务只保存验证后的用户名与上游账号的对应关系，之后该账号的登录令牌可以复用。
+已按用户 ID 保存的绑定可在管理面板点「改绑用户名」，沿用原 Cookie 和目录。
+
+配置文件中，在对应的 `emby_servers` 条目下加入：
+
+```yaml
+    user_115_by_name:
+      "lin":
+        name: "小林"
+        cookie: "UID=...; CID=...; SEID=...; KID=..."
+        target_cid: "0"
+```
+
+省略用户绑定配置使用共用设置。空对象 `{}` 保留按用户模式，等待添加绑定。
+
 ## 运行
 
 ```bash
@@ -127,13 +180,11 @@ cookie 不会回显：接口只给 `cookie_set` 和一段提示（`UID=…`、�
 
 ## 115 直链怎么来的
 
-`driver115` 负责列目录（路径 → 文件 id、pickcode）。取直链的那两个调用它还没包，
-这里直接说：
+`driver115` 负责列目录（路径 → 文件 id、pickcode）和获取下载直链：
 
 1. `GET https://webapi.115.com/files/download?pickcode=…`，能给出就用；
 2. 否则 `POST https://proapi.115.com/app/chrome/downurl`，body 是
-   `{"data": base64(sealed(json))}`，封包算法见 `src/cipher.rs`（固定密钥的 RSA，
-   与 115 官方客户端的做法一致，代码旁注了每一步）。
+   表单参数为封包后的 `data`，封包由 `driver115` 处理。
 
 直链绑定 User-Agent，且 115 对同一文件的并发开流有限制，所以缓存按
 `(路径, UA, 设备)` 分开，突发请求共享次数由 `url_share_limit` 控制。

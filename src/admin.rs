@@ -1,6 +1,6 @@
 //! The panel and its JSON API, and the listeners the process owns.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -15,10 +15,13 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::cache::{Redirects, Ttl};
-use crate::config::{Config, EmbyServer, mask_cookie};
+use crate::config::{
+    Config, EmbyServer, User115, mask_cookie, normalize_user_id, normalize_username,
+};
 use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
 use crate::proxy::{self, Proxy};
+use crate::rapid115::Rapid115;
 use crate::v115::V115;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,6 +37,7 @@ pub struct Runtime {
     pub config_path: PathBuf,
     pub config: RwLock<Config>,
     listeners: Mutex<HashMap<u16, Listener>>,
+    settings_update: tokio::sync::Mutex<()>,
     http: reqwest::Client,
     started: Instant,
 }
@@ -51,6 +55,7 @@ impl Runtime {
             config_path,
             config: RwLock::new(config),
             listeners: Mutex::new(HashMap::new()),
+            settings_update: tokio::sync::Mutex::new(()),
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(60))
                 .build()
@@ -83,8 +88,8 @@ impl Runtime {
         ports
     }
 
-    fn build_proxy(&self, config: &Config, server: &EmbyServer) -> Proxy {
-        let shared = config.server.clone();
+    fn build_library(config: &Config) -> Arc<Library> {
+        let shared = &config.server;
         let library_path = if shared.file_id_cache_file.is_empty() {
             PathBuf::from("library.sqlite3")
         } else {
@@ -107,6 +112,13 @@ impl Runtime {
             stats.files,
             stats.legacy
         );
+        library
+    }
+
+    fn build_proxy(&self, config: &Config, server: &EmbyServer, v115: V115) -> Proxy {
+        let shared = &config.server;
+        let prefetch =
+            shared.prefetch && !config.p115.rapid_upload.enabled && !server.uses_user_115();
         let mut index = StrmIndex::new(&server.roots());
         let count = index.refresh();
         tracing::info!("indexed {count} .strm files for {}", server.name);
@@ -120,17 +132,11 @@ impl Runtime {
                 shared.max_cache_entries,
             ),
             playback: Ttl::new(shared.mediasources_cache_ttl),
-            v115: Arc::new(V115::new(
-                &config.p115.cookie,
-                &config.p115.user_agent,
-                library,
-                shared.url_reuse_seconds,
-                shared.url_share_limit,
-                shared.relist_guard_seconds,
-            )),
+            login_names: server.uses_user_115().then(|| v115.library().clone()),
+            v115: Arc::new(v115),
             http: self.http.clone(),
             rewrite_cors_js: shared.rewrite_cors_js,
-            prefetch: shared.prefetch,
+            prefetch,
             verify: shared.verify_redirect,
         }
     }
@@ -139,8 +145,9 @@ impl Runtime {
         self: &Arc<Self>,
         config: &Config,
         server: &EmbyServer,
+        v115: V115,
     ) -> Result<(), String> {
-        let proxy = Arc::new(self.build_proxy(config, server));
+        let proxy = Arc::new(self.build_proxy(config, server, v115));
         let app = proxy::app(proxy.clone());
         let address = format!("{}:{}", config.server.host, server.proxy_port);
         let socket: SocketAddr = address.parse().map_err(|err| format!("{address}: {err}"))?;
@@ -212,8 +219,53 @@ impl Runtime {
     }
 
     async fn start_with(self: &Arc<Self>, config: &Config) -> Result<(), String> {
+        if config.enabled().next().is_none() {
+            return Ok(());
+        }
+        let p115 = &config.p115;
+        let shared = &config.server;
+        let rapid = p115.rapid_upload_scope()?.map(|scope| {
+            Arc::new(Rapid115::new(
+                &p115.rapid_upload.cookie,
+                &p115.rapid_upload.target_cid,
+                scope,
+            ))
+        });
+        let library = Self::build_library(config);
         for server in config.enabled() {
-            self.start_port(config, server).await?;
+            let accounts_by_id = server.user_115.iter().flatten().map(|(key, account)| {
+                (normalize_user_id(key).map(|id| format!("id:{id}")), account)
+            });
+            let accounts_by_name =
+                server
+                    .user_115_by_name
+                    .iter()
+                    .flatten()
+                    .map(|(key, account)| {
+                        (
+                            normalize_username(key).map(|name| format!("name:{name}")),
+                            account,
+                        )
+                    });
+            let mut users = HashMap::new();
+            for (key, account) in accounts_by_id.chain(accounts_by_name) {
+                let key = key.ok_or("Emby/Pley 用户绑定无效")?;
+                let scope = p115.copy_scope(&account.cookie, &account.target_cid)?;
+                users.insert(
+                    key,
+                    Arc::new(Rapid115::new(&account.cookie, &account.target_cid, scope)),
+                );
+            }
+            let v115 = V115::new(
+                &p115.cookie,
+                &p115.user_agent,
+                library.clone(),
+                shared.url_reuse_seconds,
+                shared.url_share_limit,
+                shared.relist_guard_seconds,
+            )
+            .with_rapid_accounts(rapid.clone(), server.uses_user_115().then_some(users));
+            self.start_port(config, server, v115).await?;
         }
         Ok(())
     }
@@ -221,17 +273,20 @@ impl Runtime {
     pub async fn apply(self: &Arc<Self>, new_config: Config) -> Result<Saved, String> {
         new_config.check()?;
         let before = self.ports();
-        let admin_port_before = self.config().server.admin_port;
+        let previous = self.config();
         self.stop_all().await;
-        if let Err(err) = self.start_with(&new_config).await {
-            // Nothing is listening now: put the old configuration back so the
-            // service keeps answering with what it had.
+        if let Err(err) = self
+            .start_with(&new_config)
+            .await
+            .and_then(|()| new_config.save(&self.config_path))
+        {
             tracing::error!("could not apply the new configuration: {err}");
-            let previous = self.config();
-            let _ = self.start_with(&previous).await;
+            self.stop_all().await;
+            if let Err(rollback) = self.start_with(&previous).await {
+                tracing::error!("could not restore the previous configuration: {rollback}");
+            }
             return Err(err);
         }
-        new_config.save(&self.config_path)?;
         if let Ok(mut guard) = self.config.write() {
             *guard = new_config.clone();
         }
@@ -243,7 +298,7 @@ impl Runtime {
         Ok(Saved {
             ports: after,
             removed,
-            admin_port_changed: admin_port_before != new_config.server.admin_port,
+            admin_port_changed: previous.server.admin_port != new_config.server.admin_port,
         })
     }
 
@@ -304,6 +359,8 @@ pub fn settings_view(config: &Config) -> Value {
                 "local_filepath": item.local_filepath,
                 "direct_path": item.direct_path,
                 "library_roots": item.library_roots,
+                "user_115": user_accounts_view(item.user_115.as_ref()),
+                "user_115_by_name": user_accounts_view(item.user_115_by_name.as_ref()),
             })
         })
         .collect();
@@ -327,9 +384,92 @@ pub fn settings_view(config: &Config) -> Value {
             "cookie_hint": mask_cookie(&config.p115.cookie),
             "user_agent": config.p115.user_agent,
             "api": config.p115.api,
+            "rapid_upload": {
+                "enabled": config.p115.rapid_upload.enabled,
+                "target_cid": config.p115.rapid_upload.target_cid,
+                "cookie_set": !config.p115.rapid_upload.cookie.is_empty(),
+                "cookie_hint": mask_cookie(&config.p115.rapid_upload.cookie),
+            },
         },
         "emby_servers": servers,
     })
+}
+
+fn user_accounts_view(
+    users: Option<&BTreeMap<String, User115>>,
+) -> Option<BTreeMap<&String, Value>> {
+    users.map(|users| {
+        users
+            .iter()
+            .map(|(key, account)| {
+                (
+                    key,
+                    json!({
+                        "name": account.name,
+                        "target_cid": account.target_cid,
+                        "cookie_set": !account.cookie.is_empty(),
+                        "cookie_hint": mask_cookie(&account.cookie),
+                    }),
+                )
+            })
+            .collect()
+    })
+}
+
+fn user_accounts_from_payload(
+    value: Option<&Value>,
+    previous: Option<&BTreeMap<String, User115>>,
+    normalize: fn(&str) -> Option<String>,
+    previous_legacy: Option<&BTreeMap<String, User115>>,
+) -> Result<Option<BTreeMap<String, User115>>, String> {
+    let Some(value) = value else {
+        return Ok(previous.cloned());
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let users = value.as_object().ok_or("115 用户绑定必须是对象")?;
+    let previous: HashMap<_, _> = previous
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, account)| normalize(key).map(|key| (key, account)))
+        .collect();
+    let mut parsed = BTreeMap::new();
+    for (key, fields) in users {
+        let key = normalize(key).ok_or("Emby/Pley 用户绑定无效")?;
+        if !fields.is_object() || parsed.contains_key(&key) {
+            return Err(format!("用户 {key} 的 115 配置无效或重复"));
+        }
+        let migrated = fields["from_legacy_user"]
+            .as_str()
+            .and_then(normalize_user_id)
+            .and_then(|id| {
+                previous_legacy?
+                    .iter()
+                    .find(|(key, _)| normalize_user_id(key).as_deref() == Some(id.as_str()))
+                    .map(|(_, account)| account)
+            });
+        let mut account = previous
+            .get(&key)
+            .copied()
+            .or(migrated)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(name) = fields.get("name").and_then(Value::as_str) {
+            account.name = name.trim().to_string();
+        }
+        if let Some(cid) = fields.get("target_cid").and_then(Value::as_str) {
+            account.target_cid = cid.trim().to_string();
+        }
+        if let Some(cookie) = fields.get("cookie").and_then(Value::as_str) {
+            let cookie = cookie.trim();
+            if !cookie.is_empty() && cookie != "__keep__" {
+                account.cookie = cookie.to_string();
+            }
+        }
+        parsed.insert(key, account);
+    }
+    Ok(Some(parsed))
 }
 
 /// What the panel sent, folded onto what is running: blank fields keep their
@@ -395,6 +535,21 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
         {
             next.p115.api = api.to_string();
         }
+        if let Some(rapid) = p115.get("rapid_upload").and_then(Value::as_object) {
+            let target = &mut next.p115.rapid_upload;
+            if let Some(enabled) = rapid.get("enabled").and_then(Value::as_bool) {
+                target.enabled = enabled;
+            }
+            if let Some(cid) = rapid.get("target_cid").and_then(Value::as_str) {
+                target.target_cid = cid.trim().to_string();
+            }
+            if let Some(cookie) = rapid.get("cookie").and_then(Value::as_str) {
+                let cookie = cookie.trim();
+                if !cookie.is_empty() && cookie != "__keep__" {
+                    target.cookie = cookie.to_string();
+                }
+            }
+        }
     }
     if let Some(servers) = payload.get("emby_servers").and_then(Value::as_array) {
         let mut parsed = Vec::new();
@@ -407,23 +562,48 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                     .to_string()
             };
             let name = text("name");
-            let host = text("host");
+            let host = text("host").trim_end_matches('/').to_string();
             if host.is_empty() {
                 return Err(format!("{name}: 地址不能为空"));
             }
+            let proxy_port = entry
+                .get("proxy_port")
+                .and_then(Value::as_u64)
+                .unwrap_or(8098) as u16;
+            let mut matching = current
+                .emby_servers
+                .iter()
+                .filter(|item| item.host.trim_end_matches('/') == host);
+            let first = matching.next();
+            let previous = first.filter(|_| matching.next().is_none()).or_else(|| {
+                current.emby_servers.iter().find(|item| {
+                    item.host.trim_end_matches('/') == host && item.proxy_port == proxy_port
+                })
+            });
+            let user_115 = user_accounts_from_payload(
+                entry.get("user_115"),
+                previous.and_then(|server| server.user_115.as_ref()),
+                normalize_user_id,
+                None,
+            )?;
+            let user_115_by_name = user_accounts_from_payload(
+                entry.get("user_115_by_name"),
+                previous.and_then(|server| server.user_115_by_name.as_ref()),
+                normalize_username,
+                previous.and_then(|server| server.user_115.as_ref()),
+            )?;
             parsed.push(EmbyServer {
                 name: if name.is_empty() { "emby".into() } else { name },
-                host: host.trim_end_matches('/').to_string(),
+                host,
                 public_address: text("public_address").trim_end_matches('/').to_string(),
-                proxy_port: entry
-                    .get("proxy_port")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(8098) as u16,
+                proxy_port,
                 switch: entry.get("switch").and_then(Value::as_bool).unwrap_or(true),
                 filepath_mapping: text("filepath_mapping"),
                 local_filepath: text("local_filepath"),
                 direct_path: text("direct_path"),
                 library_roots: text("library_roots"),
+                user_115,
+                user_115_by_name,
             });
         }
         if parsed.is_empty() {
@@ -511,6 +691,7 @@ async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> 
         Ok(value) => value,
         Err(err) => return bad(&format!("body: {err}")),
     };
+    let _update = runtime.settings_update.lock().await;
     let current = runtime.config();
     let next = match config_from_payload(&payload, &current) {
         Ok(next) => next,
@@ -556,11 +737,46 @@ async fn p115_test(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
         .unwrap_or("")
         .trim()
         .to_string();
-    let cookie = if asked.is_empty() {
-        runtime.config().p115.cookie
-    } else {
-        asked
-    };
+    let cookie =
+        if asked.is_empty() {
+            let config = runtime.config();
+            match payload.get("account").and_then(Value::as_str) {
+                Some("secondary") => config.p115.rapid_upload.cookie,
+                Some("user") => {
+                    let host = payload["host"]
+                        .as_str()
+                        .map(|host| host.trim_end_matches('/'));
+                    let port = payload["proxy_port"].as_u64();
+                    let id = payload["user_id"].as_str().and_then(normalize_user_id);
+                    let name = payload["username"].as_str().and_then(normalize_username);
+                    config
+                        .emby_servers
+                        .iter()
+                        .find(|server| {
+                            host == Some(server.host.trim_end_matches('/'))
+                                && port == Some(u64::from(server.proxy_port))
+                        })
+                        .and_then(|server| {
+                            if let Some(name) = name.as_deref() {
+                                server.user_115_by_name.as_ref()?.iter().find(|(key, _)| {
+                                    normalize_username(key).as_deref() == Some(name)
+                                })
+                            } else {
+                                server
+                                    .user_115
+                                    .as_ref()?
+                                    .iter()
+                                    .find(|(key, _)| normalize_user_id(key) == id)
+                            }
+                        })
+                        .map(|(_, account)| account.cookie.clone())
+                        .unwrap_or_default()
+                }
+                _ => config.p115.cookie,
+            }
+        } else {
+            asked
+        };
     if cookie.is_empty() {
         return Json(json!({"success": true, "data": {"ok": false, "error": "还没有 cookie"}}))
             .into_response();
@@ -664,4 +880,60 @@ async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
         }
     }
     Json(json!({"success": true, "message": "已清空所有缓存"})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_user_cookie_stays_secret_and_survives_saving_a_masked_view() {
+        let mut config = Config::default();
+        config.server.admin_token = "admin-fixture".into();
+        config.p115.cookie = "UID=1_A1_x; SEID=main-fixture".into();
+        config.emby_servers.push(EmbyServer::default());
+        let host = config.emby_servers[0].host.clone();
+        let configured = config_from_payload(
+            &json!({"emby_servers": [{
+                "host": host, "proxy_port": 8098, "switch": true,
+                "user_115": {
+                    "AABBCCDD-EEFF-0011-2233-445566778899": {
+                        "cookie": "UID=2_A1_x; SEID=alice-fixture",
+                        "target_cid": "42"
+                    }
+                }
+            }]}),
+            &config,
+        )
+        .unwrap();
+        let id = "aabbccddeeff00112233445566778899";
+        let view = settings_view(&configured);
+        assert!(!view.to_string().contains("alice-fixture"));
+        assert_eq!(view["emby_servers"][0]["user_115"][id]["cookie_set"], true);
+        let saved = config_from_payload(&view, &configured).unwrap();
+        assert_eq!(
+            saved.emby_servers[0].user_115.as_ref().unwrap()[id].cookie,
+            "UID=2_A1_x; SEID=alice-fixture"
+        );
+
+        let mut migration = settings_view(&saved);
+        migration["emby_servers"][0]["user_115"] = Value::Null;
+        migration["emby_servers"][0]["user_115_by_name"] = json!({
+            " Alice ": {"from_legacy_user": id, "target_cid": "42"}
+        });
+        let migrated = config_from_payload(&migration, &saved).unwrap();
+        assert!(migrated.emby_servers[0].user_115.is_none());
+        let view = settings_view(&migrated);
+        assert!(!view.to_string().contains("alice-fixture"));
+        let migrated = config_from_payload(&view, &migrated).unwrap();
+        assert_eq!(
+            migrated.emby_servers[0].user_115_by_name.as_ref().unwrap()["alice"].cookie,
+            "UID=2_A1_x; SEID=alice-fixture"
+        );
+
+        let mut removed = settings_view(&saved);
+        removed["emby_servers"][0]["user_115"] = json!({});
+        let removed = config_from_payload(&removed, &saved).unwrap();
+        assert_eq!(removed.emby_servers[0].user_115.as_ref().unwrap().len(), 0);
+    }
 }
