@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use diesel::prelude::*;
 use diesel::sql_types::BigInt;
@@ -11,11 +11,62 @@ use serde_json::{Value, json};
 
 use crate::admin::{Runtime, require_admin};
 use crate::library::Library;
-use crate::portal::{ApiResult, Session, fail, require_session, storage_error};
+use crate::portal::{ApiError, ApiResult, Session, require_session};
 use crate::schema::{media_requests as rows, request_support as support};
-use crate::{portal_notices, tmdb, watch};
+use crate::tmdb::{self, MediaKind};
+use crate::{portal_notices, watch};
 
 const PAGE_SIZE: i64 = 30;
+
+/// Persisted request states. SQLite and the HTTP API use the same labels.
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum RequestStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Fulfilled,
+}
+
+impl RequestStatus {
+    const ACTIVE: [&'static str; 2] = [Self::Pending.as_str(), Self::Approved.as_str()];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Fulfilled => "fulfilled",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "rejected" => Some(Self::Rejected),
+            "fulfilled" => Some(Self::Fulfilled),
+            _ => None,
+        }
+    }
+
+    fn notice(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Approved => Some(("求片已通过", "已通过审核")),
+            Self::Fulfilled => Some(("求片已入库", "已完成入库")),
+            Self::Rejected => Some(("求片未通过", "未通过审核")),
+            Self::Pending => None,
+        }
+    }
+}
+
+impl TryFrom<String> for RequestStatus {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value).ok_or("unknown request status")
+    }
+}
 
 #[derive(Serialize, Queryable, Selectable)]
 #[diesel(table_name = rows)]
@@ -23,11 +74,13 @@ struct MediaRequest {
     id: i64,
     server: String,
     username: String,
-    kind: String,
+    #[diesel(deserialize_as = String)]
+    kind: MediaKind,
     tmdb_id: i64,
     title: String,
     poster: String,
-    status: String,
+    #[diesel(deserialize_as = String)]
+    status: RequestStatus,
     note: String,
     created_at: i64,
     updated_at: i64,
@@ -54,96 +107,99 @@ enum Scope<'a> {
     Active(&'a Session),
 }
 
-fn list(db: &Library, scope: Scope<'_>, query: &PageQuery) -> ApiResult<Page> {
-    let status = query.status.as_deref().filter(|status| !status.is_empty());
-    if status.is_some_and(|status| !valid_status(status)) {
-        return Err(fail(StatusCode::BAD_REQUEST, "无效的求片状态"));
-    }
-    let filter = || {
-        let mut filter = rows::table.into_boxed();
-        match scope {
-            Scope::Mine(user) => {
-                filter = filter.filter(
-                    rows::server
-                        .eq(&user.server)
-                        .and(rows::user_id.eq(&user.id))
-                        .or(rows::id.eq_any(
-                            support::table
-                                .filter(support::server.eq(&user.server))
-                                .filter(support::user_id.eq(&user.id))
-                                .select(support::request_id),
-                        )),
-                );
+impl Page {
+    fn load(db: &Library, scope: Scope<'_>, query: &PageQuery) -> ApiResult<Self> {
+        let status = query
+            .status
+            .as_deref()
+            .filter(|status| !status.is_empty())
+            .map(|status| {
+                RequestStatus::parse(status)
+                    .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "无效的求片状态"))
+            })
+            .transpose()?;
+        let filter = || {
+            let mut filter = rows::table.into_boxed();
+            match scope {
+                Scope::Mine(user) => {
+                    filter = filter.filter(
+                        rows::server
+                            .eq(&user.server)
+                            .and(rows::user_id.eq(&user.id))
+                            .or(rows::id.eq_any(
+                                support::table
+                                    .filter(support::server.eq(&user.server))
+                                    .filter(support::user_id.eq(&user.id))
+                                    .select(support::request_id),
+                            )),
+                    );
+                }
+                Scope::Active(_) => {
+                    filter = filter.filter(rows::status.eq_any(RequestStatus::ACTIVE))
+                }
+                Scope::Admin => {}
             }
-            Scope::Active(_) => {
-                filter = filter.filter(rows::status.eq_any(["pending", "approved"]))
+            if let Some(status) = status {
+                filter = filter.filter(rows::status.eq(status.as_str()));
             }
-            Scope::Admin => {}
-        }
-        if let Some(status) = status {
-            filter = filter.filter(rows::status.eq(status));
-        }
-        filter
-    };
-    let page = query.page.unwrap_or(1).clamp(1, 1_000_000);
-    let mut conn = db.lock().map_err(storage_error)?;
-    let total = filter().count().get_result(&mut *conn).map_err(db_error)?;
-    let count = || {
-        diesel::dsl::sql::<BigInt>(
-            "(SELECT COUNT(*) FROM request_support WHERE request_support.request_id = media_requests.id)",
-        )
-    };
-    let mut query_rows = filter()
-        .select((MediaRequest::as_select(), rows::user_id, count()))
-        .offset((page - 1) * PAGE_SIZE)
-        .limit(PAGE_SIZE);
-    query_rows = if query.sort.as_deref() == Some("support") || matches!(scope, Scope::Active(_)) {
-        query_rows.order((count().desc(), rows::created_at.desc(), rows::id.desc()))
-    } else {
-        query_rows.order((rows::created_at.desc(), rows::id.desc()))
-    };
-    let results = query_rows
-        .load::<(MediaRequest, String, i64)>(&mut *conn)
-        .map_err(db_error)?;
-    let user = match scope {
-        Scope::Mine(user) | Scope::Active(user) => Some(user),
-        Scope::Admin => None,
-    };
-    let joined: Vec<i64> = if let Some(user) = user {
-        support::table
-            .filter(support::server.eq(&user.server))
-            .filter(support::user_id.eq(&user.id))
-            .filter(support::request_id.eq_any(results.iter().map(|(row, _, _)| row.id)))
-            .select(support::request_id)
-            .load(&mut *conn)
-            .map_err(db_error)?
-    } else {
-        Vec::new()
-    };
-    let items = results.into_iter().map(|(row, user_id, count)| {
-        let is_joined = joined.contains(&row.id);
-        let is_own = user.is_some_and(|user| user.server == row.server && user.id == user_id);
-        if matches!(scope, Scope::Active(_)) {
-            json!({"id": row.id, "kind": row.kind, "tmdb_id": row.tmdb_id, "title": row.title,
-                "poster": row.poster, "status": row.status, "support_count": count,
-                "joined": is_joined, "own": is_own, "created_at": row.created_at})
+            filter
+        };
+        let page = query.page.unwrap_or(1).clamp(1, 1_000_000);
+        let mut conn = db.lock().map_err(ApiError::storage)?;
+        let total = filter()
+            .count()
+            .get_result(&mut *conn)
+            .map_err(ApiError::storage)?;
+        let count = || {
+            diesel::dsl::sql::<BigInt>(
+                "(SELECT COUNT(*) FROM request_support WHERE request_support.request_id = media_requests.id)",
+            )
+        };
+        let mut query_rows = filter()
+            .select((MediaRequest::as_select(), rows::user_id, count()))
+            .offset((page - 1) * PAGE_SIZE)
+            .limit(PAGE_SIZE);
+        query_rows =
+            if query.sort.as_deref() == Some("support") || matches!(scope, Scope::Active(_)) {
+                query_rows.order((count().desc(), rows::created_at.desc(), rows::id.desc()))
+            } else {
+                query_rows.order((rows::created_at.desc(), rows::id.desc()))
+            };
+        let results = query_rows
+            .load::<(MediaRequest, String, i64)>(&mut *conn)
+            .map_err(ApiError::storage)?;
+        let user = match scope {
+            Scope::Mine(user) | Scope::Active(user) => Some(user),
+            Scope::Admin => None,
+        };
+        let joined: Vec<i64> = if let Some(user) = user {
+            support::table
+                .filter(support::server.eq(&user.server))
+                .filter(support::user_id.eq(&user.id))
+                .filter(support::request_id.eq_any(results.iter().map(|(row, _, _)| row.id)))
+                .select(support::request_id)
+                .load(&mut *conn)
+                .map_err(ApiError::storage)?
         } else {
-            let show_owner = is_own || matches!(scope, Scope::Admin);
-            json!({ "id": row.id, "server": show_owner.then_some(row.server), "username": show_owner.then_some(row.username), "kind": row.kind,
-                "tmdb_id": row.tmdb_id, "title": row.title, "poster": row.poster, "status": row.status,
-                "note": row.note, "created_at": row.created_at, "updated_at": row.updated_at,
-                "support_count": count, "joined": is_joined, "own": is_own })
-        }
-    }).collect();
-    Ok(Page { items, total, page })
-}
-
-fn db_error(err: diesel::result::Error) -> crate::portal::ApiError {
-    storage_error(err.to_string())
-}
-
-fn valid_status(status: &str) -> bool {
-    matches!(status, "pending" | "approved" | "rejected" | "fulfilled")
+            Vec::new()
+        };
+        let items = results.into_iter().map(|(row, user_id, count)| {
+            let is_joined = joined.contains(&row.id);
+            let is_own = user.is_some_and(|user| user.server == row.server && user.id == user_id);
+            if matches!(scope, Scope::Active(_)) {
+                json!({"id": row.id, "kind": row.kind, "tmdb_id": row.tmdb_id, "title": row.title,
+                    "poster": row.poster, "status": row.status, "support_count": count,
+                    "joined": is_joined, "own": is_own, "created_at": row.created_at})
+            } else {
+                let show_owner = is_own || matches!(scope, Scope::Admin);
+                json!({ "id": row.id, "server": show_owner.then_some(row.server), "username": show_owner.then_some(row.username), "kind": row.kind,
+                    "tmdb_id": row.tmdb_id, "title": row.title, "poster": row.poster, "status": row.status,
+                    "note": row.note, "created_at": row.created_at, "updated_at": row.updated_at,
+                    "support_count": count, "joined": is_joined, "own": is_own })
+            }
+        }).collect();
+        Ok(Self { items, total, page })
+    }
 }
 
 pub(crate) fn routes() -> Router<Arc<Runtime>> {
@@ -151,12 +207,38 @@ pub(crate) fn routes() -> Router<Arc<Runtime>> {
         .route("/api/portal/catalog", get(catalog))
         .route("/api/portal/requests", get(user_list).post(create))
         .route("/api/portal/requests/active", get(active_list))
-        .route(
-            "/api/portal/requests/{id}/support",
-            axum::routing::post(join),
-        )
+        .route("/api/portal/requests/{id}/support", post(join))
         .route("/api/v1/requests", get(admin_list))
         .route("/api/v1/requests/{id}", patch(update))
+}
+
+#[derive(PartialEq)]
+enum CatalogTab {
+    Trending,
+    Movie,
+    Tv,
+    Search,
+}
+
+impl CatalogTab {
+    fn from_query(value: Option<&str>) -> ApiResult<Self> {
+        match value {
+            None | Some("trending") => Ok(Self::Trending),
+            Some("movie") => Ok(Self::Movie),
+            Some("tv") => Ok(Self::Tv),
+            Some("search") => Ok(Self::Search),
+            _ => Err(ApiError::new(StatusCode::BAD_REQUEST, "无效的浏览分类")),
+        }
+    }
+
+    fn feed(&self) -> (&'static str, Option<MediaKind>) {
+        match self {
+            Self::Trending => ("/trending/all/day", None),
+            Self::Movie => ("/movie/popular", Some(MediaKind::Movie)),
+            Self::Tv => ("/tv/popular", Some(MediaKind::Tv)),
+            Self::Search => ("/search/multi", None),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -173,38 +255,30 @@ async fn catalog(
 ) -> ApiResult<Json<Value>> {
     require_session(&runtime, &headers)?;
     let page = query.page.unwrap_or(1).clamp(1, 500);
-    let tab = query.tab.as_deref().unwrap_or("trending");
-    let (path, kind) = match tab {
-        "trending" => ("/trending/all/day", None),
-        "movie" => ("/movie/popular", Some("movie")),
-        "tv" => ("/tv/popular", Some("tv")),
-        "search" => ("/search/multi", None),
-        _ => return Err(fail(StatusCode::BAD_REQUEST, "无效的浏览分类")),
-    };
+    let tab = CatalogTab::from_query(query.tab.as_deref())?;
+    let (path, kind) = tab.feed();
     let mut params = vec![
         ("page", page.to_string()),
         ("include_adult", "false".into()),
     ];
-    if tab == "search" {
+    if tab == CatalogTab::Search {
         let q = query.q.as_deref().unwrap_or("").trim();
         if q.is_empty() || q.chars().count() > 120 {
-            return Err(fail(
+            return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "请填写 1 至 120 个字符的片名",
             ));
         }
         params.push(("query", q.into()));
     }
-    let reply = tmdb::get(&runtime, path, &params).await?;
+    let reply = runtime.tmdb().get(path, &params).await?;
     let items: Vec<_> = reply["results"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|item| {
-            tmdb::media(
-                item,
-                kind.or_else(|| item["media_type"].as_str()).unwrap_or(""),
-            )
+            let kind = kind.or_else(|| MediaKind::parse(item["media_type"].as_str()?))?;
+            tmdb::Media::from_tmdb(item, kind)
         })
         .collect();
     Ok(Json(json!({
@@ -218,7 +292,7 @@ async fn user_list(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<Page>> {
     let session = require_session(&runtime, &headers)?;
-    list(&runtime.library(), Scope::Mine(&session), &query).map(Json)
+    Page::load(&runtime.library(), Scope::Mine(&session), &query).map(Json)
 }
 
 async fn active_list(
@@ -227,7 +301,7 @@ async fn active_list(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<Page>> {
     let user = require_session(&runtime, &headers)?;
-    list(&runtime.library(), Scope::Active(&user), &query).map(Json)
+    Page::load(&runtime.library(), Scope::Active(&user), &query).map(Json)
 }
 
 async fn admin_list(
@@ -236,13 +310,30 @@ async fn admin_list(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<Page>> {
     require_admin(&runtime, &headers)?;
-    list(&runtime.library(), Scope::Admin, &query).map(Json)
+    Page::load(&runtime.library(), Scope::Admin, &query).map(Json)
 }
 
 #[derive(Deserialize)]
 struct NewRequest {
     kind: String,
     tmdb_id: i64,
+}
+
+struct RequestMedia {
+    kind: MediaKind,
+    tmdb_id: i64,
+}
+
+impl NewRequest {
+    fn validate(self) -> ApiResult<RequestMedia> {
+        let kind = MediaKind::parse(&self.kind)
+            .filter(|_| self.tmdb_id > 0)
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "求片条目无效"))?;
+        Ok(RequestMedia {
+            kind,
+            tmdb_id: self.tmdb_id,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -265,54 +356,58 @@ impl Created {
     }
 }
 
-fn add_support(conn: &mut SqliteConnection, user: &Session, id: i64) -> QueryResult<()> {
-    diesel::insert_into(support::table)
-        .values((
-            support::request_id.eq(id),
-            support::server.eq(&user.server),
-            support::user_id.eq(&user.id),
-        ))
-        .on_conflict_do_nothing()
-        .execute(conn)?;
-    Ok(())
+impl MediaRequest {
+    fn add_support(conn: &mut SqliteConnection, user: &Session, id: i64) -> QueryResult<()> {
+        diesel::insert_into(support::table)
+            .values((
+                support::request_id.eq(id),
+                support::server.eq(&user.server),
+                support::user_id.eq(&user.id),
+            ))
+            .on_conflict_do_nothing()
+            .execute(conn)?;
+        Ok(())
+    }
 }
 
-fn find_or_join(
-    conn: &mut SqliteConnection,
-    user: &Session,
-    input: &NewRequest,
-) -> QueryResult<Option<Created>> {
-    let matches_media = || {
-        rows::table
-            .filter(rows::kind.eq(&input.kind))
-            .filter(rows::tmdb_id.eq(input.tmdb_id))
-    };
-    if let Some(request) = matches_media()
-        .filter(rows::server.eq(&user.server))
-        .filter(rows::user_id.eq(&user.id))
-        .select(MediaRequest::as_select())
-        .first(conn)
-        .optional()?
-    {
-        return Ok(Some(Created {
-            request,
-            joined: false,
-        }));
-    }
-    let active = matches_media()
-        .filter(rows::status.eq_any(["pending", "approved"]))
-        .order(rows::id.asc())
-        .select(MediaRequest::as_select())
-        .first(conn)
-        .optional()?;
-    if let Some(request) = active {
-        add_support(conn, user, request.id)?;
-        Ok(Some(Created {
-            request,
-            joined: true,
-        }))
-    } else {
-        Ok(None)
+impl RequestMedia {
+    fn find_or_join(
+        &self,
+        conn: &mut SqliteConnection,
+        user: &Session,
+    ) -> QueryResult<Option<Created>> {
+        let matches_media = || {
+            rows::table
+                .filter(rows::kind.eq(self.kind.as_str()))
+                .filter(rows::tmdb_id.eq(self.tmdb_id))
+        };
+        if let Some(request) = matches_media()
+            .filter(rows::server.eq(&user.server))
+            .filter(rows::user_id.eq(&user.id))
+            .select(MediaRequest::as_select())
+            .first(conn)
+            .optional()?
+        {
+            return Ok(Some(Created {
+                request,
+                joined: false,
+            }));
+        }
+        let active = matches_media()
+            .filter(rows::status.eq_any(RequestStatus::ACTIVE))
+            .order(rows::id.asc())
+            .select(MediaRequest::as_select())
+            .first(conn)
+            .optional()?;
+        if let Some(request) = active {
+            MediaRequest::add_support(conn, user, request.id)?;
+            Ok(Some(Created {
+                request,
+                joined: true,
+            }))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -322,26 +417,27 @@ async fn create(
     Json(input): Json<NewRequest>,
 ) -> ApiResult<Json<Value>> {
     let user = require_session(&runtime, &headers)?;
-    if !matches!(input.kind.as_str(), "movie" | "tv") || input.tmdb_id <= 0 {
-        return Err(fail(StatusCode::BAD_REQUEST, "求片条目无效"));
-    }
+    let input = input.validate()?;
     let db = runtime.library();
     {
-        let mut conn = db.lock().map_err(storage_error)?;
+        let mut conn = db.lock().map_err(ApiError::storage)?;
         if let Some(existing) = conn
-            .immediate_transaction(|conn| find_or_join(conn, &user, &input))
-            .map_err(db_error)?
+            .immediate_transaction(|conn| input.find_or_join(conn, &user))
+            .map_err(ApiError::storage)?
         {
             return Ok(existing.response());
         }
     }
-    let reply = tmdb::get(&runtime, &format!("/{}/{}", input.kind, input.tmdb_id), &[]).await?;
-    let media = tmdb::media(&reply, &input.kind)
+    let reply = runtime
+        .tmdb()
+        .get(&format!("/{}/{}", input.kind, input.tmdb_id), &[])
+        .await?;
+    let media = tmdb::Media::from_tmdb(&reply, input.kind)
         .filter(|media| media.id == input.tmdb_id)
-        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "TMDB 中找不到可请求的条目"))?;
-    let mut conn = db.lock().map_err(storage_error)?;
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "TMDB 中找不到可请求的条目"))?;
+    let mut conn = db.lock().map_err(ApiError::storage)?;
     conn.immediate_transaction(|conn| {
-        if let Some(existing) = find_or_join(conn, &user, &input)? {
+        if let Some(existing) = input.find_or_join(conn, &user)? {
             return Ok(existing);
         }
         let now = watch::now_ms();
@@ -350,20 +446,22 @@ async fn create(
                 rows::server.eq(&user.server),
                 rows::user_id.eq(&user.id),
                 rows::username.eq(&user.username),
-                rows::kind.eq(&media.kind),
+                rows::kind.eq(media.kind.as_str()),
                 rows::tmdb_id.eq(media.id),
                 rows::title.eq(media.title),
                 rows::poster.eq(media.poster),
-                rows::status.eq("pending"),
+                rows::status.eq(RequestStatus::Pending.as_str()),
                 rows::note.eq(""),
                 rows::created_at.eq(now),
                 rows::updated_at.eq(now),
             ))
             .execute(conn)?;
-        find_or_join(conn, &user, &input)?.ok_or(diesel::result::Error::NotFound)
+        input
+            .find_or_join(conn, &user)?
+            .ok_or(diesel::result::Error::NotFound)
     })
     .map(Created::response)
-    .map_err(db_error)
+    .map_err(ApiError::storage)
 }
 
 async fn join(
@@ -373,12 +471,12 @@ async fn join(
 ) -> ApiResult<StatusCode> {
     let user = require_session(&runtime, &headers)?;
     let db = runtime.library();
-    let mut conn = db.lock().map_err(storage_error)?;
+    let mut conn = db.lock().map_err(ApiError::storage)?;
     let exists = conn
         .immediate_transaction(|conn| {
             let active = rows::table
                 .find(id)
-                .filter(rows::status.eq_any(["pending", "approved"]))
+                .filter(rows::status.eq_any(RequestStatus::ACTIVE))
                 .select((rows::server, rows::user_id))
                 .first::<(String, String)>(conn)
                 .optional()?;
@@ -386,15 +484,18 @@ async fn join(
                 return Ok::<_, diesel::result::Error>(false);
             };
             if server != user.server || user_id != user.id {
-                add_support(conn, &user, id)?;
+                MediaRequest::add_support(conn, &user, id)?;
             }
             Ok(true)
         })
-        .map_err(db_error)?;
+        .map_err(ApiError::storage)?;
     if exists {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(fail(StatusCode::CONFLICT, "这个求片已结束，请刷新列表"))
+        Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "这个求片已结束，请刷新列表",
+        ))
     }
 }
 
@@ -412,14 +513,16 @@ async fn update(
     Json(input): Json<Update>,
 ) -> ApiResult<Json<MediaRequest>> {
     require_admin(&runtime, &headers)?;
-    if !valid_status(&input.status) || input.note.chars().count() > 500 {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "请选择处理结果，处理说明最多 500 字",
-        ));
-    }
+    let status = RequestStatus::parse(&input.status)
+        .filter(|_| input.note.chars().count() <= 500)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "请选择处理结果，处理说明最多 500 字",
+            )
+        })?;
     let db = runtime.library();
-    let mut conn = db.lock().map_err(storage_error)?;
+    let mut conn = db.lock().map_err(ApiError::storage)?;
     let current = conn
         .immediate_transaction(|conn| {
             let previous = rows::table
@@ -430,38 +533,32 @@ async fn update(
             let note = input.note.trim();
             diesel::update(rows::table.find(id))
                 .set((
-                    rows::status.eq(&input.status),
+                    rows::status.eq(status.as_str()),
                     rows::note.eq(note),
                     rows::updated_at.eq(watch::now_ms().max(input.updated_at.saturating_add(1))),
                 ))
                 .execute(conn)?;
-            if previous.status != input.status {
-                let progress = match input.status.as_str() {
-                    "approved" => Some(("求片已通过", "已通过审核")),
-                    "fulfilled" => Some(("求片已入库", "已完成入库")),
-                    "rejected" => Some(("求片未通过", "未通过审核")),
-                    _ => None,
-                };
-                if let Some((title, summary)) = progress {
-                    let mut body = format!("「{}」{summary}。", previous.title);
-                    if !note.is_empty() {
-                        body.push('\n');
-                        body.push_str(note);
-                    }
-                    portal_notices::request_update(conn, id, title, &body)?;
+            if previous.status != status
+                && let Some((title, summary)) = status.notice()
+            {
+                let mut body = format!("「{}」{summary}。", previous.title);
+                if !note.is_empty() {
+                    body.push('\n');
+                    body.push_str(note);
                 }
+                portal_notices::request_update(conn, id, title, &body)?;
             }
             rows::table
                 .find(id)
                 .select(MediaRequest::as_select())
                 .first(conn)
         })
-        .map_err(|error| match error {
+        .map_err(|err| match err {
             diesel::result::Error::NotFound => {
-                fail(StatusCode::CONFLICT, "求片已更新，请刷新后再试")
+                ApiError::new(StatusCode::CONFLICT, "求片已更新，请刷新后再试")
             }
-            error => db_error(error),
+            err => ApiError::storage(err),
         })?;
-    tracing::info!("updated media request {id}");
+    tracing::info!(id, "updated media request");
     Ok(Json(current))
 }

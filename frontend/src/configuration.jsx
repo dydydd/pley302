@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { Cloud, Plus, Server } from 'lucide-react';
+import { Plus, Server } from 'lucide-react';
 import { adminApi } from './admin-api.js';
 import {
-  Badge, Button, Check, Confirm, Empty, Feedback, Field, Modal, PageHeading, Panel, ResourceState, Table,
+  Badge, Button, Check, Confirm, Empty, Feedback, Field, Modal, PageHeading, Panel, ResourceState,
 } from './shared.jsx';
 
 const cookiePlaceholder = 'UID=…; CID=…; SEID=…; KID=…';
@@ -15,7 +15,6 @@ const numericFields = [
   { key: 'mediasources_cache_ttl', label: '播放信息缓存（秒）', hint: '缓存 PlaybackInfo，减少对上游的请求。' },
 ];
 const toggles = {
-  prefetch: '播放前预热',
   verify_redirect: '直链验活',
   rewrite_cors_js: '修补网页播放器 CORS',
 };
@@ -34,19 +33,12 @@ export function savePayload(settings) {
       admin_username: server.admin_username?.trim() ?? '',
       file_id_cache_file: server.file_id_cache_file?.trim() ?? '',
       ...numbers,
-      prefetch: Boolean(server.prefetch),
       verify_redirect: Boolean(server.verify_redirect),
       rewrite_cors_js: Boolean(server.rewrite_cors_js),
     },
     p115: {
       cookie: p115.cookie?.trim() ?? '',
       user_agent: p115.user_agent?.trim() ?? '',
-      api: p115.api || 'web',
-      rapid_upload: {
-        cookie: p115.rapid_upload?.cookie?.trim() ?? '',
-        target_cid: String(p115.rapid_upload?.target_cid ?? '0').trim(),
-        enabled: Boolean(p115.rapid_upload?.enabled),
-      },
     },
     emby_servers: settings.emby_servers,
   };
@@ -54,7 +46,7 @@ export function savePayload(settings) {
 
 const pages = {
   servers: ['SERVERS', '服务器', '管理媒体服务器、反代端口和路径规则。更改在「保存并应用」后生效。'],
-  p115: ['CLOUD DRIVE', '115 网盘', '配置共用账号、秒传小号及个人绑定。更改在「保存并应用」后生效。'],
+  p115: ['CLOUD DRIVE', '115 网盘', '配置提供影片文件的 115 主号。用户在「我的」扫码绑定个人播放账号。'],
   settings: ['SETTINGS', '设置', '管理控制台访问、TMDB 凭据与缓存参数。'],
 };
 
@@ -208,47 +200,22 @@ function Settings({ settings, onEdit }) {
 
 function Drive({ settings, onEdit }) {
   const p115 = settings.p115;
-  const rapid = p115.rapid_upload ?? {};
-  const update = (key, value, secondary = false) => onEdit((next) => {
-    if (secondary) {
-      next.p115.rapid_upload ??= {};
-      next.p115.rapid_upload[key] = value;
-    } else next.p115[key] = value;
-  });
+  const update = (key, value) => onEdit((next) => { next.p115[key] = value; });
 
-  return <div className="settings-stack">
-    <div className="split-grid">
-      <Panel title="115 主号" actions={<Configured status={p115.cookie_set} />}>
-        <div className="panel-body form-stack">
-          <Field label="主号 Cookie" hint={p115.cookie_hint || '留空保留当前配置。'}>
-            <textarea value={p115.cookie ?? ''} placeholder={cookiePlaceholder} autoComplete="off" spellCheck={false}
-              onChange={(event) => update('cookie', event.target.value)} />
-          </Field>
-          <ConnectionTest account="primary" cookie={p115.cookie} />
-          <div className="form-divider" />
-          <Field label="接口" hint="用于获取直链。"><select value={p115.api || 'web'} onChange={(event) => update('api', event.target.value)}>
-            <option value="web">web（网页版，登录态）</option><option value="app">app（客户端版）</option>
-          </select></Field>
-          <Field label="接口 User-Agent" hint="换直链时使用，播放器的 User-Agent 逐请求透传。">
-            <textarea value={p115.user_agent ?? ''} onChange={(event) => update('user_agent', event.target.value)} />
-          </Field>
-        </div>
-      </Panel>
-      <Panel title="共用小号秒传" actions={<Configured status={rapid.cookie_set} />}>
-        <div className="panel-body form-stack">
-          <Field label="小号 Cookie" hint={rapid.cookie_hint || '留空保留当前配置。'}>
-            <textarea value={rapid.cookie ?? ''} placeholder={cookiePlaceholder} autoComplete="off" spellCheck={false}
-              onChange={(event) => update('cookie', event.target.value, true)} />
-          </Field>
-          <Field label="小号目标目录 ID" hint="填 0 使用根目录。">
-            <input value={rapid.target_cid ?? '0'} inputMode="numeric" onChange={(event) => update('target_cid', event.target.value, true)} />
-          </Field>
-          <Check checked={Boolean(rapid.enabled)} onChange={(event) => update('enabled', event.target.checked, true)}>播放时秒传到小号</Check>
-          <ConnectionTest account="secondary" cookie={rapid.cookie} />
-        </div>
-      </Panel>
-    </div>
-    <UserAccounts servers={settings.emby_servers} onEdit={onEdit} />
+  return <div className="split-grid">
+    <Panel title="115 主号" actions={<Configured status={p115.cookie_set} />}>
+      <div className="panel-body form-stack">
+        <Field label="主号 Cookie" hint={p115.cookie_hint || '留空保留当前配置。'}>
+          <textarea value={p115.cookie ?? ''} placeholder={cookiePlaceholder} autoComplete="off" spellCheck={false}
+            onChange={(event) => update('cookie', event.target.value)} />
+        </Field>
+        <ConnectionTest cookie={p115.cookie} />
+        <div className="form-divider" />
+        <Field label="接口 User-Agent" hint="播放器请求没有提供 User-Agent 时使用。">
+          <textarea value={p115.user_agent ?? ''} onChange={(event) => update('user_agent', event.target.value)} />
+        </Field>
+      </div>
+    </Panel>
   </div>;
 }
 
@@ -256,7 +223,7 @@ function Configured({ status }) {
   return <Badge tone={status ? 'success' : 'neutral'}>{status ? '已配置' : '未配置'}</Badge>;
 }
 
-function ConnectionTest({ account, cookie, fields }) {
+function ConnectionTest({ cookie }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null);
 
@@ -265,8 +232,7 @@ function ConnectionTest({ account, cookie, fields }) {
     setResult(null);
     try {
       const { data } = await adminApi('/api/v1/p115/test', { method: 'POST', body: {
-        ...(typeof fields === 'function' ? fields() : fields),
-        account, cookie: cookie?.trim() ?? '',
+        cookie: cookie?.trim() ?? '',
       } });
       const roots = data.roots ?? [];
       setResult(data.ok
@@ -283,125 +249,4 @@ function ConnectionTest({ account, cookie, fields }) {
     <Button onClick={test} disabled={busy}>{busy ? '测试中…' : '测试连通'}</Button>
     <Feedback tone={result?.tone}>{result?.message}</Feedback>
   </div>;
-}
-
-function UserAccounts({ servers, onEdit }) {
-  const [selected, setSelected] = useState(0);
-  const [filter, setFilter] = useState('');
-  const [editing, setEditing] = useState(null);
-  const [removing, setRemoving] = useState(null);
-  const index = servers[selected] ? selected : 0;
-  const server = servers[index];
-  const items = [
-    ...Object.entries(server?.user_115_by_name ?? {}).map(([key, account]) => ({ key, account, legacy: false })),
-    ...Object.entries(server?.user_115 ?? {}).map(([key, account]) => ({ key, account, legacy: true })),
-  ];
-  const privateMode = server?.user_115_by_name != null || server?.user_115 != null;
-  const search = filter.trim().toLowerCase();
-  const shown = items.filter(({ key, account, legacy }) =>
-    !search || (!legacy && key.toLowerCase().includes(search)) || (account.name ?? '').toLowerCase().includes(search));
-
-  function editServer(mutate) {
-    onEdit((next) => mutate(next.emby_servers[index]));
-  }
-
-  return <Panel title="按用户绑定 115" actions={<>
-    <Badge tone={privateMode ? 'info' : 'neutral'}>{privateMode ? items.length + ' 个按用户绑定' : '共用设置'}</Badge>
-    <Button icon={Plus} disabled={!server} onClick={() => setEditing({})}>添加用户</Button>
-  </>}>
-    <div className="panel-body form-grid">
-      <Field label="Emby / Pley 服务器">
-        <select value={index} disabled={!server} onChange={(event) => setSelected(Number(event.target.value))}>
-          {!server && <option value={0}>暂无服务器</option>}
-          {servers.map((item, index) => <option value={index} key={index}>{item.name || 'Emby / Pley'} · {item.proxy_port}</option>)}
-        </select>
-      </Field>
-      <Field label="查找用户"><input type="search" value={filter} placeholder="用户名或昵称" onChange={(event) => setFilter(event.target.value)} /></Field>
-    </div>
-    {shown.length ? <Table label="115 用户绑定" columns={['用户名', '115 账号', '目录 ID', '操作']}>
-      {shown.map((item) => <tr key={(item.legacy ? 'legacy:' : 'user:') + item.key}>
-        <td>{item.legacy ? item.account.name || '旧绑定' : item.key}{!item.legacy && item.account.name && <small>{item.account.name}</small>}</td>
-        <td>{item.account.cookie ? '待保存' : item.account.cookie_hint || '—'}</td><td><code>{item.account.target_cid ?? '0'}</code></td>
-        <td><div className="actions"><Button onClick={() => setEditing(item)}>{item.legacy ? '改绑用户名' : '编辑'}</Button>
-          <Button variant="ghost" onClick={() => setRemoving(item)}>移除</Button></div></td>
-      </tr>)}
-    </Table> : <Empty icon={Cloud}>{items.length ? '没有匹配的用户。' : '添加绑定后，播放会使用该用户的 115 账号。'}</Empty>}
-    {privateMode && !items.length && <div className="panel-body">
-      <Button onClick={() => editServer((server) => {
-        server.user_115_by_name = null;
-        server.user_115 = null;
-      })}>恢复共用设置</Button>
-    </div>}
-    {editing && <UserEditor editing={editing} server={server} onClose={() => setEditing(null)}
-      onSave={(username, account) => {
-        editServer((server) => {
-          server.user_115_by_name = { ...server.user_115_by_name, [username]: account };
-          if (editing.legacy) {
-            delete server.user_115[editing.key];
-            if (!Object.keys(server.user_115).length) server.user_115 = null;
-          }
-        });
-        setEditing(null);
-      }} />}
-    {removing && <Confirm title="移除绑定" action="移除" message="移除此用户的 115 绑定？保存并应用后生效。"
-      onClose={() => setRemoving(null)} onConfirm={() => {
-        editServer((server) => { delete (removing.legacy ? server.user_115 : server.user_115_by_name)[removing.key]; });
-        setRemoving(null);
-      }} />}
-  </Panel>;
-}
-
-const normalizeUsername = (name) => name.trim().replace(/[A-Z]/g, (character) => character.toLowerCase());
-
-function UserEditor({ editing, server, onClose, onSave }) {
-  const [username, setUsername] = useState(editing.legacy ? '' : editing.key ?? '');
-  const [cookie, setCookie] = useState('');
-  const [error, setError] = useState('');
-  const account = editing.account ?? {};
-
-  function submit(event) {
-    event.preventDefault();
-    const name = username.trim();
-    const fields = new FormData(event.currentTarget);
-    const taken = Object.keys(server.user_115_by_name ?? {}).some((key) =>
-      (editing.legacy || key !== editing.key) && normalizeUsername(key) === normalizeUsername(name));
-    if (!name || /\p{Cc}/u.test(name) || taken) {
-      setError(taken ? '该用户名已绑定，请编辑已有记录。' : '填写有效的媒体服务器用户名。');
-      return;
-    }
-    onSave(name, {
-      ...account,
-      ...(editing.legacy ? { from_legacy_user: editing.key } : {}),
-      name: fields.get('name').trim(),
-      target_cid: fields.get('target_cid').trim(),
-      cookie: cookie.trim() || account.cookie || '',
-    });
-  }
-
-  function connectionFields() {
-    const legacy = editing.legacy ? editing.key : account.from_legacy_user;
-    return { ...(legacy ? { user_id: legacy } : { username: username.trim() }), host: server.host, proxy_port: server.proxy_port };
-  }
-
-  return <Modal title={editing.legacy ? '改绑用户名' : editing.key ? '编辑用户绑定' : '添加用户绑定'} onClose={onClose} compact>
-    <form onSubmit={submit}>
-      <div className="modal-body form-stack">
-        <Field label="Emby / Pley 登录用户名">
-          <input value={username} required maxLength={128} autoComplete="off" spellCheck={false} data-initial-focus
-            readOnly={Boolean(editing.key && !editing.legacy)} onChange={(event) => setUsername(event.target.value)} />
-        </Field>
-        <Field label="昵称（可选）"><input name="name" maxLength={100} defaultValue={account.name} /></Field>
-        <Field label="用户的 115 Cookie" hint={account.cookie ? '留空保留本次填写的 Cookie。' : account.cookie_hint}>
-          <textarea value={cookie} required={!account.cookie_set && !account.cookie} placeholder={cookiePlaceholder}
-            autoComplete="off" spellCheck={false} onChange={(event) => setCookie(event.target.value)} />
-        </Field>
-        <Field label="目标目录 ID" hint="填 0 使用根目录。">
-          <input name="target_cid" required inputMode="numeric" pattern="[0-9]+" defaultValue={account.target_cid ?? '0'} />
-        </Field>
-        <ConnectionTest account="user" fields={connectionFields} cookie={cookie.trim() || account.cookie} />
-        <Feedback>{error}</Feedback>
-      </div>
-      <footer><Button onClick={onClose}>取消</Button><Button type="submit" variant="primary">确定</Button></footer>
-    </form>
-  </Modal>;
 }

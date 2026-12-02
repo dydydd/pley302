@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,11 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
 use crate::admin::Runtime;
-use crate::config::{Config, EmbyServer, Server, User115, normalize_user_id, normalize_username};
+use crate::config::{Config, EmbyServer, Server, normalize_user_id, normalize_username};
+
+use crate::emby::{PLEY_COMPAT_TOKEN_PREFIX, PlaybackLogins};
+use crate::portal_store::WatchDashboard;
+use crate::tmdb::TmdbError;
 
 mod folders;
 
@@ -25,7 +30,49 @@ pub(crate) static MEDIA_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .build()
         .expect("login HTTP client")
 });
-pub(crate) type ApiError = (StatusCode, Json<Value>);
+/// An HTTP error with a public message suitable for portal clients.
+#[derive(Debug)]
+pub(crate) struct ApiError {
+    pub(crate) status: StatusCode,
+    message: &'static str,
+}
+
+impl ApiError {
+    pub(crate) fn new(status: StatusCode, message: &'static str) -> Self {
+        Self { status, message }
+    }
+
+    pub(crate) fn storage(_: impl Display) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "无法保存或读取面板数据")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({"error": self.message}))).into_response()
+    }
+}
+
+impl From<TmdbError> for ApiError {
+    fn from(err: TmdbError) -> Self {
+        let (status, message) = match err {
+            TmdbError::NotConfigured => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "管理员还未配置 TMDB API Key 或读取令牌",
+            ),
+            TmdbError::Unavailable => (StatusCode::BAD_GATEWAY, "TMDB 暂时不可用，请稍后重试"),
+            TmdbError::NotFound => (StatusCode::NOT_FOUND, "TMDB 中找不到该条目"),
+            TmdbError::InvalidCredential => {
+                (StatusCode::BAD_GATEWAY, "TMDB API Key 或读取令牌无效")
+            }
+            TmdbError::RateLimited => {
+                (StatusCode::TOO_MANY_REQUESTS, "TMDB 请求太频繁，请稍后重试")
+            }
+        };
+        Self::new(status, message)
+    }
+}
+
 pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 #[derive(Clone)]
@@ -65,19 +112,6 @@ impl Session {
             server.host.trim_end_matches('/') == self.server && server.proxy_port == *port
         })
     }
-
-    fn assigned_115<'a>(&self, config: &'a Config) -> Option<(&'a User115, String)> {
-        let Principal::Media {
-            authenticated_name, ..
-        } = &self.principal
-        else {
-            return None;
-        };
-        let server = self.media_server(config)?;
-        let name = authenticated_name.as_deref().and_then(normalize_username);
-        let account = server.assigned_115(&self.id, name.as_deref())?;
-        Some((account, server.assigned_folder_scope(account)?))
-    }
 }
 
 pub(crate) enum Access {
@@ -112,18 +146,10 @@ fn credential_hash(username: &str, password: &str) -> [u8; 20] {
 #[derive(Default)]
 pub(crate) struct Sessions(Mutex<HashMap<String, Session>>);
 
-pub(crate) fn fail(status: StatusCode, message: &str) -> ApiError {
-    (status, Json(json!({"error": message})))
-}
-
-pub(crate) fn storage_error(_: String) -> ApiError {
-    fail(StatusCode::INTERNAL_SERVER_ERROR, "无法保存或读取面板数据")
-}
-
 fn random_key() -> ApiResult<String> {
     let mut random = [0u8; 32];
     getrandom::fill(&mut random)
-        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "无法创建会话状态"))?;
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "无法创建会话状态"))?;
     Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
@@ -152,14 +178,10 @@ pub(crate) fn session_access(
     runtime: &Runtime,
     headers: &HeaderMap,
 ) -> ApiResult<(Session, Access)> {
-    let login = || fail(StatusCode::UNAUTHORIZED, "请先登录");
+    let login = || ApiError::new(StatusCode::UNAUTHORIZED, "请先登录");
     let key = session_key(headers).ok_or_else(login)?;
     let session = {
-        let sessions = runtime
-            .sessions
-            .0
-            .lock()
-            .map_err(|_| storage_error(String::new()))?;
+        let sessions = runtime.sessions.0.lock().map_err(ApiError::storage)?;
         sessions
             .get(key)
             .filter(|session| session.expires > Instant::now())
@@ -196,7 +218,10 @@ pub(crate) fn require_session(runtime: &Runtime, headers: &HeaderMap) -> ApiResu
     if access.has_media() {
         Ok(session)
     } else {
-        Err(fail(StatusCode::FORBIDDEN, "此功能需要使用媒体账号登录"))
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "此功能需要使用媒体账号登录",
+        ))
     }
 }
 
@@ -257,14 +282,14 @@ async fn login(
 ) -> ApiResult<Response> {
     let config = runtime.config();
     let username = normalize_username(&input.username)
-        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "请填写登录用户名"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "请填写登录用户名"))?;
     if input.password.len() > 1024 {
-        return Err(fail(StatusCode::BAD_REQUEST, "密码长度超出范围"));
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "密码长度超出范围"));
     }
     let session = if input.server == 0 {
         let proof = credential_hash(&username, &input.password);
         if local_credential(&config.server) != Some(proof) {
-            return Err(fail(
+            return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "登录失败，请检查用户名和密码",
             ));
@@ -282,21 +307,17 @@ async fn login(
         let server = config
             .enabled()
             .find(|server| server.proxy_port == input.server)
-            .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "请选择已启用的服务器"))?;
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "请选择已启用的服务器"))?;
         authenticate_media(&runtime, server, input, username).await?
     };
     let key = random_key()?;
-    let mut sessions = runtime
-        .sessions
-        .0
-        .lock()
-        .map_err(|_| storage_error(String::new()))?;
+    let mut sessions = runtime.sessions.0.lock().map_err(ApiError::storage)?;
     sessions.retain(|_, session| session.expires > Instant::now());
     if let Some(old) = session_key(&headers) {
         sessions.remove(old);
     }
     if sessions.len() >= 4096 {
-        return Err(fail(
+        return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "当前登录会话过多，请稍后再试",
         ));
@@ -325,37 +346,37 @@ async fn authenticate_media(
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|_| fail(StatusCode::BAD_GATEWAY, "暂时无法连接媒体服务器"))?;
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "暂时无法连接媒体服务器"))?;
     if !reply.status().is_success() {
         return Err(match reply.status().as_u16() {
-            401 | 403 => fail(
+            401 | 403 => ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "登录失败，请检查用户名、密码和账号登录设置",
             ),
-            429 => fail(StatusCode::TOO_MANY_REQUESTS, "登录尝试过多，请稍后再试"),
-            _ => fail(StatusCode::BAD_GATEWAY, "媒体服务器无法完成登录"),
+            429 => ApiError::new(StatusCode::TOO_MANY_REQUESTS, "登录尝试过多，请稍后再试"),
+            _ => ApiError::new(StatusCode::BAD_GATEWAY, "媒体服务器无法完成登录"),
         });
     }
     let account: Value = reply
         .json()
         .await
-        .map_err(|_| fail(StatusCode::BAD_GATEWAY, "媒体服务器返回的登录结果无效"))?;
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "媒体服务器返回的登录结果无效"))?;
     let token = account["AccessToken"]
         .as_str()
         .filter(|token| !token.is_empty())
-        .ok_or_else(|| fail(StatusCode::BAD_GATEWAY, "媒体服务器未返回登录令牌"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "媒体服务器未返回登录令牌"))?;
     let id = account["User"]["Id"]
         .as_str()
         .and_then(normalize_user_id)
-        .ok_or_else(|| fail(StatusCode::BAD_GATEWAY, "媒体服务器未返回用户身份"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "媒体服务器未返回用户身份"))?;
     if account["User"]["Policy"]["IsDisabled"] == true {
-        return Err(fail(StatusCode::UNAUTHORIZED, "此账号已被停用"));
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "此账号已被停用"));
     }
-    let authenticated_name = if token.starts_with(crate::emby::PLEY_COMPAT_TOKEN_PREFIX) {
+    let authenticated_name = if token.starts_with(PLEY_COMPAT_TOKEN_PREFIX) {
         runtime
             .library()
             .store_pley_username(host, &id, &username)
-            .map_err(storage_error)?;
+            .map_err(ApiError::storage)?;
         // Pley can return a profile display name here. Only its verified login name grants access.
         Some(input.username.trim().to_string())
     } else {
@@ -408,11 +429,11 @@ async fn me(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResul
 async fn watch(
     State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
-) -> ApiResult<Json<crate::portal_store::WatchDashboard>> {
+) -> ApiResult<Json<WatchDashboard>> {
     let user = require_session(&runtime, &headers)?;
     runtime
         .library()
         .watch_dashboard(Some((&user.server, &user.id)))
         .map(Json)
-        .map_err(storage_error)
+        .map_err(ApiError::storage)
 }

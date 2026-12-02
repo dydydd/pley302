@@ -3,7 +3,8 @@ use diesel::prelude::*;
 use serde::Serialize;
 
 use crate::library::Library;
-use crate::schema::{assigned_115_folders, personal_115, viewings};
+use crate::schema::{personal_115, pley_usernames, viewings};
+use crate::watch::{self, WatchStore};
 
 #[derive(Clone, PartialEq, Eq, Queryable, Selectable)]
 #[diesel(table_name = personal_115)]
@@ -61,16 +62,6 @@ impl Library {
             .map_err(|err| err.to_string())
     }
 
-    pub(crate) fn has_personal_accounts(&self, server: &str) -> bool {
-        self.lock().ok().is_some_and(|mut conn| {
-            personal_115::table
-                .filter(personal_115::server.eq(server))
-                .select(personal_115::user_id)
-                .first::<String>(&mut *conn)
-                .is_ok()
-        })
-    }
-
     pub(crate) fn save_personal_account(
         &self,
         server: &str,
@@ -114,46 +105,73 @@ impl Library {
             .map_err(|err| err.to_string())
     }
 
-    pub(crate) fn assigned_folder(
+    pub(crate) fn watch_dashboard(
         &self,
-        server: &str,
-        user: &str,
-        scope: &str,
-    ) -> Result<Option<(String, String)>, String> {
-        use assigned_115_folders as folders;
+        owner: Option<(&str, &str)>,
+    ) -> Result<WatchDashboard, String> {
         let mut conn = self.lock()?;
-        folders::table
-            .find((server, user, scope))
-            .select((folders::cid, folders::name))
+        let mut totals = viewings::table.into_boxed();
+        let mut recent = viewings::table.into_boxed();
+        if let Some((server, user)) = owner {
+            totals = totals.filter(viewings::server.eq(server).and(viewings::user_id.eq(user)));
+            recent = recent.filter(viewings::server.eq(server).and(viewings::user_id.eq(user)));
+        }
+        let (watched, sessions) = totals
+            .select((sum(viewings::watched), diesel::dsl::count_star()))
+            .first::<(Option<i64>, i64)>(&mut *conn)
+            .map_err(|err| err.to_string())?;
+        let viewers = if owner.is_some() {
+            i64::from(sessions > 0)
+        } else {
+            viewings::table
+                .select((viewings::server, viewings::user_id))
+                .distinct()
+                .load::<(String, String)>(&mut *conn)
+                .map_err(|err| err.to_string())?
+                .len() as i64
+        };
+        let recent = recent
+            .order(viewings::last_at.desc())
+            .limit(100)
+            .select(Viewing::as_select())
+            .load(&mut *conn)
+            .map_err(|err| err.to_string())?;
+        let weekly = if let Some((server, user)) = owner {
+            viewings::table
+                .filter(
+                    viewings::server
+                        .eq(server)
+                        .and(viewings::user_id.eq(user))
+                        .and(viewings::started_at.ge(watch::now_ms() - 8 * 86_400_000)),
+                )
+                .select((viewings::started_at, viewings::watched))
+                .load(&mut *conn)
+                .map_err(|err| err.to_string())?
+        } else {
+            Vec::new()
+        };
+        Ok(WatchDashboard {
+            watched: watched.unwrap_or(0),
+            sessions,
+            viewers,
+            weekly,
+            recent,
+        })
+    }
+}
+
+impl WatchStore for Library {
+    fn pley_username(&self, server: &str, id: &str) -> Result<Option<String>, String> {
+        let mut conn = self.lock()?;
+        pley_usernames::table
+            .find((server, id))
+            .select(pley_usernames::username)
             .first(&mut *conn)
             .optional()
             .map_err(|err| err.to_string())
     }
 
-    pub(crate) fn save_assigned_folder(
-        &self,
-        server: &str,
-        user: &str,
-        scope: &str,
-        cid: &str,
-        name: &str,
-    ) -> Result<(), String> {
-        use assigned_115_folders as folders;
-        let mut conn = self.lock()?;
-        diesel::replace_into(folders::table)
-            .values((
-                folders::server.eq(server),
-                folders::user_id.eq(user),
-                folders::scope.eq(scope),
-                folders::cid.eq(cid),
-                folders::name.eq(name),
-            ))
-            .execute(&mut *conn)
-            .map(|_| ())
-            .map_err(|err| err.to_string())
-    }
-
-    pub(crate) fn known_viewing(&self, key: &str) -> bool {
+    fn known_viewing(&self, key: &str) -> bool {
         self.lock().ok().is_some_and(|mut conn| {
             viewings::table
                 .find(key)
@@ -163,7 +181,7 @@ impl Library {
         })
     }
 
-    pub(crate) fn record_viewing(&self, mut event: Viewing, started: bool) -> Result<(), String> {
+    fn record_viewing(&self, mut event: Viewing, started: bool) -> Result<(), String> {
         let mut conn = self.lock()?;
         conn.transaction::<_, diesel::result::Error, _>(|conn| {
             let previous = viewings::table
@@ -208,60 +226,6 @@ impl Library {
             Ok(())
         })
         .map_err(|err| err.to_string())
-    }
-
-    pub(crate) fn watch_dashboard(
-        &self,
-        owner: Option<(&str, &str)>,
-    ) -> Result<WatchDashboard, String> {
-        let mut conn = self.lock()?;
-        let mut totals = viewings::table.into_boxed();
-        let mut recent = viewings::table.into_boxed();
-        if let Some((server, user)) = owner {
-            totals = totals.filter(viewings::server.eq(server).and(viewings::user_id.eq(user)));
-            recent = recent.filter(viewings::server.eq(server).and(viewings::user_id.eq(user)));
-        }
-        let (watched, sessions) = totals
-            .select((sum(viewings::watched), diesel::dsl::count_star()))
-            .first::<(Option<i64>, i64)>(&mut *conn)
-            .map_err(|err| err.to_string())?;
-        let viewers = if owner.is_some() {
-            i64::from(sessions > 0)
-        } else {
-            viewings::table
-                .select((viewings::server, viewings::user_id))
-                .distinct()
-                .load::<(String, String)>(&mut *conn)
-                .map_err(|err| err.to_string())?
-                .len() as i64
-        };
-        let recent = recent
-            .order(viewings::last_at.desc())
-            .limit(100)
-            .select(Viewing::as_select())
-            .load(&mut *conn)
-            .map_err(|err| err.to_string())?;
-        let weekly = if let Some((server, user)) = owner {
-            viewings::table
-                .filter(
-                    viewings::server
-                        .eq(server)
-                        .and(viewings::user_id.eq(user))
-                        .and(viewings::started_at.ge(crate::watch::now_ms() - 8 * 86_400_000)),
-                )
-                .select((viewings::started_at, viewings::watched))
-                .load(&mut *conn)
-                .map_err(|err| err.to_string())?
-        } else {
-            Vec::new()
-        };
-        Ok(WatchDashboard {
-            watched: watched.unwrap_or(0),
-            sessions,
-            viewers,
-            weekly,
-            recent,
-        })
     }
 }
 

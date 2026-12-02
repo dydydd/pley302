@@ -2,6 +2,7 @@
 //! URL. The tree of what the account holds lives in [`crate::library`], so a
 //! lookup is a few indexed reads and a folder is listed once.
 
+use async_trait::async_trait;
 use driver115::{Client, driver};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -12,20 +13,19 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cache::Redirects;
 use crate::config::P115;
-use crate::library::{FileId, Library, Node, ROOT};
+use crate::library::{FileId, Library, Node, ROOT, Stats};
 use crate::mapping::{Kind, Target};
 use crate::metrics;
 use crate::portal_store::Personal115;
 use crate::rapid115::Rapid115;
+use crate::resolver::Resolver;
 
+/// Indexes the source account and resolves playback against personal bindings.
 pub struct V115 {
     client: Client,
     ua: String,
     library: Arc<Library>,
     urls: Redirects,
-    rapid: Option<Arc<Rapid115>>,
-    rapid_users: Option<HashMap<String, Arc<Rapid115>>>,
-    assigned: Mutex<HashMap<String, Arc<Rapid115>>>,
     personal_server: String,
     personal: Mutex<HashMap<String, (Personal115, Arc<Rapid115>)>>,
     /// One gate per folder, so concurrent misses list it once.
@@ -48,9 +48,6 @@ impl V115 {
             ua: ua.to_string(),
             library,
             urls: Redirects::new(reuse_secs, share_limit, 4096),
-            rapid: None,
-            rapid_users: None,
-            assigned: Mutex::new(HashMap::new()),
             personal_server: String::new(),
             personal: Mutex::new(HashMap::new()),
             gates: Mutex::new(std::collections::HashMap::new()),
@@ -58,41 +55,16 @@ impl V115 {
         }
     }
 
-    pub(crate) fn with_rapid_accounts(
-        mut self,
-        rapid: Option<Arc<Rapid115>>,
-        users: Option<HashMap<String, Arc<Rapid115>>>,
-    ) -> Self {
-        self.rapid = rapid;
-        self.rapid_users = users;
-        self
-    }
-
     pub(crate) fn with_personal_accounts(mut self, server: &str) -> Self {
         self.personal_server = server.to_string();
         self
     }
 
-    pub(crate) fn has_user_account(&self, user_id: &str) -> bool {
-        if let Some(id) = user_id.strip_prefix("personal:") {
-            return self
-                .library
-                .personal_account(&self.personal_server, id)
-                .ok()
-                .flatten()
-                .is_some();
-        }
-        self.rapid_users
-            .as_ref()
-            .is_some_and(|users| users.contains_key(user_id))
-    }
-
-    fn personal_resolver(&self, id: &str) -> Result<(Arc<Rapid115>, String), String> {
+    fn personal_resolver(&self, id: &str) -> Result<Option<(Arc<Rapid115>, String)>, String> {
         use sha1::{Digest, Sha1};
-        let profile = self
-            .library
-            .personal_account(&self.personal_server, id)?
-            .ok_or("115 账号绑定已取消，请重新播放")?;
+        let Some(profile) = self.library.personal_account(&self.personal_server, id)? else {
+            return Ok(None);
+        };
         let p115 = P115 {
             cookie: driver::cookie(&self.client)?,
             ..P115::default()
@@ -103,32 +75,14 @@ impl V115 {
         if let Some((cached, rapid)) = cache.get(id)
             && cached == &profile
         {
-            return Ok((rapid.clone(), key));
+            return Ok(Some((rapid.clone(), key)));
         }
         let rapid = Arc::new(Rapid115::new(&profile.cookie, &profile.cid, scope));
         if cache.len() >= 256 {
             cache.clear();
         }
         cache.insert(id.into(), (profile, rapid.clone()));
-        Ok((rapid, key))
-    }
-
-    fn assigned_resolver(
-        &self,
-        key: &str,
-        cid: &str,
-        default: &Rapid115,
-    ) -> Result<Arc<Rapid115>, String> {
-        let mut cache = self.assigned.lock().map_err(|_| "115 用户目录缓存不可用")?;
-        if let Some(rapid) = cache.get(key) {
-            return Ok(rapid.clone());
-        }
-        let rapid = Arc::new(default.in_directory(cid)?);
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(key.to_string(), rapid.clone());
-        Ok(rapid)
+        Ok(Some((rapid, key)))
     }
 
     pub fn library(&self) -> &Arc<Library> {
@@ -158,113 +112,6 @@ impl V115 {
                 json!({"ok": true, "roots": roots})
             }
             Err(err) => json!({"ok": false, "error": err}),
-        }
-    }
-
-    /// A URL for the target, minted (or reused, when `fresh` is false).
-    pub async fn resolve(
-        &self,
-        target: &Target,
-        user_agent: &str,
-        fresh: bool,
-    ) -> Result<String, String> {
-        self.resolve_for_user(target, user_agent, fresh, None, None)
-            .await
-    }
-
-    pub(crate) async fn resolve_for_user(
-        &self,
-        target: &Target,
-        user_agent: &str,
-        fresh: bool,
-        user_id: Option<&str>,
-        directory: Option<&str>,
-    ) -> Result<String, String> {
-        let mut account = user_id.unwrap_or_default().to_string();
-        let rapid = if let Some(id) = user_id
-            .and_then(|key| key.strip_prefix("personal:"))
-            .filter(|_| target.needs_115())
-        {
-            let (rapid, versioned) = self.personal_resolver(id)?;
-            account = versioned;
-            Some(rapid)
-        } else if let Some(users) = self.rapid_users.as_ref().filter(|_| target.needs_115()) {
-            let key = user_id.ok_or("此用户没有配置自己的 115 Cookie")?;
-            let default = users.get(key).ok_or("此用户没有配置自己的 115 Cookie")?;
-            if let Some(cid) = directory {
-                account = format!("{key}:{cid}");
-                Some(self.assigned_resolver(&account, cid, default)?)
-            } else {
-                Some(default.clone())
-            }
-        } else {
-            self.rapid.clone().filter(|_| target.needs_115())
-        };
-        if let Some(rapid) = rapid {
-            let ua = if user_agent.is_empty() {
-                &self.ua
-            } else {
-                user_agent
-            };
-            let key = &target.value;
-            if !fresh && let Some(url) = self.urls.reuse(key, ua, &account) {
-                return Ok(url);
-            }
-            let file = if target.kind == Kind::Path {
-                self.lookup(key).await?
-            } else {
-                FileId {
-                    id: String::new(),
-                    pickcode: key.clone(),
-                }
-            };
-            let url = rapid.link(&self.client, &self.library, &file, ua).await?;
-            self.urls.put(key, ua, &account, &url);
-            return Ok(url);
-        }
-        match target.kind {
-            Kind::Http => Ok(target.value.clone()),
-            Kind::Local => Err("local paths are served by the proxy".into()),
-            Kind::Pickcode => {
-                self.link(&target.value, &target.value, user_agent, fresh)
-                    .await
-            }
-            Kind::Path => {
-                let file = self.lookup(&target.value).await?;
-                self.link(&target.value, &file.pickcode, user_agent, fresh)
-                    .await
-            }
-        }
-    }
-
-    async fn link(
-        &self,
-        key: &str,
-        pickcode: &str,
-        ua: &str,
-        fresh: bool,
-    ) -> Result<String, String> {
-        let ua = if ua.is_empty() { self.ua.as_str() } else { ua };
-        if !fresh {
-            // A link minted a moment ago for the same player is handed out
-            // again; a burst is capped, because 115 limits concurrent opens.
-            if let Some(url) = self.urls.reuse(key, ua, "") {
-                return Ok(url);
-            }
-        }
-        match self.mint_now(key, pickcode, ua).await {
-            Ok(url) => Ok(url),
-            Err(err) => {
-                // The link failed: the file may have moved. Refresh the folder
-                // once and try the pickcode that is there now.
-                if let Some(fresher) = self.refresh_path(key).await?
-                    && fresher != pickcode
-                {
-                    metrics::add(&metrics::REFRESHES);
-                    return self.mint_now(key, &fresher, ua).await;
-                }
-                Err(err)
-            }
         }
     }
 
@@ -347,6 +194,7 @@ impl V115 {
             return Ok(None);
         }
         self.list_force(parent).await?;
+        metrics::add(&metrics::REFRESHES);
         let found = self.library.child(parent, name)?;
         if found.is_none() {
             self.library.mark_absent(parent);
@@ -379,35 +227,55 @@ impl V115 {
         let items = driver::list_files(&self.client, &cid).await?;
         self.library.store(parent, &cid, &items)
     }
+}
 
-    async fn mint_now(&self, key: &str, pickcode: &str, ua: &str) -> Result<String, String> {
-        metrics::add(&metrics::MINTS);
-        let url = driver::download_url(&self.client, pickcode, Some(ua)).await?;
-        if !url.starts_with("http") {
-            return Err(format!("115 没有给出直链: {url}"));
-        }
-        self.urls.put(key, ua, "", &url);
-        Ok(url)
-    }
-
-    /// The path changed under us (the pickcode no longer works): refresh the
-    /// folder it lives in and return the pickcode that is there now.
-    async fn refresh_path(&self, path: &str) -> Result<Option<String>, String> {
-        let mut segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-        let Some(name) = segments.pop() else {
+#[async_trait]
+impl Resolver for V115 {
+    async fn resolve_for_user(
+        &self,
+        target: &Target,
+        user_agent: &str,
+        fresh: bool,
+        user_id: &str,
+    ) -> Result<Option<String>, String> {
+        let Some((destination, account)) = self.personal_resolver(user_id)? else {
             return Ok(None);
         };
-        let mut parent = ROOT;
-        for segment in segments {
-            match self.library.child(parent, segment)? {
-                Some(node) => parent = node.row,
-                None => return Ok(None),
-            }
+        let ua = if user_agent.is_empty() {
+            &self.ua
+        } else {
+            user_agent
+        };
+        let key = &target.value;
+        if !fresh && let Some(url) = self.urls.reuse(key, ua, &account) {
+            metrics::add(&metrics::URL_HITS);
+            return Ok(Some(url));
         }
-        let refreshed = self.refresh_child(parent, name).await?;
-        Ok(refreshed
-            .filter(|node| !node.is_dir)
-            .and_then(|node| node.pickcode))
+        let file = match target.kind {
+            Kind::Path => self.lookup(key).await?,
+            Kind::Pickcode => FileId {
+                id: String::new(),
+                pickcode: key.clone(),
+            },
+            _ => return Err("此路径不使用 115".into()),
+        };
+        let url = destination
+            .link(&self.client, &self.library, &file, ua)
+            .await?;
+        self.urls.put(key, ua, &account, &url);
+        Ok(Some(url))
+    }
+
+    fn clear(&self) {
+        Self::clear(self);
+    }
+
+    fn clear_index(&self) {
+        Self::clear_index(self);
+    }
+
+    fn stats(&self) -> Stats {
+        self.library.stats()
     }
 }
 
@@ -420,16 +288,51 @@ mod tests {
         Arc::new(Library::memory(3600).unwrap())
     }
 
-    #[test]
-    fn an_http_target_needs_no_account() {
-        let client = V115::new("", "", library(), 60, 2, 0);
+    #[tokio::test]
+    async fn a_cached_link_stops_working_after_the_owner_unbinds() {
+        let library = library();
+        let client = V115::new("UID=1_A1_test", "ua", library.clone(), 60, 2, 0)
+            .with_personal_accounts("emby");
+        let binding = Personal115 {
+            cookie: "UID=2_A1_test".into(),
+            cid: "0".into(),
+            folder: "根目录".into(),
+        };
+        library
+            .save_personal_account("emby", "alice", &binding, None)
+            .unwrap();
+        let (_, key) = client.personal_resolver("alice").unwrap().unwrap();
         let target = Target {
-            kind: Kind::Http,
-            value: "https://ol.example.com/x.mkv".into(),
+            kind: Kind::Pickcode,
+            value: "test".into(),
             source: "/x".into(),
         };
-        let url = futures_lite_block_on(client.resolve(&target, "ua", false));
-        assert_eq!(url.unwrap(), "https://ol.example.com/x.mkv");
+        client
+            .urls
+            .put(&target.value, "ua", &key, "https://example.test/alice");
+        assert_eq!(
+            client
+                .resolve_for_user(&target, "ua", false, "alice")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("https://example.test/alice")
+        );
+        assert_eq!(
+            client
+                .resolve_for_user(&target, "ua", false, "bob")
+                .await
+                .unwrap(),
+            None
+        );
+        library.remove_personal_account("emby", "alice").unwrap();
+        assert_eq!(
+            client
+                .resolve_for_user(&target, "ua", false, "alice")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -468,13 +371,5 @@ mod tests {
         let found = client.lookup("/媒体库/片.mkv").await.unwrap();
         assert_eq!(found.pickcode, "pc1");
         assert_eq!(found.id, "f1");
-    }
-
-    fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(future)
     }
 }

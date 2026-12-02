@@ -20,6 +20,7 @@ use tracing_subscriber::layer::Context;
 
 use crate::admin::{Runtime, require_admin};
 use crate::portal::ApiResult;
+use crate::watch;
 
 const BUFFER: usize = 200;
 
@@ -78,7 +79,7 @@ impl<S: Subscriber> Layer<S> for Capture {
             return;
         }
         let entry = Arc::new(Entry {
-            time: crate::watch::now_ms(),
+            time: watch::now_ms(),
             level: meta.level().to_string(),
             target: meta.target().to_string(),
             message: SECRETS

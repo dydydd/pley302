@@ -1,3 +1,4 @@
+import { SelectMenu } from './select-menu.jsx';
 import { useEffect, useRef, useState } from 'react';
 import {
   ChevronRight, Cloud, Folder, FolderOpen, QrCode, Server, ShieldCheck, Unlink, User,
@@ -23,7 +24,6 @@ export function Account({ profile, onProfile, load }) {
   const timer = useRef(null);
   const folderHeading = useRef(null);
   const account = profile.account;
-  const assigned = account?.source === 'assigned';
 
   useEffect(() => {
     const controller = new AbortController();
@@ -217,7 +217,7 @@ export function Account({ profile, onProfile, load }) {
             <div className="profile-row">
               <div className="profile-row-left">
                 <Cloud size={17} aria-hidden="true" />
-                <div><small>115 绑定来源</small><strong>{!account ? '未绑定' : assigned ? '管理员分配' : '个人扫码绑定'}</strong></div>
+                <div><small>115 绑定来源</small><strong>{!account ? '未绑定' : '个人扫码绑定'}</strong></div>
               </div>
             </div>
           </div>
@@ -242,7 +242,7 @@ export function Account({ profile, onProfile, load }) {
               </div>
               <div className="info-tile">
                 <span className="info-tile-label"><ShieldCheck size={14} aria-hidden="true" />分配方式</span>
-                <strong>{!account ? '—' : assigned ? '管理员分配' : '自主绑定'}</strong>
+                <strong>{!account ? '—' : '自主绑定'}</strong>
               </div>
               <div className="info-tile" style={{ gridColumn: '1 / -1' }}>
                 <span className="info-tile-label"><FolderOpen size={14} aria-hidden="true" />当前播放目录</span>
@@ -261,21 +261,18 @@ export function Account({ profile, onProfile, load }) {
         <div className="action-card">
           <div className="action-card-head">
             <span className="list-icon"><QrCode size={18} aria-hidden="true" /></span>
-            <span>{assigned ? '绑定其他 115' : account ? '换绑 / 重新扫码' : '扫码绑定 115'}</span>
+            <span>{account ? '换绑 / 重新扫码' : '扫码绑定 115'}</span>
           </div>
-          <Field label="115 登录端"><select value={platform} disabled={busy} onChange={(event) => {
-            setPlatform(event.target.value);
+          <Field label="115 登录端"><SelectMenu value={platform} groups={platforms} disabled={busy} onChange={(value) => {
+            if (value === platform) return;
+            setPlatform(value);
             if (qr) {
               cancel();
               inform('已切换登录端，请重新获取二维码。');
             }
-          }}>
-            {Object.entries(platforms).map(([group, options]) => <optgroup label={group} key={group}>
-              {Object.entries(options).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
-            </optgroup>)}
-          </select></Field>
+          }} /></Field>
           <Button variant={account ? 'default' : 'primary'} icon={QrCode} onClick={startQr} disabled={busy}>
-            {assigned ? '绑定其他账号' : account ? '重新扫码绑定' : '获取登录二维码'}
+            {account ? '重新扫码绑定' : '获取登录二维码'}
           </Button>
         </div>
 
@@ -289,7 +286,7 @@ export function Account({ profile, onProfile, load }) {
           </Button>
         </div>
 
-        {account && !assigned && <div className="action-card">
+        {account && <div className="action-card">
           <div className="action-card-head">
             <span className="list-icon"><Unlink size={18} aria-hidden="true" /></span>
             <span>解除 115 绑定</span>

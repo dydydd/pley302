@@ -1,3 +1,4 @@
+import { SelectMenu } from './select-menu.jsx';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Bell, Clock3, Film, Link2, ListVideo, Pause, Play, RefreshCw, Search, Terminal, Users,
@@ -44,15 +45,10 @@ export function Requests() {
       actions={<Button variant="primary" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
     <Feedback tone="success">{message}</Feedback>
     <div className="toolbar-card">
-      <select aria-label="筛选求片状态" value={status}
-        onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
-        <option value="">全部状态</option>
-        {Object.entries(REQUEST_STATES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select>
-      <select aria-label="求片排序" value={sort} onChange={(event) => { setSort(event.target.value); setPage(1); }}>
-        <option value="recent">最新提交</option>
-        <option value="support">支持人数最多</option>
-      </select>
+      <SelectMenu aria-label="筛选求片状态" value={status}
+        onChange={(value) => { setStatus(value); setPage(1); }} options={[['', '全部状态'], ...Object.entries(REQUEST_STATES)]} />
+      <SelectMenu aria-label="求片排序" value={sort} onChange={(value) => { setSort(value); setPage(1); }}
+        options={[['recent', '最新提交'], ['support', '支持人数最多']]} />
     </div>
     <Panel title="求片列表">
       <ResourceState resource={resource} loading="正在读取求片…">{({ items }) => items.length
@@ -155,9 +151,8 @@ function RequestEditor({ item, onClose, onSaved }) {
     <form onSubmit={submit}>
       <div className="modal-body form-stack">
         <div><strong>{item.title}</strong><p className="muted">{item.username} · {new Date(item.created_at).toLocaleString()}</p></div>
-        <Field label="处理状态"><select name="status" data-initial-focus defaultValue={item.status} disabled={saving}>
-          {Object.entries(REQUEST_STATES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select></Field>
+        <Field label="处理状态"><SelectMenu name="status" data-initial-focus defaultValue={item.status}
+          disabled={saving} options={Object.entries(REQUEST_STATES)} /></Field>
         <Field label="处理说明" hint="说明会显示在用户的求片进度中。">
           <textarea name="note" defaultValue={item.note} maxLength={500} rows={4} disabled={saving} />
         </Field>

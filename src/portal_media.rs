@@ -5,7 +5,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{delete, get};
 use axum::{Json, Router};
 use diesel::dsl::{count_star, sql};
 use diesel::prelude::*;
@@ -14,18 +14,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::admin::Runtime;
-use crate::portal::{ApiResult, MEDIA_HTTP, Session, fail, require_session, storage_error};
+use crate::portal::{ApiError, ApiResult, MEDIA_HTTP, Session, require_session};
 use crate::schema::portal_favorites as favorites;
-use crate::{tmdb, watch};
+use crate::tmdb::{self, MediaKind};
+use crate::watch;
 
 const MEDIA_FIELDS: &str = "ProviderIds,Overview,Genres,DateCreated";
 const RECENT_LIMIT: usize = 12;
 const PAGE_SIZE: i64 = 30;
 
+/// Library and TMDB metadata stored with a favorite and returned to the portal.
 #[derive(Clone, Serialize, Deserialize)]
 struct Media {
     key: String,
-    kind: String,
+    kind: MediaKind,
     id: Option<i64>,
     library_id: Option<String>,
     title: String,
@@ -55,15 +57,12 @@ pub(crate) fn routes() -> Router<Arc<Runtime>> {
             "/api/portal/favorites",
             get(favorite_list).post(add_favorite),
         )
-        .route(
-            "/api/portal/favorites/{key}",
-            axum::routing::delete(remove_favorite),
-        )
+        .route("/api/portal/favorites/{key}", delete(remove_favorite))
         .route("/api/portal/lines", get(lines))
 }
 
-fn unavailable() -> crate::portal::ApiError {
-    fail(StatusCode::BAD_GATEWAY, "媒体库暂时不可用，请稍后重试")
+fn unavailable() -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, "媒体库暂时不可用，请稍后重试")
 }
 
 async fn upstream(
@@ -81,12 +80,15 @@ async fn upstream(
         .map_err(|_| unavailable())?;
     match response.status().as_u16() {
         200..=299 => Ok(response),
-        401 => Err(fail(
+        401 => Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "媒体服务器登录已过期，请重新登录",
         )),
-        403 => Err(fail(StatusCode::FORBIDDEN, "当前账号无权访问该媒体")),
-        404 => Err(fail(StatusCode::NOT_FOUND, "媒体库中找不到该条目")),
+        403 => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "当前账号无权访问该媒体",
+        )),
+        404 => Err(ApiError::new(StatusCode::NOT_FOUND, "媒体库中找不到该条目")),
         _ => Err(unavailable()),
     }
 }
@@ -103,7 +105,7 @@ fn items_path(user: &Session) -> String {
     format!("/Users/{}/Items", urlencoding::encode(&user.id))
 }
 
-fn library_id(id: &str) -> Option<&str> {
+fn validate_library_id(id: &str) -> Option<&str> {
     (!id.is_empty()
         && id.len() <= 128
         && id
@@ -113,10 +115,11 @@ fn library_id(id: &str) -> Option<&str> {
 }
 
 async fn item(user: &Session, id: &str) -> ApiResult<Value> {
-    let id = library_id(id).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "无效的媒体库条目"))?;
+    let id = validate_library_id(id)
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "无效的媒体库条目"))?;
     let result = upstream_json(user, &format!("{}/{id}", items_path(user)), &[]).await?;
     if result["Id"].as_str() != Some(id) {
-        return Err(fail(StatusCode::NOT_FOUND, "媒体库中找不到该条目"));
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "媒体库中找不到该条目"));
     }
     Ok(result)
 }
@@ -151,103 +154,105 @@ fn rating(value: &Value) -> Option<f64> {
         .filter(|score| *score > 0.0 && *score <= 10.0)
 }
 
-fn key(kind: &str, tmdb_id: Option<i64>, emby_id: Option<&str>) -> Option<String> {
-    if let Some(id) = tmdb_id {
-        Some(format!("{kind}:{id}"))
-    } else {
-        Some(format!("library:{}", emby_id?))
-    }
-}
-
-fn from_library(value: &Value) -> Option<Media> {
-    let (kind, episode) = match value["Type"].as_str()? {
-        "Movie" => ("movie", false),
-        "Series" => ("tv", false),
-        "Episode" => ("tv", true),
-        _ => return None,
-    };
-    let library_id = library_id(value["Id"].as_str()?)?;
-    let name = text(value, "Name", 300);
-    if name.is_empty() {
-        return None;
-    }
-    let series = text(value, "SeriesName", 300);
-    let title = if episode && !series.is_empty() && series != name {
-        format!("{series} · {name}")
-    } else {
-        name
-    };
-    let mut image = value["ImageTags"]["Primary"].as_str().map(|_| library_id);
-    if image.is_none() && episode && value["SeriesPrimaryImageTag"].as_str().is_some() {
-        image = value["SeriesId"].as_str().and_then(self::library_id);
-    }
-    let entry_date = date(value, "PremiereDate");
-    let id = if episode { None } else { provider_id(value) };
-    Some(Media {
-        key: key(kind, id, Some(library_id))?,
-        kind: kind.into(),
-        id,
-        library_id: Some(library_id.into()),
-        title,
-        year: value["ProductionYear"].as_i64().map_or_else(
-            || entry_date.get(..4).unwrap_or_default().into(),
-            |year| year.to_string(),
-        ),
-        date: entry_date,
-        overview: text(value, "Overview", 20_000),
-        poster: image.map_or_else(String::new, |id| format!("/api/portal/library/{id}/poster")),
-        genres: value["Genres"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .take(20)
-            .map(str::to_owned)
-            .collect(),
-        rating: None,
-        episode,
-        in_library: Some(true),
-    })
-}
-
-async fn tmdb_media(runtime: &Runtime, kind: &str, id: i64) -> ApiResult<Media> {
-    let value = tmdb::get(runtime, &format!("/{kind}/{id}"), &[]).await?;
-    let brief = tmdb::media(&value, kind)
-        .filter(|entry| entry.id == id)
-        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "TMDB 中找不到该条目"))?;
-    let date = date(
-        &value,
-        if kind == "movie" {
-            "release_date"
+impl Media {
+    fn key(kind: MediaKind, tmdb_id: Option<i64>, emby_id: Option<&str>) -> Option<String> {
+        if let Some(id) = tmdb_id {
+            Some(format!("{kind}:{id}"))
         } else {
-            "first_air_date"
-        },
-    );
-    Ok(Media {
-        key: format!("{kind}:{id}"),
-        kind: brief.kind,
-        id: Some(id),
-        library_id: None,
-        title: brief.title,
-        year: brief.year,
-        poster: brief.poster,
-        overview: text(&value, "overview", 20_000),
-        date,
-        rating: rating(&value),
-        genres: value["genres"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|genre| genre["name"].as_str())
-            .take(20)
-            .map(str::to_owned)
-            .collect(),
-        episode: false,
-        in_library: None,
-    })
+            Some(format!("library:{}", emby_id?))
+        }
+    }
+
+    fn from_library(value: &Value) -> Option<Self> {
+        let (kind, episode) = match value["Type"].as_str()? {
+            "Movie" => (MediaKind::Movie, false),
+            "Series" => (MediaKind::Tv, false),
+            "Episode" => (MediaKind::Tv, true),
+            _ => return None,
+        };
+        let library_id = validate_library_id(value["Id"].as_str()?)?;
+        let name = text(value, "Name", 300);
+        if name.is_empty() {
+            return None;
+        }
+        let series = text(value, "SeriesName", 300);
+        let title = if episode && !series.is_empty() && series != name {
+            format!("{series} · {name}")
+        } else {
+            name
+        };
+        let mut image = value["ImageTags"]["Primary"].as_str().map(|_| library_id);
+        if image.is_none() && episode && value["SeriesPrimaryImageTag"].as_str().is_some() {
+            image = value["SeriesId"].as_str().and_then(validate_library_id);
+        }
+        let entry_date = date(value, "PremiereDate");
+        let id = if episode { None } else { provider_id(value) };
+        Some(Self {
+            key: Self::key(kind, id, Some(library_id))?,
+            kind,
+            id,
+            library_id: Some(library_id.into()),
+            title,
+            year: value["ProductionYear"].as_i64().map_or_else(
+                || entry_date.get(..4).unwrap_or_default().into(),
+                |year| year.to_string(),
+            ),
+            date: entry_date,
+            overview: text(value, "Overview", 20_000),
+            poster: image.map_or_else(String::new, |id| format!("/api/portal/library/{id}/poster")),
+            genres: value["Genres"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .take(20)
+                .map(str::to_owned)
+                .collect(),
+            rating: None,
+            episode,
+            in_library: Some(true),
+        })
+    }
+
+    async fn from_tmdb(runtime: &Runtime, kind: MediaKind, id: i64) -> ApiResult<Self> {
+        let value = runtime.tmdb().get(&format!("/{kind}/{id}"), &[]).await?;
+        let brief = tmdb::Media::from_tmdb(&value, kind)
+            .filter(|entry| entry.id == id)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "TMDB 中找不到该条目"))?;
+        let date = date(
+            &value,
+            if kind == MediaKind::Movie {
+                "release_date"
+            } else {
+                "first_air_date"
+            },
+        );
+        Ok(Self {
+            key: format!("{kind}:{id}"),
+            kind: brief.kind,
+            id: Some(id),
+            library_id: None,
+            title: brief.title,
+            year: brief.year,
+            poster: brief.poster,
+            overview: text(&value, "overview", 20_000),
+            date,
+            rating: rating(&value),
+            genres: value["genres"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|genre| genre["name"].as_str())
+                .take(20)
+                .map(str::to_owned)
+                .collect(),
+            episode: false,
+            in_library: None,
+        })
+    }
 }
 
-async fn membership(user: &Session, kind: &str, id: i64) -> ApiResult<Option<bool>> {
+async fn membership(user: &Session, kind: MediaKind, id: i64) -> ApiResult<Option<bool>> {
     let value = upstream_json(
         user,
         &items_path(user),
@@ -255,7 +260,11 @@ async fn membership(user: &Session, kind: &str, id: i64) -> ApiResult<Option<boo
             ("Recursive", "true"),
             (
                 "IncludeItemTypes",
-                if kind == "movie" { "Movie" } else { "Series" },
+                if kind == MediaKind::Movie {
+                    "Movie"
+                } else {
+                    "Series"
+                },
             ),
             ("AnyProviderIdEquals", &format!("Tmdb.{id}")),
             ("Fields", "ProviderIds"),
@@ -277,8 +286,8 @@ async fn membership(user: &Session, kind: &str, id: i64) -> ApiResult<Option<boo
 }
 
 async fn library_detail(runtime: &Runtime, user: &Session, value: &Value) -> ApiResult<Media> {
-    let mut media =
-        from_library(value).ok_or_else(|| fail(StatusCode::NOT_FOUND, "媒体库中找不到可用条目"))?;
+    let mut media = Media::from_library(value)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "媒体库中找不到可用条目"))?;
     let metadata_id = if let Some(series) = value["SeriesId"].as_str().filter(|_| media.episode) {
         item(user, series)
             .await
@@ -299,12 +308,13 @@ async fn library_detail(runtime: &Runtime, user: &Session, value: &Value) -> Api
         }
         _ => None,
     };
-    let (series_or_movie, episode) = tokio::join!(tmdb_media(runtime, &media.kind, id), async {
-        match episode_path {
-            Some(path) => tmdb::get(runtime, &path, &[]).await.ok(),
-            None => None,
-        }
-    });
+    let (series_or_movie, episode) =
+        tokio::join!(Media::from_tmdb(runtime, media.kind, id), async {
+            match episode_path {
+                Some(path) => runtime.tmdb().get(&path, &[]).await.ok(),
+                None => None,
+            }
+        });
     if let Ok(metadata) = series_or_movie {
         if media.poster.is_empty() {
             media.poster = metadata.poster;
@@ -340,22 +350,22 @@ async fn media(runtime: &Runtime, user: &Session, input: MediaInput) -> ApiResul
     if let Some(id) = &input.library_id {
         match item(user, id).await {
             Ok(value) => return library_detail(runtime, user, &value).await,
-            Err(error) if error.0 == StatusCode::NOT_FOUND && input.tmdb_id.is_some() => {}
-            Err(error) => return Err(error),
+            Err(err) if err.status == StatusCode::NOT_FOUND && input.tmdb_id.is_some() => {}
+            Err(err) => return Err(err),
         }
     }
-    let kind = input
-        .kind
-        .filter(|kind| matches!(kind.as_str(), "movie" | "tv"));
+    let kind = input.kind.as_deref().and_then(MediaKind::parse);
     let (Some(kind), Some(id)) = (kind, input.tmdb_id.filter(|id| *id > 0)) else {
-        return Err(fail(StatusCode::BAD_REQUEST, "无效的媒体条目"));
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "无效的媒体条目"));
     };
-    let (metadata, available) =
-        tokio::join!(tmdb_media(runtime, &kind, id), membership(user, &kind, id));
+    let (metadata, available) = tokio::join!(
+        Media::from_tmdb(runtime, kind, id),
+        membership(user, kind, id)
+    );
     let mut metadata = metadata?;
     metadata.in_library = match available {
         Ok(value) => value,
-        Err(error) if error.0 == StatusCode::UNAUTHORIZED => return Err(error),
+        Err(err) if err.status == StatusCode::UNAUTHORIZED => return Err(err),
         Err(_) => None,
     };
     Ok(metadata)
@@ -379,7 +389,7 @@ async fn sorted_items(user: &Session, kind: &str) -> ApiResult<(Option<i64>, Vec
     let items = data["Items"].as_array().ok_or_else(unavailable)?;
     Ok((
         data["TotalRecordCount"].as_i64(),
-        items.iter().filter_map(from_library).collect(),
+        items.iter().filter_map(Media::from_library).collect(),
     ))
 }
 
@@ -399,7 +409,7 @@ async fn latest_episodes(user: &Session) -> ApiResult<Vec<Media>> {
         .as_array()
         .ok_or_else(unavailable)?
         .iter()
-        .filter_map(from_library)
+        .filter_map(Media::from_library)
         .collect())
 }
 
@@ -448,12 +458,12 @@ async fn poster(
                 "image/jpeg" | "image/png" | "image/webp" | "image/avif" | "image/gif"
             )
         })
-        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "没有可用海报"))?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "没有可用海报"))?
         .to_owned();
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
         if data.len() + chunk.len() > 4 * 1024 * 1024 {
-            return Err(fail(StatusCode::BAD_GATEWAY, "媒体库海报过大"));
+            return Err(ApiError::new(StatusCode::BAD_GATEWAY, "媒体库海报过大"));
         }
         data.extend_from_slice(&chunk);
     }
@@ -473,14 +483,14 @@ async fn detail(
     let user = require_session(&runtime, &headers)?;
     let entry = media(&runtime, &user, input).await?;
     let db = runtime.library();
-    let mut conn = db.lock().map_err(storage_error)?;
+    let mut conn = db.lock().map_err(ApiError::storage)?;
     let saved = diesel::select(diesel::dsl::exists(favorites::table.find((
         &user.server,
         &user.id,
         &entry.key,
     ))))
     .get_result::<bool>(&mut *conn)
-    .map_err(db_error)?;
+    .map_err(ApiError::storage)?;
     Ok(Json(json!({"item": entry, "favorite": saved})))
 }
 
@@ -496,13 +506,10 @@ async fn favorite_list(
     Query(query): Query<FavoriteQuery>,
 ) -> ApiResult<Json<Value>> {
     let user = require_session(&runtime, &headers)?;
-    let kind = query
-        .kind
-        .as_deref()
-        .filter(|kind| matches!(*kind, "movie" | "tv"));
+    let kind = query.kind.as_deref().and_then(MediaKind::parse);
     let page = query.page.unwrap_or(1).clamp(1, 1_000_000);
     let db = runtime.library();
-    let mut conn = db.lock().map_err(storage_error)?;
+    let mut conn = db.lock().map_err(ApiError::storage)?;
     let owned = || {
         favorites::table
             .filter(favorites::server.eq(&user.server))
@@ -516,14 +523,14 @@ async fn favorite_list(
             sql::<BigInt>("COUNT(rating)"),
         ))
         .first::<(i64, i64, i64, i64)>(&mut *conn)
-        .map_err(db_error)?;
+        .map_err(ApiError::storage)?;
     let mut filter = owned().into_boxed();
     if let Some(kind) = kind {
-        filter = filter.filter(favorites::kind.eq(kind));
+        filter = filter.filter(favorites::kind.eq(kind.as_str()));
     }
     let count = match kind {
-        Some("movie") => movies,
-        Some("tv") => series,
+        Some(MediaKind::Movie) => movies,
+        Some(MediaKind::Tv) => series,
         _ => all,
     };
     let items: Vec<Media> = filter
@@ -532,9 +539,9 @@ async fn favorite_list(
         .offset((page - 1) * PAGE_SIZE)
         .limit(PAGE_SIZE)
         .load::<String>(&mut *conn)
-        .map_err(db_error)?
+        .map_err(ApiError::storage)?
         .into_iter()
-        .map(|json| serde_json::from_str(&json).map_err(|err| storage_error(err.to_string())))
+        .map(|json| serde_json::from_str(&json).map_err(ApiError::storage))
         .collect::<ApiResult<_>>()?;
     Ok(Json(json!({
         "items": items, "page": page, "total": count,
@@ -549,22 +556,22 @@ async fn add_favorite(
 ) -> ApiResult<Json<Media>> {
     let user = require_session(&runtime, &headers)?;
     let entry = media(&runtime, &user, input).await?;
-    let stored = serde_json::to_string(&entry).map_err(|err| storage_error(err.to_string()))?;
+    let stored = serde_json::to_string(&entry).map_err(ApiError::storage)?;
     let db = runtime.library();
-    let mut conn = db.lock().map_err(storage_error)?;
+    let mut conn = db.lock().map_err(ApiError::storage)?;
     diesel::insert_into(favorites::table)
         .values((
             favorites::server.eq(&user.server),
             favorites::user_id.eq(&user.id),
             favorites::media_key.eq(&entry.key),
-            favorites::kind.eq(&entry.kind),
+            favorites::kind.eq(entry.kind.as_str()),
             favorites::media.eq(stored),
             favorites::rating.eq(entry.rating),
             favorites::created_at.eq(watch::now_ms()),
         ))
         .on_conflict_do_nothing()
         .execute(&mut *conn)
-        .map_err(db_error)?;
+        .map_err(ApiError::storage)?;
     Ok(Json(entry))
 }
 
@@ -575,10 +582,10 @@ async fn remove_favorite(
 ) -> ApiResult<StatusCode> {
     let user = require_session(&runtime, &headers)?;
     let db = runtime.library();
-    let mut conn = db.lock().map_err(storage_error)?;
+    let mut conn = db.lock().map_err(ApiError::storage)?;
     diesel::delete(favorites::table.find((&user.server, &user.id, key)))
         .execute(&mut *conn)
-        .map_err(db_error)?;
+        .map_err(ApiError::storage)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -598,8 +605,4 @@ async fn lines(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiRe
         }
     })).await;
     Ok(Json(json!({"items": lines})))
-}
-
-fn db_error(err: diesel::result::Error) -> crate::portal::ApiError {
-    storage_error(err.to_string())
 }

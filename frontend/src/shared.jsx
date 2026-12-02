@@ -276,7 +276,7 @@ export function DashedEmpty({ icon: Icon, title, description }) {
 }
 
 export function ResourceState({ resource, loading, children }) {
-  if (resource.error && !resource.loading) {
+  if (resource.error && !resource.loading && !resource.data) {
     return <div className="resource-error"><Feedback>{resource.error}</Feedback><Button onClick={resource.refresh}>重试</Button></div>;
   }
   if (!resource.data) return <p className="loading" role="status">{loading}</p>;

@@ -8,7 +8,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{ApiResult, Session, fail, random_key, require_session, storage_error};
+use super::{ApiError, ApiResult, Session, random_key, require_session};
 use crate::admin::Runtime;
 use crate::portal_store::Personal115;
 
@@ -37,6 +37,15 @@ struct Folder {
     name: String,
 }
 
+impl Folder {
+    fn root() -> Self {
+        Self {
+            id: "0".into(),
+            name: "根目录".into(),
+        }
+    }
+}
+
 pub(super) struct FolderPicker {
     client: driver115::Client,
     origin: FolderOrigin,
@@ -50,7 +59,6 @@ pub(super) struct FolderPicker {
 enum FolderOrigin {
     Scan,
     Personal(Personal115),
-    Assigned(String),
 }
 
 #[derive(Serialize)]
@@ -80,6 +88,17 @@ impl FolderPicker {
         }
     }
 
+    fn verify_revision(&self, revision: &str) -> ApiResult<()> {
+        if self.revision.as_deref() == Some(revision) {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "目录列表已更新，请重新选择",
+            ))
+        }
+    }
+
     fn next_path(&self, step: FolderStep) -> Option<Vec<Folder>> {
         match step {
             FolderStep::Child(index) => {
@@ -94,12 +113,9 @@ impl FolderPicker {
     async fn load(&mut self, path: Vec<Folder>) -> ApiResult<()> {
         let cid = &path.last().expect("folder path contains root").id;
         let unavailable = || {
-            fail(
+            ApiError::new(
                 StatusCode::BAD_GATEWAY,
-                match self.origin {
-                    FolderOrigin::Assigned(_) => "无法读取 115 目录。请重试，或联系管理员检查账号",
-                    _ => "无法读取 115 目录。请重试，或重新扫码更新登录状态",
-                },
+                "无法读取 115 目录。请重试，或重新扫码更新登录状态",
             )
         };
         let entries = tokio::time::timeout(
@@ -148,23 +164,11 @@ impl FolderPicker {
     }
 }
 
-fn root_folder(cid: &str) -> Folder {
-    Folder {
-        id: cid.into(),
-        name: if cid == "0" {
-            "根目录"
-        } else {
-            "默认播放目录"
-        }
-        .into(),
-    }
-}
-
 pub(super) fn profile(runtime: &Runtime, user: &Session) -> ApiResult<Option<Value>> {
     let library = runtime.library();
     if let Some(profile) = library
         .personal_account(&user.server, &user.id)
-        .map_err(storage_error)?
+        .map_err(ApiError::storage)?
     {
         let folder = if !profile.folder.is_empty() {
             profile.folder.as_str()
@@ -175,18 +179,7 @@ pub(super) fn profile(runtime: &Runtime, user: &Session) -> ApiResult<Option<Val
         };
         return Ok(Some(json!({"folder": folder, "source": "personal"})));
     }
-    let config = runtime.config();
-    let Some((account, scope)) = user.assigned_115(&config) else {
-        return Ok(None);
-    };
-    let folder = library
-        .assigned_folder(&user.server, &user.id, &scope)
-        .map_err(storage_error)?
-        .map_or_else(
-            || root_folder(account.target_cid.trim()).name,
-            |(_, name)| name,
-        );
-    Ok(Some(json!({"folder": folder, "source": "assigned"})))
+    Ok(None)
 }
 
 pub(super) fn routes() -> Router<Arc<Runtime>> {
@@ -208,7 +201,7 @@ async fn unbind(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiR
     runtime
         .library()
         .remove_personal_account(&user.server, &user.id)
-        .map_err(storage_error)?;
+        .map_err(ApiError::storage)?;
     *binding = None;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -225,7 +218,7 @@ impl StartQr {
             .iter()
             .copied()
             .find(|&client| client == platform)
-            .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "请选择支持的 115 登录端"))
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "请选择支持的 115 登录端"))
     }
 }
 
@@ -239,11 +232,14 @@ async fn start_qr(
     let mut session = lock_binding(&user)?;
     if matches!(session.as_ref(), Some(Binding::Scan(qr)) if qr.started.elapsed() < Duration::from_secs(3))
     {
-        return Err(fail(StatusCode::TOO_MANY_REQUESTS, "请稍后再获取二维码"));
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "请稍后再获取二维码",
+        ));
     }
     let client = driver115::Client::new("");
     let unavailable = || {
-        fail(
+        ApiError::new(
             StatusCode::BAD_GATEWAY,
             "暂时无法生成 115 二维码，请稍后重试",
         )
@@ -313,7 +309,7 @@ async fn poll_qr(
     }
     qr.polled = Instant::now();
     if driver115::driver::cookie(&qr.client).is_err() {
-        let unavailable = || fail(StatusCode::BAD_GATEWAY, "暂时无法验证 115 二维码");
+        let unavailable = || ApiError::new(StatusCode::BAD_GATEWAY, "暂时无法验证 115 二维码");
         let reply = tokio::time::timeout(
             Duration::from_secs(16),
             driver115::driver::qr_poll_with(&qr.client, &qr.uid, &qr.sign, qr.platform),
@@ -325,26 +321,29 @@ async fn poll_qr(
             return Ok(Json(json!({"status":"pending"})));
         }
     }
-    if let Err(error) = playback_cookie(&runtime, &qr.client) {
+    if let Err(err) = playback_cookie(&runtime, &qr.client) {
         *session = None;
-        return Err(error);
+        return Err(err);
     }
     let Some(Binding::Scan(qr)) = session.take() else {
         unreachable!()
     };
-    let mut picker = FolderPicker::new(qr.client, FolderOrigin::Scan, root_folder("0"));
+    let mut picker = FolderPicker::new(qr.client, FolderOrigin::Scan, Folder::root());
     picker.scan_attempt = qr.attempt;
     *session = Some(Binding::Choose(Box::new(picker)));
     Ok(Json(json!({"status":"choose_folder"})))
 }
 
 fn playback_cookie(runtime: &Runtime, client: &driver115::Client) -> ApiResult<String> {
-    let unavailable = || fail(StatusCode::BAD_GATEWAY, "115 尚未返回可用账号，请重新扫码");
+    let unavailable = || ApiError::new(StatusCode::BAD_GATEWAY, "115 尚未返回可用账号，请重新扫码");
     let cookie = driver115::driver::cookie(client).map_err(|_| unavailable())?;
     let destination = driver115::driver::user_id_from_cookie(&cookie).ok_or_else(unavailable)?;
     let source = driver115::driver::user_id_from_cookie(&runtime.config().p115.cookie);
     if source.as_deref() == Some(destination.as_str()) {
-        return Err(fail(StatusCode::BAD_REQUEST, "请使用自己的 115 播放账号"));
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "请使用自己的 115 播放账号",
+        ));
     }
     Ok(cookie)
 }
@@ -352,34 +351,21 @@ fn playback_cookie(runtime: &Runtime, client: &driver115::Client) -> ApiResult<S
 fn lock_binding(user: &Session) -> ApiResult<tokio::sync::MutexGuard<'_, Option<Binding>>> {
     user.binding
         .try_lock()
-        .map_err(|_| fail(StatusCode::CONFLICT, "正在处理 115 绑定，请稍后再试"))
+        .map_err(|_| ApiError::new(StatusCode::CONFLICT, "正在处理 115 绑定，请稍后再试"))
 }
 
-fn picker<'a>(
-    binding: &'a mut Option<Binding>,
-    runtime: &Runtime,
-    user: &Session,
-) -> ApiResult<&'a mut FolderPicker> {
+fn picker(binding: &mut Option<Binding>) -> ApiResult<&mut FolderPicker> {
     let Some(Binding::Choose(picker)) = binding else {
-        return Err(fail(StatusCode::GONE, "本次选目录已过期，请重新开始"));
+        return Err(ApiError::new(
+            StatusCode::GONE,
+            "本次选目录已过期，请重新开始",
+        ));
     };
     if picker.opened.elapsed() >= FOLDER_AGE {
-        return Err(fail(StatusCode::GONE, "本次选目录已过期，请重新开始"));
-    }
-    if let FolderOrigin::Assigned(scope) = &picker.origin {
-        let config = runtime.config();
-        let cookie = driver115::driver::cookie(&picker.client).ok();
-        if !user
-            .assigned_115(&config)
-            .is_some_and(|(account, current)| {
-                &current == scope && cookie.as_deref() == Some(account.cookie.trim())
-            })
-        {
-            return Err(fail(
-                StatusCode::GONE,
-                "管理员已更新播放账号，请重新打开目录选择",
-            ));
-        }
+        return Err(ApiError::new(
+            StatusCode::GONE,
+            "本次选目录已过期，请重新开始",
+        ));
     }
     Ok(picker)
 }
@@ -390,7 +376,7 @@ async fn folders(
 ) -> ApiResult<Json<Value>> {
     let user = require_session(&runtime, &headers)?;
     let mut binding = lock_binding(&user)?;
-    let picker = picker(&mut binding, &runtime, &user)?;
+    let picker = picker(&mut binding)?;
     if picker.revision.is_none() {
         picker.load(picker.path.clone()).await?;
     }
@@ -406,22 +392,11 @@ async fn open_saved_folders(
     let saved = runtime
         .library()
         .personal_account(&user.server, &user.id)
-        .map_err(storage_error)?;
-    let picker = if let Some(saved) = saved {
-        let client = driver115::Client::new(&saved.cookie);
-        playback_cookie(&runtime, &client)?;
-        FolderPicker::new(client, FolderOrigin::Personal(saved), root_folder("0"))
-    } else {
-        let config = runtime.config();
-        let (account, scope) = user
-            .assigned_115(&config)
-            .ok_or_else(|| fail(StatusCode::NOT_FOUND, "请先扫码绑定 115 账号"))?;
-        FolderPicker::new(
-            driver115::Client::new(&account.cookie),
-            FolderOrigin::Assigned(scope),
-            root_folder(account.target_cid.trim()),
-        )
-    };
+        .map_err(ApiError::storage)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "请先扫码绑定 115 账号"))?;
+    let client = driver115::Client::new(&saved.cookie);
+    playback_cookie(&runtime, &client)?;
+    let picker = FolderPicker::new(client, FolderOrigin::Personal(saved), Folder::root());
     *binding = Some(Binding::Choose(Box::new(picker)));
     Ok(StatusCode::NO_CONTENT)
 }
@@ -438,14 +413,6 @@ struct NavigateFolder {
     step: FolderStep,
 }
 
-fn verify_revision(picker: &FolderPicker, revision: &str) -> ApiResult<()> {
-    if picker.revision.as_deref() == Some(revision) {
-        Ok(())
-    } else {
-        Err(fail(StatusCode::CONFLICT, "目录列表已更新，请重新选择"))
-    }
-}
-
 async fn navigate_folder(
     State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
@@ -453,11 +420,11 @@ async fn navigate_folder(
 ) -> ApiResult<Json<Value>> {
     let user = require_session(&runtime, &headers)?;
     let mut binding = lock_binding(&user)?;
-    let picker = picker(&mut binding, &runtime, &user)?;
-    verify_revision(picker, &input.revision)?;
+    let picker = picker(&mut binding)?;
+    picker.verify_revision(&input.revision)?;
     let path = picker
         .next_path(input.step)
-        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "请从当前列表选择目录"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "请从当前列表选择目录"))?;
     picker.load(path).await?;
     Ok(picker.view())
 }
@@ -469,38 +436,35 @@ async fn save_folder(
 ) -> ApiResult<StatusCode> {
     let user = require_session(&runtime, &headers)?;
     let mut binding = lock_binding(&user)?;
-    let picker = picker(&mut binding, &runtime, &user)?;
-    verify_revision(picker, &input.revision)?;
+    let picker = picker(&mut binding)?;
+    picker.verify_revision(&input.revision)?;
     let folder = picker
         .path
         .iter()
         .map(|folder| folder.name.as_str())
         .collect::<Vec<_>>()
         .join(" / ");
-    let cid = &picker.path.last().expect("folder path contains root").id;
-    let library = runtime.library();
-    let saved = if let FolderOrigin::Assigned(scope) = &picker.origin {
-        library
-            .save_assigned_folder(&user.server, &user.id, scope, cid, &folder)
-            .map_err(storage_error)?;
-        true
-    } else {
-        let previous = match &picker.origin {
-            FolderOrigin::Personal(saved) => Some(saved),
-            _ => None,
-        };
-        let account = Personal115 {
-            cookie: playback_cookie(&runtime, &picker.client)?,
-            cid: cid.clone(),
-            folder,
-        };
-        library
-            .save_personal_account(&user.server, &user.id, &account, previous)
-            .map_err(storage_error)?
+    let previous = match &picker.origin {
+        FolderOrigin::Personal(saved) => Some(saved),
+        FolderOrigin::Scan => None,
     };
+    let account = Personal115 {
+        cookie: playback_cookie(&runtime, &picker.client)?,
+        cid: picker
+            .path
+            .last()
+            .expect("folder path contains root")
+            .id
+            .clone(),
+        folder,
+    };
+    let saved = runtime
+        .library()
+        .save_personal_account(&user.server, &user.id, &account, previous)
+        .map_err(ApiError::storage)?;
     *binding = None;
     if !saved {
-        return Err(fail(
+        return Err(ApiError::new(
             StatusCode::GONE,
             "绑定已在其他会话中更改，请重新打开目录选择",
         ));
@@ -512,57 +476,6 @@ async fn save_folder(
 mod tests {
     use super::*;
 
-    #[test]
-    fn assigned_folder_selection_only_follows_its_owner_and_assignment() {
-        use crate::config::{EmbyServer, User115};
-        use crate::library::Library;
-
-        let library = Library::memory(0).unwrap();
-        let server = EmbyServer::default();
-        let mut account = User115 {
-            cookie: "UID=123_R2_stamp".into(),
-            target_cid: "11".into(),
-            ..User115::default()
-        };
-        let scope = server.assigned_folder_scope(&account).unwrap();
-        library
-            .save_assigned_folder(&server.host, "alice", &scope, "22", "默认播放目录 / 动画")
-            .unwrap();
-        assert_eq!(
-            library
-                .assigned_folder(&server.host, "alice", &scope)
-                .unwrap()
-                .unwrap()
-                .0,
-            "22"
-        );
-        assert_eq!(
-            library
-                .assigned_folder(&server.host, "bob", &scope)
-                .unwrap(),
-            None
-        );
-
-        account.cookie = "UID=123_R2_new_stamp".into();
-        assert_eq!(server.assigned_folder_scope(&account).unwrap(), scope);
-        account.target_cid = "33".into();
-        let changed = server.assigned_folder_scope(&account).unwrap();
-        assert_eq!(
-            library
-                .assigned_folder(&server.host, "alice", &changed)
-                .unwrap(),
-            None
-        );
-        account.cookie = "UID=456_R2_stamp".into();
-        account.target_cid = "11".into();
-        let changed = server.assigned_folder_scope(&account).unwrap();
-        assert_eq!(
-            library
-                .assigned_folder(&server.host, "alice", &changed)
-                .unwrap(),
-            None
-        );
-    }
     use crate::library::Library;
 
     #[test]
@@ -570,7 +483,7 @@ mod tests {
         let mut picker = FolderPicker::new(
             driver115::Client::new(""),
             FolderOrigin::Scan,
-            root_folder("0"),
+            Folder::root(),
         );
         picker.children.push(Folder {
             id: "541298741506".into(),
@@ -587,12 +500,12 @@ mod tests {
             "revision": "current-listing", "kind": "child", "index": 0
         }))
         .unwrap();
-        verify_revision(&picker, &input.revision).unwrap();
+        picker.verify_revision(&input.revision).unwrap();
         let child_path = picker.next_path(input.step).unwrap();
         assert_eq!(child_path.last().unwrap().id, "541298741506");
         assert!(picker.next_path(FolderStep::Child(1)).is_none());
         assert_eq!(
-            verify_revision(&picker, "old-listing").unwrap_err().0,
+            picker.verify_revision("old-listing").unwrap_err().status,
             StatusCode::CONFLICT
         );
         picker.path = child_path;

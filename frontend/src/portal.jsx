@@ -1,3 +1,4 @@
+import { SelectMenu } from './select-menu.jsx';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity, ArrowRight, CheckCircle2, Clapperboard, Clock3, Cloud, Compass, Film,
@@ -10,6 +11,7 @@ import {
   portalApi, useResource, useTheme,
 } from './shared.jsx';
 import { Account } from './account.jsx';
+import { PortalCache, useCachedPortalResource } from './portal-cache.jsx';
 import {
   Favorites, LibraryShelf, MediaDetail, Notifications, PlaybackLines, Poster, RequestBoard, mediaKey,
 } from './portal-features.jsx';
@@ -84,9 +86,7 @@ function Login({ onLogin, theme, adminOnly }) {
       </div>
       <div className="login-card">
         <form className="login-form" noValidate onSubmit={submit}>
-          {chooseServer && <Field label="媒体服务器"><select name="server" required disabled={busy}>
-            {servers.map((server) => <option key={server.port} value={server.port}>{server.name}</option>)}
-          </select></Field>}
+          {chooseServer && <Field label="媒体服务器"><SelectMenu name="server" disabled={busy} options={servers.map(({ port, name }) => [port, name])} /></Field>}
           <Field label="用户名"><input name="username" required autoComplete="username" maxLength={128} disabled={busy} placeholder="请输入您的登录用户名" /></Field>
           <Field label="密码"><input name="password" type="password" autoComplete="current-password" disabled={busy} placeholder="请输入密码" /></Field>
           <Feedback>{error || sources.error || (!sources.loading && !available && (adminOnly
@@ -180,7 +180,7 @@ export function PortalApp() {
   if (profile === undefined) return <p className="boot" role="status">正在检查登录状态…</p>;
   if (!profile) return <Login onLogin={() => enter(true)} theme={theme} adminOnly={adminOnly} />;
 
-  return <Shell label="用户面板" groups={navigation} page={page} onNavigate={(next) => { setError(''); setPage(next); }}
+  return <PortalCache><Shell label="用户面板" groups={navigation} page={page} onNavigate={(next) => { setError(''); setPage(next); }}
     profile={profile} theme={theme} tools={<Notifications load={load} onRequests={() => setPage('requests')} />}
     link={profile.role === 'admin' ? adminLink : undefined} onLogout={logout}>
     <Feedback>{error}</Feedback>
@@ -194,7 +194,7 @@ export function PortalApp() {
     {page === 'account' && <Account profile={profile} onProfile={setProfile} load={load} />}
     {selectedMedia && <MediaDetail key={mediaKey(selectedMedia)} item={selectedMedia} submitted={submitted} load={load}
       onClose={() => setSelectedMedia(null)} onFavorite={refreshFavorites} onRequest={recordRequest} />}
-  </Shell>;
+  </Shell></PortalCache>;
 }
 
 export function WatchTable({ recent, admin = false }) {
@@ -215,9 +215,9 @@ export function WatchTable({ recent, admin = false }) {
 }
 
 function Home({ profile, load, requestVersion, remember, onNavigate, onSelect }) {
-  const watch = useResource(load, '/watch');
+  const watch = useCachedPortalResource(load, '/watch', 30_000);
   const requests = useResource(load, '/requests?page=1&version=' + requestVersion);
-  const library = useResource(load, '/library');
+  const library = useCachedPortalResource(load, '/library', 60_000);
 
   useEffect(() => {
     if (requests.data) remember(requests.data.items.map((item) => requestKey(item.kind, item.tmdb_id)));
@@ -326,7 +326,7 @@ const catalogTabs = { trending: '全部热门', movie: '电影', tv: '电视剧'
 
 function Discover({ load, query, onQuery, submitted, onSelect }) {
   const [text, setText] = useState(query.q);
-  const resource = useResource(load, '/catalog?' + new URLSearchParams(query));
+  const resource = useCachedPortalResource(load, '/catalog?' + new URLSearchParams(query), 120_000);
 
   function browse(tab, q = '') {
     if (!q) setText('');
@@ -347,10 +347,8 @@ function Discover({ load, query, onQuery, submitted, onSelect }) {
           aria-label="搜索片名" placeholder="搜索电影、剧集标题…" />
       </label>
       <Button type="submit" variant="primary" icon={Search}>搜索</Button>
-      <select aria-label="筛选媒体分类" value={query.tab === 'search' ? 'trending' : query.tab}
-        onChange={(event) => browse(event.target.value)}>
-        {Object.entries(catalogTabs).map(([tab, label]) => <option key={tab} value={tab}>{label}</option>)}
-      </select>
+      <SelectMenu aria-label="筛选媒体分类" value={query.tab === 'search' ? 'trending' : query.tab}
+        onChange={browse} options={Object.entries(catalogTabs)} />
     </form>
 
     <div className="section-head">
@@ -409,18 +407,15 @@ function WatchChart({ weekly }) {
 }
 
 function PlaybackHistory({ load }) {
-  const resource = useResource(load, '/watch');
+  const resource = useCachedPortalResource(load, '/watch', 30_000);
   const [kind, setKind] = useState('all');
 
   return <>
     <PageHeading eyebrow="PLAYBACK HISTORY" title="观影历史"
       actions={<Button variant="primary" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
     <div className="toolbar-card">
-      <select aria-label="筛选媒体类型" value={kind} onChange={(event) => setKind(event.target.value)}>
-        <option value="all">全部内容</option>
-        <option value="movie">仅电影</option>
-        <option value="tv">仅剧集</option>
-      </select>
+      <SelectMenu aria-label="筛选媒体类型" value={kind} onChange={setKind}
+        options={[['all', '全部内容'], ['movie', '仅电影'], ['tv', '仅剧集']]} />
     </div>
     <ResourceState resource={resource} loading="正在读取观影历史…">{(data) => {
       const recent = data.recent ?? [];
@@ -507,11 +502,8 @@ function RequestWorkspace({ load, page, onPage, submitted, remember, version, on
           aria-label="搜索电影或剧集" placeholder="搜索电影、剧集，例如：沙丘 / Dark / The Batman" />
       </label>
       <Button type="submit" variant="primary" icon={Search} disabled={searchRes.loading}>搜索</Button>
-      <select aria-label="筛选类型" value={kindFilter} onChange={(event) => setKindFilter(event.target.value)}>
-        <option value="all">全部类型</option>
-        <option value="movie">电影</option>
-        <option value="tv">电视剧</option>
-      </select>
+      <SelectMenu aria-label="筛选类型" value={kindFilter} onChange={setKindFilter}
+        options={[['all', '全部类型'], ['movie', '电影'], ['tv', '电视剧']]} />
     </form>
 
     <div className="metric-row metric-row--4">

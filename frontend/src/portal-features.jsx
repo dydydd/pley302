@@ -1,9 +1,11 @@
+import { SelectMenu } from './select-menu.jsx';
 import { useEffect, useState } from 'react';
 import { ArrowUpRight, Bell, Check, Copy, Film, Heart, Plus, RefreshCw, Server, Star, ThumbsUp, Tv } from 'lucide-react';
 import {
   Badge, Button, DashedEmpty, Feedback, Metric, Modal, PageHeading, Pagination, Panel,
   RequestBadge, ResourceState, useResource, useToast,
 } from './shared.jsx';
+import { useCachedPortalResource } from './portal-cache.jsx';
 
 const number = new Intl.NumberFormat('zh-CN');
 const timestamp = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
@@ -171,9 +173,8 @@ export function Favorites({ load, version, onSelect, onChange }) {
       <Metric label="带评分" value={stats?.rated ?? '—'} icon={Star} tone="amber" />
     </div>
     <div className="toolbar-card">
-      <select aria-label="筛选收藏类型" value={kind} onChange={(event) => { setKind(event.target.value); setPage(1); }}>
-        <option value="">全部类型</option><option value="movie">电影</option><option value="tv">剧集</option>
-      </select>
+      <SelectMenu aria-label="筛选收藏类型" value={kind} onChange={(value) => { setKind(value); setPage(1); }}
+        options={[['', '全部类型'], ['movie', '电影'], ['tv', '剧集']]} />
     </div>
     <Feedback>{error}</Feedback>
     <ResourceState resource={resource} loading="正在读取收藏…">{(data) => <>
@@ -227,7 +228,7 @@ async function copyAddress(address) {
 
 export function PlaybackLines({ load }) {
   const toast = useToast();
-  const resource = useResource(load, '/lines');
+  const resource = useCachedPortalResource(load, '/lines', 30_000);
   const [copied, setCopied] = useState(null);
   const items = resource.data?.items ?? [];
   const onlineCount = items.filter((line) => line.online).length;

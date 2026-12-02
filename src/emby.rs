@@ -2,11 +2,11 @@
 //! back at this service.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::config::{normalize_user_id, normalize_username};
-use crate::library::Library;
 
 #[derive(Debug, Clone)]
 pub struct UpstreamError {
@@ -76,6 +76,14 @@ pub fn api_key_from(query: &HashMap<String, String>, headers: &HashMap<String, S
 
 pub(crate) const PLEY_COMPAT_TOKEN_PREFIX: &str = "pley_ct_";
 
+/// Persistence for the identities returned by successful upstream logins.
+pub(crate) trait PlaybackLogins: Sync {
+    fn playback_user_id(&self, server: &str, token: &str) -> Result<Option<String>, String>;
+    fn store_playback_login(&self, server: &str, token: &str, id: &str) -> Result<(), String>;
+    fn store_pley_username(&self, server: &str, id: &str, name: &str) -> Result<(), String>;
+}
+
+/// An upstream user whose identity was confirmed with the current playback token.
 pub(crate) struct PlaybackUser {
     pub id: String,
     pub username: Option<String>,
@@ -83,7 +91,7 @@ pub(crate) struct PlaybackUser {
 
 pub(crate) async fn current_user(
     http: &reqwest::Client,
-    library: Option<&Library>,
+    logins: Option<&dyn PlaybackLogins>,
     host: &str,
     token: &str,
 ) -> Result<PlaybackUser, UpstreamError> {
@@ -99,8 +107,8 @@ pub(crate) async fn current_user(
         return Err(unauthorized());
     }
     let host = host.trim_end_matches('/');
-    let known_id = library
-        .map(|library| library.playback_user_id(host, token))
+    let known_id = logins
+        .map(|logins| logins.playback_user_id(host, token))
         .transpose()
         .map_err(|_| unavailable())?
         .flatten();
@@ -111,7 +119,7 @@ pub(crate) async fn current_user(
         .get(format!("{host}/Users/{user_path}"))
         .header("X-Emby-Token", token)
         .header("Accept", "application/json")
-        .timeout(std::time::Duration::from_secs(8))
+        .timeout(Duration::from_secs(8))
         .send()
         .await
         .map_err(|_| unavailable())?;
@@ -173,7 +181,7 @@ pub(crate) async fn current_user(
 }
 
 pub(crate) fn remember_playback_login(
-    library: &Library,
+    logins: &dyn PlaybackLogins,
     host: &str,
     request: &[u8],
     response: &[u8],
@@ -195,11 +203,11 @@ pub(crate) fn remember_playback_login(
         // Pley's reply can contain a display name. Only a verified login ties
         // the submitted username to that account.
         if let Some(username) = login_username(request) {
-            library.store_pley_username(host, &id, &username)?;
+            logins.store_pley_username(host, &id, &username)?;
         }
         Ok(())
     } else {
-        library.store_playback_login(host, token, &id)
+        logins.store_playback_login(host, token, &id)
     }
 }
 

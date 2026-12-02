@@ -38,7 +38,7 @@ impl<'a> Session<'a> {
         let cookie = driver::cookie(client)?;
         let (user_id, user_key) = driver::upload_key(client)
             .await
-            .map_err(|_| "无法从 115 获取小号上传密钥".to_string())?;
+            .map_err(|_| "无法从 115 获取个人账号上传密钥".to_string())?;
         Ok(Self {
             client,
             cookie,

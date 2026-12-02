@@ -31,15 +31,6 @@ impl Rapid115 {
         }
     }
 
-    pub(crate) fn in_directory(&self, cid: &str) -> Result<Self, String> {
-        if cid.is_empty() || !cid.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err("115 播放目录 ID 无效".into());
-        }
-        let (accounts, _) = self.scope.rsplit_once(':').ok_or("115 播放账号无效")?;
-        let cookie = driver::cookie(&self.destination)?;
-        Ok(Self::new(&cookie, cid, format!("{accounts}:{cid}")))
-    }
-
     pub(crate) async fn link(
         &self,
         source: &Client,
@@ -134,12 +125,12 @@ impl Rapid115 {
                     }
                     _ => format!("status {code}"),
                 };
-                return Err(format!("115 小号秒传失败（{status}）"));
+                return Err(format!("115 个人账号秒传失败（{status}）"));
             }
             None => {
                 let code = number(&reply, &["statuscode", "errno", "code"]);
                 return Err(format!(
-                    "115 拒绝小号秒传（错误码 {}）",
+                    "115 拒绝个人账号秒传（错误码 {}）",
                     code.map_or("?".into(), |code| code.to_string())
                 ));
             }
@@ -151,14 +142,14 @@ impl Rapid115 {
         }
         self.existing_copy(&name, &media)
             .await?
-            .ok_or_else(|| "115 秒传成功，但未找到小号文件的 pickcode".into())
+            .ok_or_else(|| "115 秒传成功，但未找到个人账号文件的 pickcode".into())
     }
 
     async fn existing_copy(&self, name: &str, media: &Media) -> Result<Option<String>, String> {
         // Search by exact name and confirm the source hash and destination folder.
         let (_, found) = driver::search(&self.destination, name, &self.cid, 100, 0)
             .await
-            .map_err(|_| "无法查询小号目标目录，请检查 Cookie 和目录 ID".to_string())?;
+            .map_err(|_| "无法查询个人账号目标目录，请检查 Cookie 和目录 ID".to_string())?;
         for file in found {
             if file["name"].as_str() != Some(name)
                 || file["is_dir"].as_bool() != Some(false)
@@ -174,10 +165,10 @@ impl Rapid115 {
             let parent = match id(&file, &["parent_id"]) {
                 Some(parent) => parent,
                 None => {
-                    let fid = text(&file, &["id"]).ok_or("小号搜索结果缺少文件 ID")?;
+                    let fid = text(&file, &["id"]).ok_or("个人账号搜索结果缺少文件 ID")?;
                     let detail = driver::file_info(&self.destination, fid)
                         .await
-                        .map_err(|_| "无法查看小号文件详情".to_string())?;
+                        .map_err(|_| "无法查看个人账号文件详情".to_string())?;
                     id(&detail["file"], &["parent_id", "category_id", "cid"]).unwrap_or_default()
                 }
             };
@@ -193,7 +184,7 @@ impl Rapid115 {
         download(&self.destination, pickcode, ua)
             .await
             .map(|download| download.url)
-            .map_err(|_| "无法获取小号播放直链，请检查小号登录状态和文件权限".into())
+            .map_err(|_| "无法获取个人账号播放直链，请检查个人账号登录状态和文件权限".into())
     }
 }
 

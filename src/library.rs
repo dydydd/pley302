@@ -16,6 +16,7 @@ use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use libsqlite3_sys as _;
 use sha1::{Digest, Sha1};
 
+use crate::emby::PlaybackLogins;
 use crate::schema::{absent, flat, listings, nodes, playback_logins, pley_usernames, rapid_copies};
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
@@ -50,6 +51,7 @@ pub struct Stats {
     pub legacy: i64,
 }
 
+/// The SQLite index and playback data shared by the proxy listeners.
 pub struct Library {
     conn: Mutex<SqliteConnection>,
     path: Option<PathBuf>,
@@ -108,9 +110,9 @@ impl Library {
     fn prepare(&self) -> Result<(), String> {
         let mut conn = self.lock()?;
         conn.batch_execute(include_str!("../migrations/connection.sql"))
-            .map_err(|e| e.to_string())?;
+            .map_err(|err| err.to_string())?;
         conn.run_pending_migrations(MIGRATIONS)
-            .map_err(|e| e.to_string())?;
+            .map_err(|err| err.to_string())?;
         Ok(())
     }
 
@@ -215,7 +217,7 @@ impl Library {
             .select(Node::as_select())
             .first(&mut *conn)
             .optional()
-            .map_err(|e| e.to_string())
+            .map_err(|err| err.to_string())
     }
 
     pub fn listing_id(&self, row: i64) -> String {
@@ -284,7 +286,7 @@ impl Library {
             diesel::delete(absent::table.find(parent)).execute(conn)?;
             Ok(())
         })
-        .map_err(|e| e.to_string())
+        .map_err(|err| err.to_string())
     }
 
     fn delete_children(conn: &mut SqliteConnection, mut level: Vec<i64>) -> QueryResult<()> {
@@ -345,69 +347,7 @@ impl Library {
             .select(rapid_copies::destination_pickcode)
             .first(&mut *conn)
             .optional()
-            .map_err(|e| e.to_string())
-    }
-
-    pub(crate) fn pley_username(&self, server: &str, id: &str) -> Result<Option<String>, String> {
-        let mut conn = self.lock()?;
-        pley_usernames::table
-            .find((server, id))
-            .select(pley_usernames::username)
-            .first(&mut *conn)
-            .optional()
-            .map_err(|e| e.to_string())
-    }
-
-    pub(crate) fn playback_user_id(
-        &self,
-        server: &str,
-        token: &str,
-    ) -> Result<Option<String>, String> {
-        let mut conn = self.lock()?;
-        let hash = format!("{:x}", Sha1::digest(token));
-        playback_logins::table
-            .find((server, hash))
-            .select(playback_logins::user_id)
-            .first(&mut *conn)
-            .optional()
             .map_err(|err| err.to_string())
-    }
-
-    pub(crate) fn store_playback_login(
-        &self,
-        server: &str,
-        token: &str,
-        id: &str,
-    ) -> Result<(), String> {
-        let mut conn = self.lock()?;
-        let hash = format!("{:x}", Sha1::digest(token));
-        diesel::replace_into(playback_logins::table)
-            .values((
-                playback_logins::server.eq(server),
-                playback_logins::token_hash.eq(hash),
-                playback_logins::user_id.eq(id),
-            ))
-            .execute(&mut *conn)
-            .map(|_| ())
-            .map_err(|err| err.to_string())
-    }
-
-    pub(crate) fn store_pley_username(
-        &self,
-        server: &str,
-        id: &str,
-        name: &str,
-    ) -> Result<(), String> {
-        let mut conn = self.lock()?;
-        diesel::replace_into(pley_usernames::table)
-            .values((
-                pley_usernames::server.eq(server),
-                pley_usernames::user_id.eq(id),
-                pley_usernames::username.eq(name),
-            ))
-            .execute(&mut *conn)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn store_rapid_copy(
@@ -425,7 +365,7 @@ impl Library {
             ))
             .execute(&mut *conn)
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|err| err.to_string())
     }
 
     pub fn clear(&self) {
@@ -458,6 +398,46 @@ impl Library {
             listings: listings::table.count().get_result(&mut *conn).unwrap_or(0),
             legacy: flat::table.count().get_result(&mut *conn).unwrap_or(0),
         }
+    }
+}
+
+impl PlaybackLogins for Library {
+    fn playback_user_id(&self, server: &str, token: &str) -> Result<Option<String>, String> {
+        let mut conn = self.lock()?;
+        let hash = format!("{:x}", Sha1::digest(token));
+        playback_logins::table
+            .find((server, hash))
+            .select(playback_logins::user_id)
+            .first(&mut *conn)
+            .optional()
+            .map_err(|err| err.to_string())
+    }
+
+    fn store_playback_login(&self, server: &str, token: &str, id: &str) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let hash = format!("{:x}", Sha1::digest(token));
+        diesel::replace_into(playback_logins::table)
+            .values((
+                playback_logins::server.eq(server),
+                playback_logins::token_hash.eq(hash),
+                playback_logins::user_id.eq(id),
+            ))
+            .execute(&mut *conn)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn store_pley_username(&self, server: &str, id: &str, name: &str) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        diesel::replace_into(pley_usernames::table)
+            .values((
+                pley_usernames::server.eq(server),
+                pley_usernames::user_id.eq(id),
+                pley_usernames::username.eq(name),
+            ))
+            .execute(&mut *conn)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 }
 

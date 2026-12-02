@@ -218,6 +218,8 @@ async fn media_library_and_favorites_follow_the_logged_in_user() {
     assert_eq!(library["movie_count"], 17);
     assert_eq!(library["series_count"], 6);
     assert_eq!(library["series"][0]["title"], "Example series · Pilot");
+    assert_eq!(library["movies"][0]["kind"], "movie");
+    assert_eq!(library["series"][0]["kind"], "tv");
     let detail = request(
         &app,
         "GET",
@@ -374,6 +376,17 @@ async fn joining_and_processing_a_ticket_notifies_only_its_participants() {
     assert_eq!(mine["total"], 1);
     assert_eq!(mine["items"][0]["joined"], true);
 
+    let invalid = request(
+        &app,
+        "PATCH",
+        "/api/v1/requests/1",
+        admin,
+        json!({"status":"unknown","note":"","updated_at":1}),
+    )
+    .await;
+    assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.2["error"], "请选择处理结果，处理说明最多 500 字");
+
     let mut version = 1;
     for status in ["approved", "fulfilled", "rejected"] {
         let result = request(
@@ -385,6 +398,8 @@ async fn joining_and_processing_a_ticket_notifies_only_its_participants() {
         )
         .await;
         assert_eq!(result.0, StatusCode::OK);
+        assert_eq!(result.2["status"], status);
+        assert_eq!(result.2["kind"], "movie");
         version = result.2["updated_at"].as_i64().unwrap();
     }
 

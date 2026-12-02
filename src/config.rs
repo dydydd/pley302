@@ -1,7 +1,7 @@
 //! The configuration file: one entry per Emby-compatible server, the 115
 //! account, and the cache knobs.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 
@@ -27,7 +27,6 @@ pub struct Server {
     pub max_cache_entries: usize,
     pub rewrite_cors_js: bool,
     pub verify_redirect: bool,
-    pub prefetch: bool,
     pub log_level: String,
 }
 
@@ -48,7 +47,6 @@ impl Default for Server {
             max_cache_entries: 4096,
             rewrite_cors_js: true,
             verify_redirect: false,
-            prefetch: true,
             log_level: "info".into(),
         }
     }
@@ -59,10 +57,8 @@ impl Default for Server {
 pub struct P115 {
     pub cookie: String,
     pub user_agent: String,
-    pub api: String,
     /// Seconds; YAML may write it as `20` or `20.0`, so it stays a float.
     pub timeout: f64,
-    pub rapid_upload: RapidUpload,
 }
 
 impl Default for P115 {
@@ -70,40 +66,12 @@ impl Default for P115 {
         Self {
             cookie: String::new(),
             user_agent: DEFAULT_UA.into(),
-            api: "web".into(),
             timeout: 20.0,
-            rapid_upload: RapidUpload::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RapidUpload {
-    pub enabled: bool,
-    pub cookie: String,
-    pub target_cid: String,
-}
-
-impl Default for RapidUpload {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            cookie: String::new(),
-            target_cid: "0".into(),
         }
     }
 }
 
 impl P115 {
-    pub(crate) fn rapid_upload_scope(&self) -> Result<Option<String>, String> {
-        let rapid = &self.rapid_upload;
-        if !rapid.enabled {
-            return Ok(None);
-        }
-        self.copy_scope(&rapid.cookie, &rapid.target_cid).map(Some)
-    }
-
     pub(crate) fn copy_scope(&self, cookie: &str, cid: &str) -> Result<String, String> {
         use driver115::driver::user_id_from_cookie;
 
@@ -116,27 +84,9 @@ impl P115 {
         }
         let cid = cid.trim();
         if cid.is_empty() || !cid.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err("小号目标目录 ID 必须是数字（0 代表根目录）".into());
+            return Err("115 播放目录 ID 必须是数字（0 代表根目录）".into());
         }
         Ok(format!("{source}:{destination}:{cid}"))
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct User115 {
-    pub name: String,
-    pub cookie: String,
-    pub target_cid: String,
-}
-
-impl Default for User115 {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            cookie: String::new(),
-            target_cid: "0".into(),
-        }
     }
 }
 
@@ -180,10 +130,6 @@ pub struct EmbyServer {
     pub library_roots: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub portal_admins: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_115: Option<BTreeMap<String, User115>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_115_by_name: Option<BTreeMap<String, User115>>,
 }
 
 impl Default for EmbyServer {
@@ -199,8 +145,6 @@ impl Default for EmbyServer {
             direct_path: String::new(),
             library_roots: String::new(),
             portal_admins: Vec::new(),
-            user_115: None,
-            user_115_by_name: None,
         }
     }
 }
@@ -223,36 +167,6 @@ fn lines(text: &str) -> Vec<String> {
 }
 
 impl EmbyServer {
-    pub(crate) fn uses_user_115(&self) -> bool {
-        self.user_115.is_some() || self.user_115_by_name.is_some()
-    }
-
-    pub(crate) fn assigned_115(&self, id: &str, username: Option<&str>) -> Option<&User115> {
-        let by_name = username.and_then(|name| {
-            self.user_115_by_name
-                .iter()
-                .flatten()
-                .find(|(key, _)| normalize_username(key).as_deref() == Some(name))
-        });
-        by_name
-            .or_else(|| {
-                self.user_115
-                    .iter()
-                    .flatten()
-                    .find(|(key, _)| normalize_user_id(key).as_deref() == Some(id))
-            })
-            .map(|(_, account)| account)
-    }
-
-    pub(crate) fn assigned_folder_scope(&self, account: &User115) -> Option<String> {
-        let uid = driver115::driver::user_id_from_cookie(&account.cookie)?;
-        Some(format!(
-            "{}:{uid}:{}",
-            self.proxy_port,
-            account.target_cid.trim()
-        ))
-    }
-
     pub fn local_paths(&self) -> Vec<String> {
         lines(&self.local_filepath)
             .into_iter()
@@ -306,7 +220,6 @@ impl Config {
     }
 
     pub fn check(&self) -> Result<(), String> {
-        self.p115.rapid_upload_scope()?;
         if normalize_username(&self.server.admin_username).is_none() {
             return Err("本地管理员用户名无效".into());
         }
@@ -320,32 +233,11 @@ impl Config {
             if item.proxy_port == 0 {
                 return Err(format!("{}: 端口不合法", item.name));
             }
-            if item.uses_user_115() && self.server.admin_token.trim().is_empty() {
-                return Err("配置用户 115 账号前，请设置管理令牌 server.admin_token".into());
-            }
             let mut admins = HashSet::new();
             for name in &item.portal_admins {
                 if normalize_username(name).is_none() || !admins.insert(name.trim()) {
                     return Err(format!("{}: 面板管理员用户名无效或重复", item.name));
                 }
-            }
-            let mut ids = HashSet::new();
-            for (id, account) in item.user_115.iter().flatten() {
-                if !normalize_user_id(id).is_some_and(|id| ids.insert(id)) {
-                    return Err(format!("{}: Emby/Pley 用户 ID 无效或重复", item.name));
-                }
-                self.p115
-                    .copy_scope(&account.cookie, &account.target_cid)
-                    .map_err(|err| format!("{} 的用户 {id}: {err}", item.name))?;
-            }
-            let mut names = HashSet::new();
-            for (name, account) in item.user_115_by_name.iter().flatten() {
-                if !normalize_username(name).is_some_and(|name| names.insert(name)) {
-                    return Err(format!("{}: Emby/Pley 用户名无效或重复", item.name));
-                }
-                self.p115
-                    .copy_scope(&account.cookie, &account.target_cid)
-                    .map_err(|err| format!("{} 的用户 {name}: {err}", item.name))?;
             }
         }
         let mut ports: Vec<u16> = self
@@ -395,4 +287,30 @@ pub fn mask_cookie(cookie: &str) -> String {
         cookie.chars().count(),
         parts.len()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_shared_and_assigned_playback_settings_are_ignored() {
+        let config: Config = serde_yaml::from_str(
+            r#"
+p115:
+  cookie: UID=1_A1_test
+  rapid_upload: { enabled: true, cookie: old-shared }
+emby_servers:
+  - user_115_by_name: { alice: { cookie: old-assigned } }
+    user_115: { uid-bob: { cookie: old-assigned } }
+"#,
+        )
+        .unwrap();
+        config.check().unwrap();
+        assert_eq!(config.p115.cookie, "UID=1_A1_test");
+        let saved = serde_yaml::to_string(&config).unwrap();
+        assert!(!saved.contains("rapid_upload"));
+        assert!(!saved.contains("user_115"));
+        assert!(!saved.contains("old-"));
+    }
 }
