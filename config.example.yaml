@@ -31,7 +31,7 @@ p115:
     cookie: ""            # 另一个 115 账号的 Cookie
     target_cid: "0"       # 小号的目标目录 ID，0 代表根目录
 
-# TMDB API 读取令牌，也可通过 PLEY302_TMDB_TOKEN 环境变量配置
+# TMDB v3 API Key 或 API 读取令牌，也可通过 PLEY302_TMDB_TOKEN 环境变量配置
 tmdb_token: ""
 
 emby_servers:

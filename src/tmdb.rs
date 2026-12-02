@@ -80,31 +80,65 @@ pub(crate) async fn get(
     params: &[(&str, String)],
 ) -> ApiResult<Value> {
     let token = token(runtime);
-    if token.trim().is_empty() {
+    let token = token.trim();
+    if token.is_empty() {
         return Err(fail(
             StatusCode::SERVICE_UNAVAILABLE,
-            "管理员还未配置 TMDB 读取令牌",
+            "管理员还未配置 TMDB API Key 或读取令牌",
         ));
     }
     let unavailable = || fail(StatusCode::BAD_GATEWAY, "TMDB 暂时不可用，请稍后重试");
-    let reply = runtime
+    let request = runtime
         .http
         .get(format!("{API}{path}"))
-        .bearer_auth(token.trim())
         .query(params)
         .query(&[("language", "zh-CN")])
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(10));
+    let reply = authenticate(request, token)
         .send()
         .await
         .map_err(|_| unavailable())?;
     match reply.status().as_u16() {
         200..=299 => reply.json().await.map_err(|_| unavailable()),
         404 => Err(fail(StatusCode::NOT_FOUND, "TMDB 中找不到该条目")),
-        401 | 403 => Err(fail(StatusCode::BAD_GATEWAY, "TMDB 读取令牌无效")),
+        401 | 403 => Err(fail(StatusCode::BAD_GATEWAY, "TMDB API Key 或读取令牌无效")),
         429 => Err(fail(
             StatusCode::TOO_MANY_REQUESTS,
             "TMDB 请求太频繁，请稍后重试",
         )),
         _ => Err(unavailable()),
+    }
+}
+
+fn authenticate(request: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuilder {
+    if token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        request.query(&[("api_key", token)])
+    } else {
+        request.bearer_auth(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::AUTHORIZATION;
+
+    #[test]
+    fn sends_v3_keys_as_query_parameters_and_read_tokens_as_bearer_auth() {
+        let client = reqwest::Client::new();
+        let url = format!("{API}/movie/550");
+        let key = "abcdef0123456789abcdef0123456789";
+        let request = authenticate(client.get(&url), key).build().unwrap();
+        assert_eq!(
+            request.url().query(),
+            Some(format!("api_key={key}").as_str())
+        );
+        assert!(!request.headers().contains_key(AUTHORIZATION));
+
+        let request = authenticate(client.get(&url), "test.read.token")
+            .build()
+            .unwrap();
+        assert!(request.url().query().is_none());
+        assert_eq!(request.headers()[AUTHORIZATION], "Bearer test.read.token");
     }
 }

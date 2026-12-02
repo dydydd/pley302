@@ -55,7 +55,7 @@ export function savePayload(settings) {
 const pages = {
   servers: ['服务器', '管理媒体服务器、反代端口和路径规则。更改在「保存并应用」后生效。'],
   p115: ['115 网盘', '配置共用账号、秒传小号及个人绑定。更改在「保存并应用」后生效。'],
-  settings: ['设置', '管理控制台访问、TMDB 读取令牌与缓存参数。'],
+  settings: ['设置', '管理控制台访问、TMDB 凭据与缓存参数。'],
 };
 
 export function Configuration({ page, settings, resource, onEdit, saving, children }) {
@@ -178,7 +178,7 @@ function Settings({ settings, onEdit }) {
       <div className="panel-body form-grid">
         <Field label="本地管理员用户名"><input {...field('admin_username')} spellCheck={false} maxLength={128} /></Field>
         <Field label="本地管理员密码与 API 令牌"><input {...field('admin_token')} type="password" autoComplete="new-password" placeholder="留空保留现有令牌" /></Field>
-        <Field label="TMDB API 读取令牌" hint={settings.tmdb_token_set ? '已配置，留空保留现有令牌。' : '求片片单需要 TMDB 读取令牌。'}>
+        <Field label="TMDB API Key 或读取令牌" hint={settings.tmdb_token_set ? '已配置，留空保留现有凭据。' : '填写 API Key 或 API 读取令牌以启用求片。'}>
           <input value={settings.tmdb_token ?? ''} type="password" autoComplete="off" onChange={(event) => {
             const value = event.target.value;
             onEdit((next) => { next.tmdb_token = value; });
