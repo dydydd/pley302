@@ -57,6 +57,7 @@ diesel::table! {
         user_id -> Text,
         cookie -> Text,
         cid -> Text,
+        folder -> Text,
     }
 }
 

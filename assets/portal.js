@@ -37,7 +37,11 @@ function stopQr() {
   clearTimeout(qrTimer);
   el('qr-box').hidden = true;
   el('qr-image').removeAttribute('src');
-  el('qr-cancel').hidden = true;
+  el('folder-picker').hidden = true;
+  el('folder-path').replaceChildren();
+  el('folder-list').replaceChildren();
+  folderRevision = null;
+  setFolderBusy(false);
 }
 
 function renderAccount(profile) {
@@ -45,8 +49,9 @@ function renderAccount(profile) {
   el('portal-user').textContent = profile.username + ' · ' + profile.server;
   el('account-pill').textContent = account ? '已绑定' : '未绑定';
   el('account-pill').className = account ? 'pill on' : 'pill';
-  el('account-status').textContent = account ? account.cookie_hint : '用 115 App 扫码，将自己的账号用于播放。';
-  el('qr-cid').value = account?.target_cid ?? '0';
+  el('account-status').textContent = account ? '播放目录 · ' + account.folder : '用 115 App 扫码绑定你的播放账号。';
+  el('qr-start').textContent = account ? '重新扫码' : '扫码绑定';
+  el('folder-open').hidden = !account;
   el('unbind').hidden = !account;
 }
 
@@ -162,24 +167,33 @@ el('logout').onclick = async () => {
   catch (error) { feedback('portal-error', error.message); }
 };
 el('portal-theme').onclick = () => theme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
-el('qr-cancel').onclick = () => { stopQr(); el('qr-status').textContent = ''; };
-el('qr-form').onsubmit = async (event) => {
-  event.preventDefault();
+let folderRevision = null;
+
+function cancelBinding() {
+  stopQr();
+  el('qr-status').textContent = '';
+  el(account ? 'folder-open' : 'qr-start').focus();
+}
+el('qr-cancel').onclick = cancelBinding;
+el('folder-cancel').onclick = cancelBinding;
+
+el('qr-start').onclick = async () => {
   stopQr();
   const generation = qrGeneration;
   el('qr-start').disabled = true;
   el('qr-status').textContent = '正在获取二维码…';
   try {
-    const reply = await api('/115/qr', { method: 'POST', body: JSON.stringify({ target_cid: el('qr-cid').value }) });
+    const reply = await api('/115/qr', { method: 'POST' });
     if (generation !== qrGeneration) return;
     el('qr-image').src = 'data:image/png;base64,' + reply.image;
     el('qr-status').textContent = '请在 115 App 中扫码并确认。';
     el('qr-box').hidden = false;
-    el('qr-cancel').hidden = false;
-    qrTimer = setTimeout(() => pollQr(generation, Date.now() + reply.expires_in * 1000), 2300);
+    const deadline = Date.now() + reply.expires_in * 1000;
+    qrTimer = setTimeout(() => pollQr(generation, deadline), 2300);
   } catch (error) { if (generation === qrGeneration) el('qr-status').textContent = error.message; }
   finally { el('qr-start').disabled = false; }
 };
+
 async function pollQr(generation, deadline) {
   if (generation !== qrGeneration) return;
   if (Date.now() >= deadline) {
@@ -190,11 +204,10 @@ async function pollQr(generation, deadline) {
   try {
     const reply = await api('/115/qr/poll', { method: 'POST' });
     if (generation !== qrGeneration) return;
-    if (reply.status === 'saved') {
-      stopQr();
-      await refreshProfile();
-      el('qr-status').textContent = '已保存 115 播放账号。';
-      return;
+    if (reply.status === 'choose_folder') {
+      el('qr-box').hidden = true;
+      el('qr-image').removeAttribute('src');
+      return showFolders();
     }
     if (reply.status === 'expired') return pollQr(generation, 0);
     qrTimer = setTimeout(() => pollQr(generation, deadline), 2300);
@@ -205,6 +218,98 @@ async function pollQr(generation, deadline) {
     else stopQr();
   }
 }
+
+el('folder-open').onclick = async () => {
+  stopQr();
+  const generation = qrGeneration;
+  el('folder-open').disabled = true;
+  try {
+    await api('/115/folders/open', { method: 'POST' });
+    if (generation === qrGeneration) await showFolders();
+  } catch (error) { if (generation === qrGeneration) el('qr-status').textContent = error.message; }
+  finally { el('folder-open').disabled = false; }
+};
+
+function setFolderBusy(busy) {
+  el('folder-list').setAttribute('aria-busy', String(busy));
+  el('folder-save').disabled = busy || !folderRevision;
+  el('folder-cancel').disabled = busy;
+  for (const button of el('folder-picker').querySelectorAll('[data-folder-step], .folder-retry')) {
+    button.disabled = busy;
+  }
+}
+
+async function showFolders() {
+  el('folder-picker').hidden = false;
+  el('folder-title').focus();
+  await loadFolders();
+}
+
+const folderIcon = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 18V6a1 1 0 0 1 1-1h6l2 2h8a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/></svg>';
+
+function renderFolders(result) {
+  folderRevision = result.revision;
+  el('folder-path').innerHTML = result.path.map((name, index) => index === result.path.length - 1
+    ? `<span aria-current="location">${clean(name)}</span>`
+    : `<button class="btn ghost" type="button" data-folder-step="ancestor" data-index="${index}">${clean(name)}</button><span aria-hidden="true">/</span>`
+  ).join('');
+  el('folder-list').innerHTML = result.folders.length
+    ? result.folders.map((name, index) => `<button class="folder-row" type="button" data-folder-step="child" data-index="${index}">${folderIcon}<span>${clean(name)}</span><span aria-hidden="true">›</span></button>`).join('')
+    : '<p class="empty">这里没有子目录。可以使用当前目录。</p>';
+}
+
+async function loadFolders(step) {
+  const generation = qrGeneration;
+  setFolderBusy(true);
+  el('qr-status').textContent = '正在读取网盘目录…';
+  try {
+    const result = await api('/115/folders', step ? {
+      method: 'POST',
+      body: JSON.stringify({ revision: folderRevision, ...step }),
+    } : {});
+    if (generation !== qrGeneration) return;
+    renderFolders(result);
+    el('qr-status').textContent = '';
+    if (step) el('folder-title').focus();
+  } catch (error) {
+    if (generation !== qrGeneration) return;
+    if (error.status === 401) return showLogin();
+    el('qr-status').textContent = error.message;
+    if (error.status === 410) stopQr();
+    else if (error.status === 409 || !folderRevision) {
+      folderRevision = null;
+      el('folder-list').innerHTML = '<button class="btn folder-retry" type="button">重试读取目录</button>';
+    }
+  } finally { if (generation === qrGeneration) setFolderBusy(false); }
+}
+
+el('folder-picker').onclick = (event) => {
+  if (event.target.closest('.folder-retry')) return loadFolders();
+  const button = event.target.closest('[data-folder-step]');
+  if (button) loadFolders({ kind: button.dataset.folderStep, index: Number(button.dataset.index) });
+};
+
+el('folder-save').onclick = async () => {
+  if (!folderRevision) return;
+  const generation = qrGeneration;
+  setFolderBusy(true);
+  try {
+    await api('/115/folders/save', {
+      method: 'POST',
+      body: JSON.stringify({ revision: folderRevision }),
+    });
+    if (generation !== qrGeneration) return;
+    stopQr();
+    await refreshProfile();
+    el('qr-status').textContent = '已保存播放目录。';
+    el('folder-open').focus();
+  } catch (error) {
+    if (error.status === 401) return showLogin();
+    if (error.status === 409) return loadFolders();
+    if (error.status === 410) stopQr();
+    el('qr-status').textContent = error.message;
+  } finally { if (generation === qrGeneration) setFolderBusy(false); }
+};
 el('unbind').onclick = async () => {
   if (!window.confirm('解除此 115 播放账号的绑定？')) return;
   try {

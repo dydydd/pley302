@@ -10,6 +10,7 @@ use crate::schema::{personal_115, viewings};
 pub(crate) struct Personal115 {
     pub cookie: String,
     pub cid: String,
+    pub folder: String,
 }
 
 #[derive(Serialize, Queryable, Selectable, Insertable, AsChangeset)]
@@ -74,20 +75,35 @@ impl Library {
         &self,
         server: &str,
         user: &str,
-        cookie: &str,
-        cid: &str,
-    ) -> Result<(), String> {
+        account: &Personal115,
+        previous: Option<&Personal115>,
+    ) -> Result<bool, String> {
         let mut conn = self.lock()?;
-        diesel::replace_into(personal_115::table)
-            .values((
-                personal_115::server.eq(server),
-                personal_115::user_id.eq(user),
-                personal_115::cookie.eq(cookie),
-                personal_115::cid.eq(cid),
+        let saved = if let Some(previous) = previous {
+            diesel::update(
+                personal_115::table
+                    .find((server, user))
+                    .filter(personal_115::cookie.eq(&previous.cookie))
+                    .filter(personal_115::cid.eq(&previous.cid))
+                    .filter(personal_115::folder.eq(&previous.folder)),
+            )
+            .set((
+                personal_115::cid.eq(&account.cid),
+                personal_115::folder.eq(&account.folder),
             ))
             .execute(&mut *conn)
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        } else {
+            diesel::replace_into(personal_115::table)
+                .values((
+                    personal_115::server.eq(server),
+                    personal_115::user_id.eq(user),
+                    personal_115::cookie.eq(&account.cookie),
+                    personal_115::cid.eq(&account.cid),
+                    personal_115::folder.eq(&account.folder),
+                ))
+                .execute(&mut *conn)
+        };
+        saved.map(|rows| rows != 0).map_err(|err| err.to_string())
     }
 
     pub(crate) fn remove_personal_account(&self, server: &str, user: &str) -> Result<(), String> {

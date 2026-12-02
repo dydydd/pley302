@@ -161,7 +161,7 @@
   .watch-track { height: 11px; border-radius: 5px; background: var(--surface-2); overflow: hidden; }
   .watch-track span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
   .watch-duration { text-align: right; white-space: nowrap; }
-  .qr-box { display: inline-grid; margin: 16px 0 8px; padding: 12px; border-radius: 12px; border: 1px solid var(--line); background: white; }
+  .qr-box { display: inline-grid; margin: 16px 0 8px; padding: 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface-2); }
   .qr-box img { display: block; width: 188px; height: 188px; }
   .inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .btn:focus-visible, a:focus-visible, .nav button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
@@ -197,3 +197,17 @@
   .log-level { color: var(--accent); }
   .log-level[data-level="ERROR"], .log-level[data-level="WARN"] { color: var(--bad); }
   .log-time { color: var(--muted); }
+
+.account-actions { margin-top: 16px; }
+.qr-box .btn { margin-top: 8px; }
+.folder-picker { margin-top: 16px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; }
+.folder-picker h3 { margin: 0 0 8px; font-size: 15px; }
+.folder-breadcrumb { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; overflow-wrap: anywhere; }
+.folder-breadcrumb [aria-current] { font-weight: 600; }
+.folder-breadcrumb .btn { min-width: 0; max-width: 100%; white-space: normal; text-align: start; }
+.folder-list { max-height: min(44vh, 340px); overflow: auto; margin: 8px 0 14px; }
+.folder-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 8px 10px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: inherit; font: inherit; text-align: start; overflow-wrap: anywhere; cursor: pointer; }
+.folder-row:hover, .folder-row:focus-visible { background: var(--surface-2); }
+.folder-row svg { color: var(--accent); }
+.folder-row:disabled { cursor: wait; opacity: .65; }
+.folder-retry { margin: 6px 0; }

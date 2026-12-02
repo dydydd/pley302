@@ -1,0 +1,1 @@
+ALTER TABLE personal_115 DROP COLUMN folder;

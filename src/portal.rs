@@ -5,18 +5,19 @@ use std::time::{Duration, Instant};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::admin::Runtime;
-use crate::config::{mask_cookie, normalize_user_id, normalize_username};
+use crate::config::{normalize_user_id, normalize_username};
+
+mod folders;
 
 const PORTAL: &str = include_str!("../assets/portal.html");
 const SESSION_COOKIE: &str = "pley302_portal";
 const SESSION_AGE: Duration = Duration::from_secs(12 * 60 * 60);
-const QR_AGE: Duration = Duration::from_secs(180);
 static LOGIN_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -34,16 +35,7 @@ pub(crate) struct Session {
     port: u16,
     server_name: String,
     expires: Instant,
-    qr: Arc<tokio::sync::Mutex<Option<Qr>>>,
-}
-
-struct Qr {
-    uid: String,
-    sign: String,
-    cid: String,
-    started: Instant,
-    polled: Instant,
-    client: driver115::Client,
+    binding: Arc<tokio::sync::Mutex<Option<folders::Binding>>>,
 }
 
 #[derive(Default)]
@@ -55,6 +47,13 @@ pub(crate) fn fail(status: StatusCode, message: &str) -> ApiError {
 
 pub(crate) fn storage_error(_: String) -> ApiError {
     fail(StatusCode::INTERNAL_SERVER_ERROR, "无法保存或读取面板数据")
+}
+
+fn random_key() -> ApiResult<String> {
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random)
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "无法创建会话状态"))?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn session_key(headers: &HeaderMap) -> Option<&str> {
@@ -119,9 +118,7 @@ pub(crate) fn routes() -> Router<Arc<Runtime>> {
         .route("/api/portal/logout", post(logout))
         .route("/api/portal/me", get(me))
         .route("/api/portal/watch", get(watch))
-        .route("/api/portal/115", delete(unbind))
-        .route("/api/portal/115/qr", post(start_qr))
-        .route("/api/portal/115/qr/poll", post(poll_qr))
+        .merge(folders::routes())
 }
 
 async fn servers(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
@@ -207,10 +204,7 @@ async fn login(
             .map_err(storage_error)?;
     }
 
-    let mut random = [0u8; 32];
-    getrandom::fill(&mut random)
-        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "无法生成登录会话"))?;
-    let key: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let key = random_key()?;
     let session = Session {
         server: host.into(),
         id,
@@ -218,7 +212,7 @@ async fn login(
         port: input.server,
         server_name: server.name.clone(),
         expires: Instant::now() + SESSION_AGE,
-        qr: Arc::new(tokio::sync::Mutex::new(None)),
+        binding: Arc::new(tokio::sync::Mutex::new(None)),
     };
     let mut sessions = runtime
         .sessions
@@ -261,7 +255,9 @@ async fn me(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResul
     Ok(Json(json!({
         "username": user.username, "server": user.server_name,
         "account": profile.map(|profile| json!({
-            "cookie_hint": mask_cookie(&profile.cookie), "target_cid": profile.cid
+            "folder": if !profile.folder.is_empty() { profile.folder.as_str() }
+                else if profile.cid == "0" { "根目录" }
+                else { "已保存目录" }
         })),
     })))
 }
@@ -276,140 +272,4 @@ async fn watch(
         .watch_dashboard(Some((&user.server, &user.id)))
         .map(Json)
         .map_err(storage_error)
-}
-
-async fn unbind(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResult<StatusCode> {
-    let user = require_session(&runtime, &headers)?;
-    let mut qr = user
-        .qr
-        .try_lock()
-        .map_err(|_| fail(StatusCode::CONFLICT, "正在验证二维码，请稍后操作"))?;
-    *qr = None;
-    runtime
-        .library()
-        .remove_personal_account(&user.server, &user.id)
-        .map_err(storage_error)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct QrInput {
-    target_cid: String,
-}
-
-async fn start_qr(
-    State(runtime): State<Arc<Runtime>>,
-    headers: HeaderMap,
-    Json(input): Json<QrInput>,
-) -> ApiResult<Json<Value>> {
-    let user = require_session(&runtime, &headers)?;
-    let cid = input.target_cid.trim();
-    if cid.is_empty() || cid.len() > 24 || !cid.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "目标目录 ID 应为数字，0 代表根目录",
-        ));
-    }
-    let mut session = user
-        .qr
-        .try_lock()
-        .map_err(|_| fail(StatusCode::CONFLICT, "正在验证二维码，请稍后操作"))?;
-    if session
-        .as_ref()
-        .is_some_and(|qr| qr.started.elapsed() < Duration::from_secs(3))
-    {
-        return Err(fail(StatusCode::TOO_MANY_REQUESTS, "请稍后再获取二维码"));
-    }
-    let client = driver115::Client::new("");
-    let unavailable = || {
-        fail(
-            StatusCode::BAD_GATEWAY,
-            "暂时无法生成 115 二维码，请稍后重试",
-        )
-    };
-    let reply = tokio::time::timeout(
-        Duration::from_secs(20),
-        driver115::driver::qr_start_with(&client, "web"),
-    )
-    .await
-    .map_err(|_| unavailable())?
-    .map_err(|_| unavailable())?;
-    let field = |name: &str| {
-        reply[name]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .ok_or_else(unavailable)
-    };
-    let image = field("image_base64")?;
-    if !image.starts_with("iVBORw0KGgo") || image.len() > 512 * 1024 {
-        return Err(unavailable());
-    }
-    *session = Some(Qr {
-        uid: field("uid")?.into(),
-        sign: field("sign")?.into(),
-        cid: cid.into(),
-        client,
-        started: Instant::now(),
-        polled: Instant::now(),
-    });
-    Ok(Json(
-        json!({"image": image, "expires_in": QR_AGE.as_secs()}),
-    ))
-}
-
-async fn poll_qr(
-    State(runtime): State<Arc<Runtime>>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
-    let user = require_session(&runtime, &headers)?;
-    let mut session = user
-        .qr
-        .try_lock()
-        .map_err(|_| fail(StatusCode::CONFLICT, "正在验证二维码"))?;
-    let Some(qr) = session.as_mut() else {
-        return Ok(Json(json!({"status":"expired"})));
-    };
-    if qr.started.elapsed() >= QR_AGE {
-        *session = None;
-        return Ok(Json(json!({"status":"expired"})));
-    }
-    if qr.polled.elapsed() < Duration::from_secs(2) {
-        return Ok(Json(json!({"status":"pending"})));
-    }
-    qr.polled = Instant::now();
-    if driver115::driver::cookie(&qr.client).is_err() {
-        let unavailable = || fail(StatusCode::BAD_GATEWAY, "暂时无法验证 115 二维码");
-        let reply = tokio::time::timeout(
-            Duration::from_secs(16),
-            driver115::driver::qr_poll_with(&qr.client, &qr.uid, &qr.sign, "web"),
-        )
-        .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())?;
-        if reply["confirmed"] != true {
-            return Ok(Json(json!({"status":"pending"})));
-        }
-    }
-    let cookie = driver115::driver::cookie(&qr.client).map_err(|_| {
-        fail(
-            StatusCode::BAD_GATEWAY,
-            "115 尚未返回可用登录态，请重新扫码",
-        )
-    })?;
-    let destination = driver115::driver::user_id_from_cookie(&cookie)
-        .ok_or_else(|| fail(StatusCode::BAD_GATEWAY, "115 尚未返回可用账号"))?;
-    let source = driver115::driver::user_id_from_cookie(&runtime.config().p115.cookie);
-    if source.as_deref() == Some(destination.as_str()) {
-        *session = None;
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "请使用自己的 115 播放账号扫码",
-        ));
-    }
-    runtime
-        .library()
-        .save_personal_account(&user.server, &user.id, &cookie, &qr.cid)
-        .map_err(storage_error)?;
-    *session = None;
-    Ok(Json(json!({"status":"saved"})))
 }
