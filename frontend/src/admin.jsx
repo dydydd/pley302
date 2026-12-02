@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react';
 import {
-  Activity, ArrowUpRight, ChartNoAxesColumn, Cloud, Film, Gauge, LayoutGrid, Link2,
+  Activity, ArrowUpRight, Bell, ChartNoAxesColumn, Clock3, Cloud, Film, Gauge, LayoutGrid, Link2,
   ListVideo, RefreshCw, Server, Settings2, Terminal,
 } from 'lucide-react';
 import {
   Badge, Button, Empty, Feedback, Metric, PageHeading, Panel, ResourceState, Shell,
-  duration, useResource, useTheme,
+  duration, useResource, useTheme, useToast,
 } from './shared.jsx';
-import { Cache, Logs, Requests, WatchStatistics, cacheEntries, redirectHost, shortPath } from './operations.jsx';
+import { Announcements, Cache, Logs, Requests, WatchStatistics, cacheEntries, redirectHost, shortPath } from './operations.jsx';
 import { Configuration, savePayload } from './configuration.jsx';
 import { adminApi, returnToPortal } from './admin-api.js';
 
@@ -21,6 +21,7 @@ const groups = [
     { id: 'overview', label: '概览', icon: LayoutGrid },
     { id: 'activity', label: '观影统计', icon: ChartNoAxesColumn },
     { id: 'requests', label: '求片管理', icon: ListVideo },
+    { id: 'announcements', label: '全站公告', icon: Bell },
     { id: 'logs', label: '实时日志', icon: Terminal },
   ] },
   { label: '配置', items: [
@@ -51,6 +52,7 @@ export function AdminApp() {
 }
 
 function AdminWorkspace({ user, theme }) {
+  const toast = useToast();
   const [page, setPage] = useState('overview');
   const [draft, setDraft] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -68,6 +70,7 @@ function AdminWorkspace({ user, theme }) {
 
   function inform(message, tone = 'success') {
     setFeedback({ message, tone });
+    toast(message, tone);
   }
 
   function navigate(next) {
@@ -113,7 +116,7 @@ function AdminWorkspace({ user, theme }) {
   async function logout() {
     try {
       await adminApi('/api/portal/logout', { method: 'POST' });
-      location.replace('/');
+      location.replace(user.media ? '/' : '/admin/login');
     } catch (error) {
       inform(error.message, 'error');
     }
@@ -131,6 +134,7 @@ function AdminWorkspace({ user, theme }) {
     {page === 'overview' && <Overview health={health} cache={cache} config={config} onRefresh={refresh} onNavigate={navigate} />}
     {page === 'activity' && <WatchStatistics />}
     {page === 'requests' && <Requests />}
+    {page === 'announcements' && <Announcements />}
     <Logs active={page === 'logs'} />
     {page === 'cache' && <Cache resource={cache} />}
     {canEdit && <Configuration page={page} settings={settings} resource={config} onEdit={edit}
@@ -151,27 +155,91 @@ function Overview({ health, cache, config, onRefresh, onNavigate }) {
   const entries = cacheEntries(cache.data);
   const cookieSet = config.data?.p115.cookie_set;
   const uptime = health.data?.uptime_seconds;
+  const uptimeText = uptime == null ? '—'
+    : uptime >= 86400 ? Math.floor(uptime / 86400) + ' 天 ' + duration(uptime % 86400) : duration(uptime);
+  const portsText = servers.map((server) => server.proxy_port).join(' / ') || '—';
+  const statusText = health.loading && !health.data ? '连接中' : health.error ? '连接异常' : '运行中';
+
+  const quickItems = [
+    { id: 'servers', label: '服务器管理', icon: Server, tone: 'sky' },
+    { id: 'p115', label: '115 网盘', icon: Cloud, tone: 'violet' },
+    { id: 'requests', label: '求片管理', icon: ListVideo, tone: 'amber' },
+    { id: 'logs', label: '实时日志', icon: Terminal, tone: 'emerald' },
+    { id: 'cache', label: '直链缓存', icon: Link2, tone: 'amber' },
+    { id: 'settings', label: '系统设置', icon: Settings2, tone: 'sky' },
+  ];
 
   return <>
-    <PageHeading title="概览" description="监控反代服务、115 网盘和直链缓存的运行状态。"
-      actions={<Button icon={RefreshCw} onClick={onRefresh} disabled={health.loading}>刷新</Button>} />
-    <div className="status-banner">
-      <div className="status-copy">
-        <span className="status-icon"><Activity size={25} aria-hidden="true" /></span>
-        <div><p>服务状态</p><h2>{health.loading && !health.data ? '正在连接' : health.error ? '连接失败' : '服务运行中'}</h2>
-          <span>{health.error || (health.data ? servers.length + ' 台已启用的媒体服务器' : '正在读取服务状态…')}</span></div>
-      </div>
-      {health.data && <div className="status-details">
-        <span>已运行<strong>{uptime >= 86400 ? Math.floor(uptime / 86400) + ' 天 ' + duration(uptime % 86400) : duration(uptime)}</strong></span>
-        <span>版本<strong>v{health.data.version}</strong></span>
-      </div>}
-    </div>
-    <div className="metric-row">
-      <Metric label="监听端口" value={servers.map((server) => server.proxy_port).join(' / ') || '—'} icon={Server} />
-      <Metric label="直链缓存" value={cache.data ? entries.length.toLocaleString() : '—'} icon={Link2} />
-      <Metric label="115 主号" value={cookieSet == null ? '—' : cookieSet ? '已配置' : '未配置'} icon={Cloud} />
+    <PageHeading eyebrow="DASHBOARD" title="概览" description="监控反代服务、115 网盘与直链缓存的实时运行状态。"
+      actions={<Button variant="primary" icon={RefreshCw} onClick={onRefresh} disabled={health.loading}>刷新状态</Button>} />
+    <div className="metric-row metric-row--4">
+      <Metric label="服务状态" value={statusText} icon={Activity} tone="emerald" />
+      <Metric label="监听端口" value={portsText} icon={Server} tone="sky" />
+      <Metric label="直链缓存" value={cache.data ? entries.length.toLocaleString() : '—'} icon={Link2} tone="amber" />
+      <Metric label="115 主号" value={cookieSet == null ? '—' : cookieSet ? '已配置' : '未配置'} icon={Cloud} tone="violet" />
     </div>
     {config.error && <Feedback>{config.error}</Feedback>}
+    <div className="bento-grid bento-grid--3">
+      <Panel title="运行状态" tone="emerald" seamless>
+        <div className="panel-body">
+          <div className="pill-row">
+            <Badge tone={health.error ? 'error' : 'success'}>{health.error ? '服务 异常' : '服务 正常'}</Badge>
+            <Badge tone={cookieSet ? 'success' : 'warning'}>{cookieSet ? '115 已连接' : '115 未配置'}</Badge>
+            {health.data && <Badge tone="info">v{health.data.version}</Badge>}
+          </div>
+          <div className="info-tiles">
+            <div className="info-tile">
+              <span className="info-tile-label"><Clock3 size={14} aria-hidden="true" />运行时长</span>
+              <strong className="tabular">{uptimeText}</strong>
+            </div>
+            <div className="info-tile">
+              <span className="info-tile-label"><Server size={14} aria-hidden="true" />启用服务器</span>
+              <strong className="tabular">{health.data ? servers.length + ' 台' : '—'}</strong>
+            </div>
+            <div className="info-tile">
+              <span className="info-tile-label"><Link2 size={14} aria-hidden="true" />活跃直链</span>
+              <strong className="tabular">{cache.data ? entries.length.toLocaleString() + ' 条' : '—'}</strong>
+            </div>
+            <div className="info-tile">
+              <span className="info-tile-label"><Activity size={14} aria-hidden="true" />运行状态</span>
+              <strong>{health.error || (health.data ? '全部正常' : '读取中…')}</strong>
+            </div>
+          </div>
+        </div>
+      </Panel>
+      <Panel title="服务事项" tone="amber" seamless>
+        <div className="panel-body">
+          <div className="matter-grid">
+            <div className="matter-card">
+              <p>启用服务器</p>
+              <div className="matter-foot">
+                <strong>{health.data ? servers.length : '—'}</strong>
+                <Badge tone={servers.length ? 'success' : 'warning'}>{servers.length ? '运行中' : '未启用'}</Badge>
+              </div>
+            </div>
+            <div className="matter-card">
+              <p>活跃直链缓存</p>
+              <div className="matter-foot">
+                <strong>{cache.data ? entries.length : '—'}</strong>
+                <Badge tone={entries.length ? 'info' : 'neutral'}>{entries.length ? '缓存中' : '已清空'}</Badge>
+              </div>
+            </div>
+          </div>
+        </div>
+      </Panel>
+      <Panel title="快捷动作" tone="amber" seamless>
+        <div className="panel-body">
+          <div className="quick-actions">
+            {quickItems.map(({ id, label, icon: Icon, tone }) => (
+              <button type="button" key={id} className={`quick-action quick-action--${tone}`} onClick={() => onNavigate(id)}>
+                <span className="quick-action-icon" aria-hidden="true"><Icon size={16} /></span>
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </Panel>
+    </div>
     <div className="split-grid">
       <Panel title="媒体服务器" actions={<Button icon={ArrowUpRight} variant="ghost" onClick={() => onNavigate('servers')}>管理</Button>}>
         <ResourceState resource={health} loading="正在读取服务器…">{() => servers.length

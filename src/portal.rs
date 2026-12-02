@@ -19,7 +19,7 @@ mod folders;
 const PORTAL: &str = include_str!("../assets/portal.html");
 const SESSION_COOKIE: &str = "pley302_session";
 const SESSION_AGE: Duration = Duration::from_secs(12 * 60 * 60);
-static LOGIN_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+pub(crate) static MEDIA_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -45,10 +45,18 @@ enum Principal {
     Media {
         port: u16,
         authenticated_name: Option<String>,
+        token: Arc<str>,
     },
 }
 
 impl Session {
+    pub(crate) fn media_token(&self) -> &str {
+        match &self.principal {
+            Principal::Media { token, .. } => token,
+            Principal::Local(_) => "",
+        }
+    }
+
     fn media_server<'a>(&self, config: &'a Config) -> Option<&'a EmbyServer> {
         let Principal::Media { port, .. } = &self.principal else {
             return None;
@@ -213,6 +221,7 @@ pub(crate) fn routes() -> Router<Arc<Runtime>> {
     Router::new()
         .route("/", get(login_page))
         .route("/portal", get(login_page))
+        .route("/admin/login", get(login_page))
         .route("/api/portal/servers", get(servers))
         .route("/api/portal/login", post(login))
         .route("/api/portal/logout", post(logout))
@@ -309,7 +318,7 @@ async fn authenticate_media(
     let authorization = format!(
         r#"Emby Client="pley302", Device="Portal", DeviceId="pley302-{device:x}", Version="2.0""#
     );
-    let reply = LOGIN_HTTP
+    let reply = MEDIA_HTTP
         .post(format!("{host}/Users/AuthenticateByName"))
         .header("X-Emby-Authorization", authorization)
         .json(&json!({"Username": input.username.trim(), "Pw": input.password}))
@@ -362,6 +371,7 @@ async fn authenticate_media(
         principal: Principal::Media {
             port: input.server,
             authenticated_name,
+            token: token.into(),
         },
         server_name: server.name.clone(),
         expires: Instant::now() + SESSION_AGE,

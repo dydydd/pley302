@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronRight, Cloud, Folder, FolderOpen, QrCode, Unlink } from 'lucide-react';
-import { Badge, Button, Confirm, Empty, Feedback, Field, Modal, PageHeading, Panel } from './shared.jsx';
+import {
+  ChevronRight, Cloud, Folder, FolderOpen, QrCode, Server, ShieldCheck, Unlink, User,
+} from 'lucide-react';
+import {
+  Badge, Button, Confirm, Empty, Feedback, Field, Metric, Modal, PageHeading, Panel,
+} from './shared.jsx';
 
 const platforms = {
   网页与电脑: { web: '115 网页版', browser: '115 浏览器', pc: 'PC 通用客户端', windows: 'Windows', mac: 'macOS', linux: 'Linux' },
@@ -169,42 +173,132 @@ export function Account({ profile, onProfile, load }) {
   }
 
   const message = <Feedback tone={feedback?.tone}>{feedback?.message}</Feedback>;
+  const folderLabel = account?.folder ? account.folder.split('/').filter(Boolean).pop() || '/' : '未设置';
 
   return <>
-    <PageHeading title="115 账号" description="绑定你的 115 账号，并选择用于播放的网盘目录。" />
-    <Panel title="115 播放账号" className="account-panel"
-      actions={<Badge tone={account ? 'success' : 'neutral'}>{account ? '已绑定' : '未绑定'}</Badge>}>
-      <div className="panel-body form-stack">
-        <div className="account-summary"><span className="empty-icon"><Cloud size={23} aria-hidden="true" /></span>
-          <div><strong>{account ? '播放目录' : '绑定播放账号'}</strong>
-            <p className="muted">{account ? account.folder : '选择登录端后，使用 115 App 扫码。'}</p>
-            {assigned && <p className="muted">使用管理员分配的 115 账号。</p>}</div>
+    <PageHeading eyebrow="ME" title="我的" />
+    <div className="metric-row metric-row--4">
+      <Metric label="账号状态" value="正常" icon={ShieldCheck} tone="sky" />
+      <Metric label="绑定状态" value={account ? '已绑定' : '未绑定'} icon={User} tone="sky" />
+      <Metric label="媒体来源" value={profile.server || '本地'} icon={Server} tone="sky" />
+      <Metric label="播放目录" value={folderLabel} icon={FolderOpen} tone="sky" />
+    </div>
+
+    {!folders && !confirm && feedback && <div className="workspace-feedback">{message}</div>}
+
+    <div className="account-grid">
+      <Panel title="个人账户" seamless>
+        <div className="panel-body">
+          <div className="profile-head">
+            <span className="avatar avatar--lg" aria-hidden="true">{[...profile.username][0]?.toUpperCase() || 'P'}</span>
+            <div>
+              <div className="actions">
+                <strong style={{ fontSize: 18 }}>{profile.username}</strong>
+                <Badge tone="info">正常</Badge>
+              </div>
+              <div style={{ marginTop: 6 }}>
+                <Badge tone="neutral">{profile.role === 'admin' ? '管理员账户' : '个人账户'}</Badge>
+              </div>
+            </div>
+          </div>
+          <div className="profile-rows">
+            <div className="profile-row">
+              <div className="profile-row-left">
+                <Server size={17} aria-hidden="true" />
+                <div><small>媒体服务器</small><strong>{profile.server || '本地账号'}</strong></div>
+              </div>
+            </div>
+            <div className="profile-row">
+              <div className="profile-row-left">
+                <ShieldCheck size={17} aria-hidden="true" />
+                <div><small>账户权限</small><strong>{profile.role === 'admin' ? '管理员' : '标准用户'}</strong></div>
+              </div>
+            </div>
+            <div className="profile-row">
+              <div className="profile-row-left">
+                <Cloud size={17} aria-hidden="true" />
+                <div><small>115 绑定来源</small><strong>{!account ? '未绑定' : assigned ? '管理员分配' : '个人扫码绑定'}</strong></div>
+              </div>
+            </div>
+          </div>
         </div>
-        <Field label="115 登录端" className="platform-field"><select value={platform} disabled={busy} onChange={(event) => {
-          setPlatform(event.target.value);
-          if (qr) {
-            cancel();
-            inform('已切换登录端，请重新获取二维码。');
-          }
-        }}>
-          {Object.entries(platforms).map(([group, options]) => <optgroup label={group} key={group}>
-            {Object.entries(options).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
-          </optgroup>)}
-        </select></Field>
-        <div className="actions">
-          {account && <Button variant="primary" icon={FolderOpen} onClick={openFolders} disabled={busy}>选择目录</Button>}
-          <Button variant={account ? undefined : 'primary'} icon={QrCode} onClick={startQr} disabled={busy}>
-            {assigned ? '绑定其他账号' : account ? '重新扫码' : '扫码绑定'}
+      </Panel>
+
+      <Panel title="115 账号信息" seamless>
+        <div className="panel-body">
+          <div className="account-subcard">
+            <div className="profile-head" style={{ marginBottom: 0 }}>
+              <span className="list-icon"><Cloud size={20} aria-hidden="true" /></span>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <strong>{profile.username}</strong>
+                <small className="muted" style={{ display: 'block' }}>{account ? '115 播放直链已就绪' : '尚未绑定 115 播放账号'}</small>
+              </div>
+              <Badge tone={account ? 'success' : 'neutral'}>{account ? '已绑定' : '未绑定'}</Badge>
+            </div>
+            <div className="info-tiles">
+              <div className="info-tile">
+                <span className="info-tile-label"><Cloud size={14} aria-hidden="true" />绑定状态</span>
+                <strong>{account ? '已绑定' : '未绑定'}</strong>
+              </div>
+              <div className="info-tile">
+                <span className="info-tile-label"><ShieldCheck size={14} aria-hidden="true" />分配方式</span>
+                <strong>{!account ? '—' : assigned ? '管理员分配' : '自主绑定'}</strong>
+              </div>
+              <div className="info-tile" style={{ gridColumn: '1 / -1' }}>
+                <span className="info-tile-label"><FolderOpen size={14} aria-hidden="true" />当前播放目录</span>
+                <strong>{account ? account.folder : '请先在右侧完成 115 扫码绑定'}</strong>
+              </div>
+            </div>
+          </div>
+          {qr && <div className="qr-box" style={{ marginTop: 16 }}>
+            <img src={qr.src} alt={qr.label + '登录二维码'} width="188" height="188" />
+            <Button onClick={cancel}>取消扫码</Button>
+          </div>}
+        </div>
+      </Panel>
+
+      <div className="account-action-stack">
+        <div className="action-card">
+          <div className="action-card-head">
+            <span className="list-icon"><QrCode size={18} aria-hidden="true" /></span>
+            <span>{assigned ? '绑定其他 115' : account ? '换绑 / 重新扫码' : '扫码绑定 115'}</span>
+          </div>
+          <Field label="115 登录端"><select value={platform} disabled={busy} onChange={(event) => {
+            setPlatform(event.target.value);
+            if (qr) {
+              cancel();
+              inform('已切换登录端，请重新获取二维码。');
+            }
+          }}>
+            {Object.entries(platforms).map(([group, options]) => <optgroup label={group} key={group}>
+              {Object.entries(options).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+            </optgroup>)}
+          </select></Field>
+          <Button variant={account ? 'default' : 'primary'} icon={QrCode} onClick={startQr} disabled={busy}>
+            {assigned ? '绑定其他账号' : account ? '重新扫码绑定' : '获取登录二维码'}
           </Button>
-          {account && !assigned && <Button icon={Unlink} variant="ghost" onClick={() => setConfirm(true)} disabled={busy}>解除绑定</Button>}
         </div>
-        {!folders && !confirm && message}
-        {qr && <div className="qr-box">
-          <img src={qr.src} alt={qr.label + '登录二维码'} width="188" height="188" />
-          <Button onClick={cancel}>取消扫码</Button>
+
+        <div className="action-card">
+          <div className="action-card-head">
+            <span className="list-icon"><FolderOpen size={18} aria-hidden="true" /></span>
+            <span>播放目录设置</span>
+          </div>
+          <Button variant={account ? 'primary' : 'default'} icon={FolderOpen} onClick={openFolders} disabled={!account || busy}>
+            选择网盘目录
+          </Button>
+        </div>
+
+        {account && !assigned && <div className="action-card">
+          <div className="action-card-head">
+            <span className="list-icon"><Unlink size={18} aria-hidden="true" /></span>
+            <span>解除 115 绑定</span>
+          </div>
+          <Button variant="danger" icon={Unlink} onClick={() => setConfirm(true)} disabled={busy}>解除绑定</Button>
         </div>}
       </div>
-    </Panel>
+    </div>
+
     {folders && <Modal title="选择播放目录" onClose={cancel} busy={busy}>
       <div className="modal-body form-stack">
         <nav className="folder-path" aria-label="当前目录" ref={folderHeading} tabIndex={-1}>

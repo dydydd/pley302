@@ -53,15 +53,15 @@ export function savePayload(settings) {
 }
 
 const pages = {
-  servers: ['服务器', '管理媒体服务器、反代端口和路径规则。更改在「保存并应用」后生效。'],
-  p115: ['115 网盘', '配置共用账号、秒传小号及个人绑定。更改在「保存并应用」后生效。'],
-  settings: ['设置', '管理控制台访问、TMDB 凭据与缓存参数。'],
+  servers: ['SERVERS', '服务器', '管理媒体服务器、反代端口和路径规则。更改在「保存并应用」后生效。'],
+  p115: ['CLOUD DRIVE', '115 网盘', '配置共用账号、秒传小号及个人绑定。更改在「保存并应用」后生效。'],
+  settings: ['SETTINGS', '设置', '管理控制台访问、TMDB 凭据与缓存参数。'],
 };
 
 export function Configuration({ page, settings, resource, onEdit, saving, children }) {
-  const [title, description] = pages[page];
+  const [eyebrow, title, description] = pages[page];
   return <>
-    <PageHeading title={title} description={description} />
+    <PageHeading eyebrow={eyebrow} title={title} description={description} />
     {!settings ? <ResourceState resource={resource} loading="正在读取配置…" /> : <fieldset className="configuration" disabled={saving}>
       {page === 'servers' && <Servers servers={settings.emby_servers} onEdit={onEdit} />}
       {page === 'p115' && <Drive settings={settings} onEdit={onEdit} />}

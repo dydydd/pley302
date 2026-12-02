@@ -1,24 +1,24 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  Clock3, Film, Link2, ListVideo, Pause, Play, RefreshCw, Search, Terminal, Users,
+  Bell, Clock3, Film, Link2, ListVideo, Pause, Play, RefreshCw, Search, Terminal, Users,
 } from 'lucide-react';
 import { adminApi, returnToPortal } from './admin-api.js';
 import {
-  Badge, Button, Confirm, Empty, Feedback, Field, Metric, Modal, PageHeading, Pagination, Panel,
-  REQUEST_STATES, RequestBadge, ResourceState, Table, duration, useResource,
+  Badge, Button, Confirm, DashedEmpty, Empty, Feedback, Field, Metric, Modal, PageHeading, Pagination, Panel,
+  REQUEST_STATES, RequestBadge, ResourceState, Table, duration, useResource, useToast,
 } from './shared.jsx';
 import { WatchTable } from './portal.jsx';
 
 export function WatchStatistics() {
   const resource = useResource(adminApi, '/api/v1/watch');
   return <>
-    <PageHeading title="观影统计" description="查看全站的观看时长、播放次数和最近播放记录。"
-      actions={<Button icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
+    <PageHeading eyebrow="ANALYTICS" title="观影统计" description="查看全站的观看时长、播放次数和最近播放记录。"
+      actions={<Button variant="primary" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
     <ResourceState resource={resource} loading="正在读取观影记录…">{(data) => <>
       <div className="metric-row">
-        <Metric label="累计观看" value={duration(data.watched)} icon={Clock3} />
-        <Metric label="播放次数" value={data.sessions} icon={Play} />
-        <Metric label="观影用户" value={data.viewers} icon={Users} />
+        <Metric label="累计观看" value={duration(data.watched)} icon={Clock3} tone="sky" />
+        <Metric label="播放次数" value={data.sessions} icon={Play} tone="emerald" />
+        <Metric label="观影用户" value={data.viewers} icon={Users} tone="violet" />
       </div>
       <Panel title="全站最近播放"><WatchTable recent={data.recent} admin /></Panel>
     </>}</ResourceState>
@@ -27,10 +27,11 @@ export function WatchStatistics() {
 
 export function Requests() {
   const [status, setStatus] = useState('');
+  const [sort, setSort] = useState('recent');
   const [page, setPage] = useState(1);
   const [editing, setEditing] = useState(null);
   const [message, setMessage] = useState('');
-  const resource = useResource(adminApi, '/api/v1/requests?' + new URLSearchParams({ status, page }));
+  const resource = useResource(adminApi, '/api/v1/requests?' + new URLSearchParams({ status, page, sort }));
   const data = resource.data;
   const pages = Math.max(1, Math.ceil((data?.total ?? 0) / 30));
 
@@ -39,23 +40,30 @@ export function Requests() {
   }, [data, pages]);
 
   return <>
-    <PageHeading title="求片管理" description="审核用户提交的电影和剧集求片，更新状态与处理说明。"
-      actions={<Button icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
+    <PageHeading eyebrow="REQUESTS" title="求片管理" description="审核用户提交的电影和剧集求片，更新状态与处理说明。"
+      actions={<Button variant="primary" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
     <Feedback tone="success">{message}</Feedback>
-    <Panel title="求片列表" actions={<select className="auto-width" aria-label="筛选求片状态" value={status}
-      onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
-      <option value="">全部状态</option>
-      {Object.entries(REQUEST_STATES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-    </select>}>
+    <div className="toolbar-card">
+      <select aria-label="筛选求片状态" value={status}
+        onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
+        <option value="">全部状态</option>
+        {Object.entries(REQUEST_STATES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select>
+      <select aria-label="求片排序" value={sort} onChange={(event) => { setSort(event.target.value); setPage(1); }}>
+        <option value="recent">最新提交</option>
+        <option value="support">支持人数最多</option>
+      </select>
+    </div>
+    <Panel title="求片列表">
       <ResourceState resource={resource} loading="正在读取求片…">{({ items }) => items.length
         ? <ul className="admin-request-list">{items.map((item) => <li key={item.id}>
           <span className="list-icon"><Film size={18} aria-hidden="true" /></span>
-          <div className="request-title"><strong>{item.title}</strong><small>{item.kind === 'tv' ? '电视剧' : '电影'} · {item.username}</small>
+          <div className="request-title"><strong>{item.title}</strong><small>{item.kind === 'tv' ? '电视剧' : '电影'} · {item.username} · {item.support_count ?? 0} 人支持</small>
             {item.note && <p>{item.note}</p>}</div>
           <time className="muted">{new Date(item.created_at).toLocaleString()}</time>
           <RequestBadge status={item.status} />
           <Button onClick={() => { setMessage(''); setEditing(item); }} aria-label={'处理 ' + item.title}>处理</Button>
-        </li>)}</ul> : <Empty icon={ListVideo}>这个分类暂无求片。</Empty>}</ResourceState>
+        </li>)}</ul> : <div className="panel-body"><DashedEmpty icon={ListVideo} title="这个分类暂无求片" description="切换上方状态筛选或等待用户提交新的求片。" /></div>}</ResourceState>
     </Panel>
     {data && <Pagination page={data.page} pages={pages} onChange={setPage} disabled={resource.loading} />}
     {editing && <RequestEditor item={editing} onClose={() => setEditing(null)} onSaved={() => {
@@ -63,6 +71,62 @@ export function Requests() {
       setMessage('已更新求片进度。');
       resource.refresh();
     }} />}
+  </>;
+}
+
+export function Announcements() {
+  const toast = useToast();
+  const resource = useResource(adminApi, '/api/v1/announcements');
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState(null);
+
+  async function publish(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const fields = new FormData(form);
+    const title = String(fields.get('title') ?? '').trim();
+    const body = String(fields.get('body') ?? '').trim();
+    if (!title || !body) {
+      setFeedback({ tone: 'error', message: '请填写完整的公告标题和正文。' });
+      return;
+    }
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await adminApi('/api/v1/announcements', { method: 'POST', body: { title, body } });
+      form.reset();
+      toast('公告已发布到全站消息中心', 'success');
+      resource.refresh();
+    } catch (error) {
+      setFeedback({ tone: 'error', message: error.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <>
+    <PageHeading eyebrow="ANNOUNCEMENTS" title="全站公告" />
+    <div className="settings-stack">
+      <Panel title="发布公告" tone="sky">
+        <form className="panel-body form-stack" noValidate onSubmit={publish}>
+          <Field label="公告标题"><input name="title" maxLength={100} required disabled={busy} /></Field>
+          <Field label="公告正文"><textarea name="body" maxLength={3000} rows={5} required disabled={busy} /></Field>
+          <Feedback tone={feedback?.tone}>{feedback?.message}</Feedback>
+          <div className="actions"><Button type="submit" variant="primary" icon={Bell} disabled={busy}>
+            {busy ? '发布中…' : '发布全站公告'}
+          </Button></div>
+        </form>
+      </Panel>
+      <Panel title="最近发布">
+        <div className="panel-body">
+          <ResourceState resource={resource} loading="正在读取公告…">{({ items }) => items.length
+            ? <ul className="notice-list">{items.map((item) => <li key={item.id}>
+              <strong>{item.title}</strong><time className="muted">{new Date(item.created_at).toLocaleString()}</time>
+              <p>{item.body}</p>
+            </li>)}</ul> : <DashedEmpty icon={Bell} title="暂无公告" />}</ResourceState>
+        </div>
+      </Panel>
+    </div>
   </>;
 }
 
@@ -162,15 +226,18 @@ export function Cache({ resource }) {
   }
 
   return <>
-    <PageHeading title="直链缓存" description="查看播放器使用的暂存直链、剩余有效期和索引操作。"
+    <PageHeading eyebrow="CACHE" title="直链缓存" description="查看播放器使用的暂存直链、剩余有效期和索引操作。"
       actions={<><Button icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>
         <Button onClick={() => choose('clear_index')}>重建索引</Button>
         <Button variant="danger" onClick={() => choose('clear_all_url_cache')}>清空直链</Button></>} />
     <Feedback tone="success">{message}</Feedback>
-    <Panel title="缓存列表" actions={<label className="search-field"><Search size={17} aria-hidden="true" />
-      <input type="search" aria-label="按文件或播放器过滤" placeholder="按文件或播放器过滤" value={filter}
-        onChange={(event) => setFilter(event.target.value)} />
-    </label>}>
+    <div className="toolbar-card">
+      <label className="search-field"><Search size={17} aria-hidden="true" />
+        <input type="search" aria-label="按文件或播放器过滤" placeholder="按文件路径或播放器 User-Agent 过滤…" value={filter}
+          onChange={(event) => setFilter(event.target.value)} />
+      </label>
+    </div>
+    <Panel title="缓存列表">
       <ResourceState resource={resource} loading="正在读取直链缓存…">{(data) => entries.length ? <Table
         columns={['文件', '播放器', '目标', '剩余', '操作']} label="直链缓存列表">
         {entries.map(([key, entry]) => <tr key={key}>
@@ -180,7 +247,7 @@ export function Cache({ resource }) {
           <td className="tabular">{duration(Math.max(0, Math.ceil((data.cache_expire ?? 900) - (Date.now() / 1000 - entry.timestamp))))}</td>
           <td><Button variant="ghost" onClick={() => choose('clear_url_cache', key)}>清除</Button></td>
         </tr>)}
-      </Table> : <Empty icon={Link2}>{term ? '没有匹配的缓存条目。' : '暂无缓存。'}</Empty>}</ResourceState>
+      </Table> : <div className="panel-body"><DashedEmpty icon={Link2} title={term ? '没有匹配的缓存条目' : '当前暂无直链缓存'} description="当播放器请求 302 直链后，活跃缓存会实时显示在这里。" /></div>}</ResourceState>
     </Panel>
     {action && <Confirm title={cacheActions[action.type][0]} action={cacheActions[action.type][0]} busy={busy}
       onClose={() => setAction(null)} onConfirm={clearCache}
@@ -248,8 +315,8 @@ export function Logs({ active }) {
 
   if (!active) return null;
   return <>
-    <PageHeading title="实时日志" description="查看服务输出，可暂停更新以检查当前日志。"
-      actions={<Button icon={paused ? Play : Pause} onClick={() => setPaused(!paused)}>{paused ? '继续' : '暂停'}</Button>} />
+    <PageHeading eyebrow="LIVE LOGS" title="实时日志" description="查看服务输出，可暂停更新以检查当前日志。"
+      actions={<Button variant="primary" icon={paused ? Play : Pause} onClick={() => setPaused(!paused)}>{paused ? '继续' : '暂停'}</Button>} />
     <Panel title="服务日志" actions={<span role="status"><Badge tone={state === '实时更新' && !paused ? 'success' : 'neutral'}>
       {paused ? '已暂停' : state}</Badge></span>}>
       <div className="log-body" ref={list} role="region" aria-label="服务日志" tabIndex={0} onScroll={(event) => {

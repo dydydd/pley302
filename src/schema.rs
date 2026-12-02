@@ -114,3 +114,45 @@ diesel::table! {
         updated_at -> BigInt,
     }
 }
+
+diesel::table! {
+    portal_favorites (server, user_id, media_key) {
+        server -> Text,
+        user_id -> Text,
+        media_key -> Text,
+        kind -> Text,
+        media -> Text,
+        rating -> Nullable<Double>,
+        created_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    request_support (request_id, server, user_id) {
+        request_id -> BigInt,
+        server -> Text,
+        user_id -> Text,
+    }
+}
+
+diesel::table! {
+    portal_notices (id) {
+        id -> BigInt,
+        server -> Text,
+        user_id -> Text,
+        title -> Text,
+        body -> Text,
+        request_id -> Nullable<BigInt>,
+        created_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    portal_notice_reads (notice_id, server, user_id) {
+        notice_id -> BigInt,
+        server -> Text,
+        user_id -> Text,
+    }
+}
+
+diesel::allow_tables_to_appear_in_same_query!(media_requests, request_support);

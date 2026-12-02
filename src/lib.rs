@@ -14,6 +14,8 @@ pub mod mapping;
 mod media_requests;
 pub mod metrics;
 mod portal;
+mod portal_media;
+mod portal_notices;
 mod portal_store;
 pub mod proxy;
 mod rapid115;

@@ -687,6 +687,8 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
         .merge(portal::routes())
         .merge(crate::media_requests::routes())
         .route("/api/v1/watch", get(watch_stats))
+        .merge(crate::portal_media::routes())
+        .merge(crate::portal_notices::routes())
         .route("/api/v1/logs", get(crate::logs::stream))
         .route(
             "/assets/app.js",
@@ -727,7 +729,7 @@ async fn panel(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Respo
     let view = match portal::session_access(&runtime, &headers) {
         Ok((_, access)) if access.is_admin() => Html(PANEL).into_response(),
         Ok(_) => Redirect::to("/portal").into_response(),
-        Err(_) => Redirect::to("/").into_response(),
+        Err(_) => Redirect::to("/admin/login").into_response(),
     };
     ([(header::CACHE_CONTROL, "no-store")], view).into_response()
 }

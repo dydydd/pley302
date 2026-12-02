@@ -1,7 +1,7 @@
 import { api } from './shared.jsx';
 
 export function returnToPortal(status) {
-  location.replace(status === 403 ? '/portal' : '/');
+  location.replace(status === 403 ? '/portal' : '/admin/login');
 }
 
 export async function adminApi(path, options) {

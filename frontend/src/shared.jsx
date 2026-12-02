@@ -1,5 +1,54 @@
-import { cloneElement, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, CircleAlert, Clapperboard, LogOut, Menu, Moon, Sun, X } from 'lucide-react';
+import { cloneElement, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { CheckCircle2, ChevronLeft, ChevronRight, CircleAlert, Clapperboard, Info, LogOut, Menu, Moon, Sun, X } from 'lucide-react';
+
+const ToastContext = createContext(() => {});
+
+export function useToast() {
+  return useContext(ToastContext);
+}
+
+export function ToastProvider({ children }) {
+  const [items, setItems] = useState([]);
+  const timers = useRef(new Map());
+
+  const dismiss = useCallback((id) => {
+    const timer = timers.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      timers.current.delete(id);
+    }
+    setItems((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const push = useCallback((message, tone = 'info') => {
+    if (!message) return;
+    const id = Date.now() + Math.random();
+    setItems((prev) => [...prev.slice(-3), { id, message, tone }]);
+    const timer = setTimeout(() => dismiss(id), 3400);
+    timers.current.set(id, timer);
+  }, [dismiss]);
+
+  useEffect(() => () => {
+    for (const timer of timers.current.values()) clearTimeout(timer);
+    timers.current.clear();
+  }, []);
+
+  return <ToastContext.Provider value={push}>
+    {children}
+    {items.length > 0 && <div className="toast-viewport" role="region" aria-label="系统通知">
+      {items.map((item) => {
+        const Icon = item.tone === 'success' ? CheckCircle2 : item.tone === 'error' ? CircleAlert : Info;
+        return <div key={item.id} className={`toast toast--${item.tone}`} role={item.tone === 'error' ? 'alert' : 'status'}>
+          <Icon size={18} aria-hidden="true" />
+          <span>{item.message}</span>
+          <button type="button" className="toast-close" aria-label="关闭通知" onClick={() => dismiss(item.id)}>
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>;
+      })}
+    </div>}
+  </ToastContext.Provider>;
+}
 
 export async function api(path, { method = 'GET', body, signal } = {}) {
   const response = await fetch(path, {
@@ -89,8 +138,15 @@ export function ThemeButton({ theme, toggle }) {
     title={label} aria-label={label} onClick={toggle} />;
 }
 
-export function Shell({ label, groups, page, onNavigate, profile, link, theme, onLogout, children }) {
+export function Shell({ label, groups, page, onNavigate, profile, link, theme, onLogout, tools, children }) {
   const [menu, setMenu] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('pley302_sidebar') === '1';
+    } catch {
+      return false;
+    }
+  });
   const main = useRef(null);
   const menuButton = useRef(null);
   const firstLink = useRef(null);
@@ -98,6 +154,16 @@ export function Shell({ label, groups, page, onNavigate, profile, link, theme, o
   useEffect(() => {
     if (menu) firstLink.current?.focus();
   }, [menu]);
+
+  function toggleCollapsed() {
+    const next = !collapsed;
+    setCollapsed(next);
+    try {
+      localStorage.setItem('pley302_sidebar', next ? '1' : '0');
+    } catch {
+      // Ignore storage errors.
+    }
+  }
 
   function select(next) {
     setMenu(false);
@@ -108,7 +174,7 @@ export function Shell({ label, groups, page, onNavigate, profile, link, theme, o
     main.current?.focus({ preventScroll: true });
   }
 
-  return <div className="shell" onKeyDown={(event) => {
+  return <div className={`shell ${collapsed ? 'shell--collapsed' : ''}`} onKeyDown={(event) => {
     if (event.key === 'Escape' && menu) {
       setMenu(false);
       menuButton.current?.focus();
@@ -117,23 +183,27 @@ export function Shell({ label, groups, page, onNavigate, profile, link, theme, o
     <a className="skip-link" href="#main">跳到主要内容</a>
     <aside className={`sidebar ${menu ? 'sidebar--open' : ''}`} id="workspace-navigation">
       <Brand label={label} />
+      <button type="button" className="sidebar-collapse" aria-label={collapsed ? '展开侧边栏' : '折叠侧边栏'}
+        title={collapsed ? '展开侧边栏' : '折叠侧边栏'} onClick={toggleCollapsed}>
+        {collapsed ? <ChevronRight size={14} aria-hidden="true" /> : <ChevronLeft size={14} aria-hidden="true" />}
+      </button>
       <nav aria-label={label}>
         {groups.map((group, groupIndex) => <div className="nav-group" key={group.label ?? group.items[0].id}>
           {group.label && <p>{group.label}</p>}
           {group.items.map(({ id, label: text, icon: Icon }, index) => <button
             ref={groupIndex === 0 && index === 0 ? firstLink : undefined}
-            type="button" key={id} aria-current={id === page ? 'page' : undefined} onClick={() => select(id)}>
+            type="button" key={id} title={collapsed ? text : undefined}
+            aria-current={id === page ? 'page' : undefined} onClick={() => select(id)}>
             <Icon size={18} aria-hidden="true" /><span>{text}</span>
           </button>)}
         </div>)}
-        {link && <div className="nav-group nav-switch"><a href={link.href}>
+        {link && <div className="nav-group nav-switch"><a href={link.href} title={collapsed ? link.label : undefined}>
           <link.icon size={18} aria-hidden="true" /><span>{link.label}</span><ChevronRight className="nav-arrow" size={15} aria-hidden="true" />
         </a></div>}
       </nav>
       <div className="sidebar-footer">
         <span className="avatar" aria-hidden="true">{[...profile.username][0]?.toUpperCase() || 'P'}</span>
         <div className="identity"><strong title={profile.username}>{profile.username}</strong><small>{profile.server}</small></div>
-        <ThemeButton {...theme} />
       </div>
     </aside>
     {menu && <button type="button" className="menu-overlay" aria-label="关闭导航" tabIndex={-1} onClick={() => {
@@ -146,31 +216,44 @@ export function Shell({ label, groups, page, onNavigate, profile, link, theme, o
           aria-label={menu ? '关闭导航' : '打开导航'} aria-controls="workspace-navigation" aria-expanded={menu}
           onClick={() => setMenu(!menu)} />
         <div className="topbar-path"><span>{label}</span><ChevronRight size={14} aria-hidden="true" /><strong>{active.label}</strong></div>
-        <div className="topbar-actions"><Button variant="ghost" icon={LogOut} onClick={onLogout}>退出</Button></div>
+        <div className="topbar-actions">
+          {tools}
+          <ThemeButton {...theme} />
+          <span className="topbar-divider" aria-hidden="true" />
+          <Button variant="ghost" icon={LogOut} onClick={onLogout}>退出</Button>
+        </div>
       </header>
-      <main className="content" id="main" tabIndex={-1}>{children}</main>
+      <main className="content" id="main" ref={main} tabIndex={-1}>{children}</main>
     </div>
   </div>;
 }
 
-export function PageHeading({ title, description, actions }) {
+export function PageHeading({ eyebrow, title, description, actions }) {
   return <div className="page-heading">
-    <div><h1>{title}</h1>{description && <p>{description}</p>}</div>
+    <div>
+      {eyebrow && <p className="page-eyebrow">{eyebrow}</p>}
+      <h1>{title}</h1>
+      {description && <p className="page-description">{description}</p>}
+    </div>
     {actions && <div className="actions page-actions">{actions}</div>}
   </div>;
 }
 
-export function Panel({ title, actions, children, className = '' }) {
-  return <section className={`panel ${className}`}>
+export function Panel({ title, actions, children, className = '', tone = '', seamless = false }) {
+  const classes = ['panel', tone && `panel--${tone}`, seamless && 'panel--seamless', className].filter(Boolean).join(' ');
+  return <section className={classes}>
     <header className="panel-heading"><h2>{title}</h2>{actions && <div className="actions">{actions}</div>}</header>
     {children}
   </section>;
 }
 
-export function Metric({ label, value, icon: Icon }) {
-  return <div className="metric">
-    <div className="metric-label"><Icon size={17} aria-hidden="true" />{label}</div>
-    <strong>{value}</strong>
+export function Metric({ label, value, icon: Icon, tone = 'sky' }) {
+  return <div className={`metric metric--${tone}`}>
+    <div className="metric-copy">
+      <div className="metric-label">{label}</div>
+      <strong>{value}</strong>
+    </div>
+    {Icon && <span className="metric-icon" aria-hidden="true"><Icon size={20} /></span>}
   </div>;
 }
 
@@ -182,6 +265,14 @@ export function Feedback({ children, tone = 'error' }) {
 
 export function Empty({ children, icon: Icon }) {
   return <div className="empty">{Icon && <span className="empty-icon"><Icon size={24} aria-hidden="true" /></span>}<p>{children}</p></div>;
+}
+
+export function DashedEmpty({ icon: Icon, title, description }) {
+  return <div className="dashed-empty">
+    {Icon && <span className="dashed-empty-icon" aria-hidden="true"><Icon size={22} /></span>}
+    <strong>{title}</strong>
+    {description && <p>{description}</p>}
+  </div>;
 }
 
 export function ResourceState({ resource, loading, children }) {
@@ -226,9 +317,10 @@ export function Pagination({ page, pages, onChange, disabled }) {
   </nav>;
 }
 
-export function Modal({ title, onClose, children, compact = false, busy = false }) {
+export function Modal({ title, onClose, children, compact = false, busy = false, className = '' }) {
   const dialog = useRef(null);
   const previous = useRef(null);
+  const heading = useId();
   useLayoutEffect(() => {
     const node = dialog.current;
     previous.current = document.activeElement;
@@ -239,9 +331,10 @@ export function Modal({ title, onClose, children, compact = false, busy = false 
       previous.current?.focus();
     };
   }, []);
-  return <dialog ref={dialog} className={compact ? 'modal modal--compact' : 'modal'} aria-labelledby="dialog-title"
+  return <dialog ref={dialog} className={`modal ${compact ? 'modal--compact' : ''} ${className}`} aria-labelledby={heading}
+    onClick={(event) => { if (event.target === dialog.current && !busy) onClose(); }}
     onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}>
-    <header><h2 id="dialog-title">{title}</h2>
+    <header><h2 id={heading}>{title}</h2>
       <Button className="icon-button" icon={X} variant="ghost" aria-label="关闭" onClick={onClose} disabled={busy} />
     </header>
     {children}
