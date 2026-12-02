@@ -359,7 +359,7 @@ dependencies = [
 [[package]]
 name = "driver115"
 version = "0.2.0"
-source = "git+https://github.com/dydydd/driver115?branch=main#a4cf9b7d324a7894bea879ee3a03e3e84331a4e4"
+source = "git+https://github.com/dydydd/driver115?branch=main#2fa998011f711777a2448cd5e4719f6231513e55"
 dependencies = [
  "aes",
  "base64 0.22.1",
