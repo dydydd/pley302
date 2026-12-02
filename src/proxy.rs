@@ -12,7 +12,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{Method, StatusCode, Uri};
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -43,6 +43,14 @@ static RELAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/r/(?P<path>.
 static BASEHTML: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)basehtmlplayer\.js").unwrap());
 static SIGN_IN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^/(?:emby/)?users/authenticatebyname$").unwrap());
+
+static PASSTHROUGH_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(60))
+        .build()
+        .expect("media proxy HTTP client")
+});
 
 const HOP_HEADERS: [&str; 8] = [
     "connection",
@@ -717,7 +725,7 @@ async fn passthrough(
         target.push('?');
         target.push_str(query);
     }
-    let mut request = proxy.http.request(method.clone(), &target);
+    let mut request = PASSTHROUGH_HTTP.request(method.clone(), &target);
     for (name, value) in headers {
         let lowered = name.to_ascii_lowercase();
         if lowered == "host"
@@ -735,6 +743,15 @@ async fn passthrough(
         Ok(response) => response,
         Err(err) => return error(StatusCode::BAD_GATEWAY, &format!("upstream: {err}")),
     };
+    if upstream.status().is_redirection() {
+        // The browser needs the new document URL to resolve relative assets.
+        let location = local_redirect(&upstream, &proxy.server.host);
+        let mut response = stream_upstream(upstream, false).await;
+        if let Some(location) = location {
+            response.headers_mut().insert(header::LOCATION, location);
+        }
+        return response;
+    }
     if let Some(library) = &proxy.login_names
         && *method == Method::POST
         && upstream.status().is_success()
@@ -776,6 +793,31 @@ async fn passthrough(
     stream_upstream(upstream, force_buffer).await
 }
 
+fn local_redirect(upstream: &reqwest::Response, host: &str) -> Option<header::HeaderValue> {
+    let location = upstream.headers().get(header::LOCATION)?.to_str().ok()?;
+    let target = upstream.url().join(location).ok()?;
+    if target.origin() != upstream.url().origin() {
+        return None;
+    }
+    let base = url::Url::parse(host).ok()?;
+    let prefix = base.path().trim_end_matches('/');
+    let path = target.path().strip_prefix(prefix)?;
+    let path = if path.is_empty() { "/" } else { path };
+    if !path.starts_with('/') || path.starts_with("//") {
+        return None;
+    }
+    let mut local = path.to_string();
+    if let Some(query) = target.query() {
+        local.push('?');
+        local.push_str(query);
+    }
+    if let Some(fragment) = target.fragment() {
+        local.push('#');
+        local.push_str(fragment);
+    }
+    header::HeaderValue::from_str(&local).ok()
+}
+
 async fn stream_upstream(upstream: reqwest::Response, buffer: bool) -> Response {
     let status = upstream.status();
     let headers = upstream.headers().clone();
@@ -797,7 +839,7 @@ fn upstream_response(status: StatusCode, headers: axum::http::HeaderMap, body: B
         if HOP_HEADERS.contains(&name.as_str()) {
             continue;
         }
-        head.insert(name.clone(), value.clone());
+        head.append(name.clone(), value.clone());
     }
     response
 }

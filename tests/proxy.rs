@@ -495,6 +495,46 @@ async fn other_requests_are_passed_through() {
 }
 
 #[tokio::test]
+async fn web_redirects_reach_the_browser_on_the_proxy_origin() {
+    let host = serve(
+        Router::new().fallback(any(|request: Request<Body>| async move {
+            match request.uri().path() {
+                "/media/" => (StatusCode::FOUND, [("location", "web/index.html")]).into_response(),
+                "/media/web/index.html" => (StatusCode::OK, "Emby web app").into_response(),
+                "/media/absolute" => {
+                    let upstream = request.headers()["host"].to_str().unwrap();
+                    let location =
+                        format!("http://{upstream}/media/web/index.html?mode=web#signin");
+                    (StatusCode::TEMPORARY_REDIRECT, [("location", location)]).into_response()
+                }
+                "/media/external" => (
+                    StatusCode::FOUND,
+                    [("location", "https://example.com/login")],
+                )
+                    .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        })),
+    )
+    .await;
+    let (proxy, _) = make_proxy(&format!("{host}/media"), "", "https://unused");
+    let (status, headers, _) = call(proxy.clone(), "GET", "/").await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "/web/index.html");
+    let (status, _, body) = call(proxy.clone(), "GET", &headers["location"]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "Emby web app");
+
+    let (status, headers, _) = call(proxy.clone(), "GET", "/absolute").await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(headers["location"], "/web/index.html?mode=web#signin");
+
+    let (status, headers, _) = call(proxy, "GET", "/external").await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "https://example.com/login");
+}
+
+#[tokio::test]
 async fn an_http_mapping_redirects_without_asking_115() {
     let host = upstream().await;
     let (proxy, stub) = make_proxy(
