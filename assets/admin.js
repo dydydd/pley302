@@ -1,5 +1,5 @@
 const el = (id) => document.getElementById(id);
-const state = { token: localStorage.getItem("pley302_token") || "", settings: null, health: null, cache: null, page: "overview", editing: -1, filter: "" };
+const state = { settings: null, health: null, cache: null, page: "overview", editing: -1, filter: "" };
 let editingUser = null;
 let userEditTrigger = null;
 const TITLES = { overview: "概览", activity: "观影统计", requests: "求片管理", logs: "实时日志", servers: "服务器", p115: "115 网盘", cache: "直链缓存", settings: "设置" };
@@ -33,9 +33,13 @@ function askConfirm(text) {
 async function api(path, options = {}) {
   const response = await fetch(path, {
     ...options,
-    headers: { "Content-Type": "application/json", ...(options.headers || {}), Authorization: "Bearer " + state.token },
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    cache: "no-store",
   });
-  if (response.status === 401) { lock(); throw new Error("令牌不对"); }
+  if (response.status === 401 || response.status === 403) {
+    returnToPortal(response.status);
+    throw new Error("当前会话没有管理权限");
+  }
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.success === false) throw new Error(body.error || body.detail || ("HTTP " + response.status));
   return body;
@@ -55,18 +59,8 @@ function ago(seconds) {
   return Math.round(seconds / 3600) + " 小时";
 }
 
-/* -- gate ------------------------------------------------------------- */
-function lock() {
-  el("shell").hidden = true;
-  el("gate").hidden = false;
-}
-async function unlock(token) {
-  state.token = token;
-  localStorage.setItem("pley302_token", token);
-  await Promise.all([loadHealth(), loadSettings()]);
-  el("gate").hidden = true;
-  el("shell").hidden = false;
-  el("gate-hint").textContent = "令牌只存在这台浏览器里。";
+function returnToPortal(status) {
+  location.replace(status === 403 ? "/portal" : "/");
 }
 
 /* -- data ------------------------------------------------------------- */
@@ -163,6 +157,7 @@ function renderServers() {
 function renderSettings() {
   const s = (state.settings && state.settings.server) || {};
   const p = (state.settings && state.settings.p115) || {};
+  el("admin-username").value = s.admin_username ?? "";
   el("tmdb-state").textContent = state.settings?.tmdb_token_set ? "已配置" : "尚未配置，求片片单需要 TMDB 令牌。";
   for (const key of ["url_reuse_seconds", "url_share_limit", "file_id_ttl", "relist_guard_seconds", "redirect_cache_ttl", "mediasources_cache_ttl", "file_id_cache_file"]) {
     if (el(key)) el(key).value = s[key] ?? "";
@@ -254,6 +249,7 @@ function openEditor(index) {
   el("f-local").value = item.local_filepath || "";
   el("f-direct").value = item.direct_path || "";
   el("f-roots").value = item.library_roots || "";
+  el("f-admins").value = (item.portal_admins || []).join("\n");
   el("f-switch").checked = Boolean(item.switch);
   el("editor").hidden = false;
 }
@@ -268,6 +264,7 @@ function saveEditor() {
     local_filepath: el("f-local").value,
     direct_path: el("f-direct").value,
     library_roots: el("f-roots").value,
+    portal_admins: el("f-admins").value.split("\n").map((name) => name.trim()).filter(Boolean),
     user_115: state.settings.emby_servers[state.editing]?.user_115 ?? null,
     user_115_by_name: state.settings.emby_servers[state.editing]?.user_115_by_name ?? null,
     switch: el("f-switch").checked,
@@ -341,6 +338,7 @@ async function saveSettings() {
     tmdb_token: el("tmdb-token").value.trim(),
     server: {
       admin_token: newAdminToken,
+      admin_username: el("admin-username").value.trim(),
       url_reuse_seconds: Number(el("url_reuse_seconds").value || 0),
       url_share_limit: Number(el("url_share_limit").value || 1),
       file_id_ttl: Number(el("file_id_ttl").value || 0),
@@ -370,10 +368,6 @@ async function saveSettings() {
     el("rapid-cookie").value = "";
     el("tmdb-token").value = "";
     el("admin-token").value = "";
-    if (newAdminToken) {
-      state.token = newAdminToken;
-      localStorage.setItem("pley302_token", newAdminToken);
-    }
     toast("已保存，监听端口: " + ((body.data.ports || []).join(", ") || "—") + (body.data.admin_port_changed ? "（管理端口改动需重启）" : ""), "ok");
     await Promise.all([loadSettings(), loadHealth()]);
   } catch (error) { toast("保存失败: " + error.message, "bad"); }
@@ -503,8 +497,13 @@ el("user-115-test").onclick = () => {
     host: server.host, proxy_port: server.proxy_port, cookie: editingUser?.account?.cookie,
   });
 };
-el("gate-go").onclick = () => unlock(el("gate-token").value.trim());
-el("gate-token").addEventListener("keydown", (event) => { if (event.key === "Enter") el("gate-go").click(); });
+el("admin-logout").onclick = async () => {
+  try {
+    await api("/api/portal/logout", { method: "POST" });
+    stopLogs();
+    location.replace("/");
+  } catch (error) { toast(error.message, "bad"); }
+};
 el("theme").onclick = () => {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = next;
@@ -513,17 +512,21 @@ el("theme").onclick = () => {
 
 /* -- boot ------------------------------------------------------------- */
 const mark = '<svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18"><path d="M12 2l9 5v10l-9 5-9-5V7l9-5zm0 3.3L6 8.6v6.8l6 3.3 6-3.3V8.6l-6-3.3z"/></svg>';
-el("mark").innerHTML = mark;
 el("mark2").innerHTML = mark;
 el("theme").innerHTML = ICON.theme;
-el("gate-token").type = "pass" + "word";
 const savedTheme = localStorage.getItem("pley302_theme");
 document.documentElement.dataset.theme = savedTheme || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-el("gate-token").value = state.token;
-if (state.token) {
-  unlock(state.token).catch(() => lock());
-  loadCache().catch(() => {});
+async function boot() {
+  const profile = await api("/api/portal/me");
+  if (profile.role !== "admin") {
+    return returnToPortal(403);
+  }
+  el("admin-user").textContent = profile.username;
+  el("admin-portal").hidden = !profile.media;
+  el("shell").hidden = false;
+  await Promise.all([loadHealth(), loadSettings(), loadCache()]);
 }
+boot().catch((error) => toast(error.message, "bad"));
 setInterval(() => { if (!el("shell").hidden) loadCache().catch(() => {}); }, 15000);
 
 function adminDuration(seconds) {
@@ -645,11 +648,10 @@ async function startLogs() {
   el('log-status').textContent = '连接中';
   try {
     const response = await fetch('/api/v1/logs', {
-      headers: { Authorization: 'Bearer ' + state.token }, signal: controller.signal, cache: 'no-store',
+      signal: controller.signal, cache: 'no-store',
     });
     if (response.status === 401 || response.status === 403) {
-      el('log-status').textContent = '需要管理令牌';
-      return;
+      return returnToPortal(response.status);
     }
     if (!response.ok || !response.body) throw new Error('连接中断');
     el('log-status').textContent = '实时更新';

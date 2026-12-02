@@ -4,7 +4,8 @@
 server:
   host: 0.0.0.0
   admin_port: 15896
-  # 面板的令牌；为空时任何能连上管理端口的人都能改配置
+  # 本地管理员使用该用户名与令牌在共用面板登录
+  admin_username: "admin"
   admin_token: "change-me"
   redirect_cache_ttl: 900        # 直链缓存多久（秒）
   file_id_ttl: 0                 # 索引多久过期；0 = 永不过期，坏路径才重建
@@ -39,6 +40,8 @@ emby_servers:
     proxy_port: 8096                # 客户端连这个端口
     public_address: ""              # 反代后的公网地址，留空则用请求头推断
     switch: true
+    # 此服务器拥有控制台权限的媒体用户名，大小写与媒体账号一致
+    portal_admins: []
     # 一行一个 a => b，最长前缀优先；b 可以是 115 路径、pickcode:xxx 或 https 地址
     filepath_mapping: /CloudNAS/CloudDrive/115open(dy) => /
     local_filepath: ""              # 这些前缀由本服务发字节

@@ -9,14 +9,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
 
 use crate::admin::Runtime;
-use crate::config::{normalize_user_id, normalize_username};
+use crate::config::{EmbyServer, Server, normalize_user_id, normalize_username};
 
 mod folders;
 
 const PORTAL: &str = include_str!("../assets/portal.html");
-const SESSION_COOKIE: &str = "pley302_portal";
+const SESSION_COOKIE: &str = "pley302_session";
 const SESSION_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 static LOGIN_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -32,10 +33,48 @@ pub(crate) struct Session {
     pub server: String,
     pub id: String,
     pub username: String,
-    port: u16,
+    principal: Principal,
     server_name: String,
     expires: Instant,
     binding: Arc<tokio::sync::Mutex<Option<folders::Binding>>>,
+}
+
+#[derive(Clone)]
+enum Principal {
+    Local([u8; 20]),
+    Media {
+        port: u16,
+        authenticated_name: Option<String>,
+    },
+}
+
+pub(crate) enum Access {
+    LocalAdmin,
+    MediaAdmin,
+    User,
+}
+
+impl Access {
+    pub(crate) fn is_admin(&self) -> bool {
+        matches!(self, Self::LocalAdmin | Self::MediaAdmin)
+    }
+
+    fn has_media(&self) -> bool {
+        !matches!(self, Self::LocalAdmin)
+    }
+}
+
+fn local_credential(config: &Server) -> Option<[u8; 20]> {
+    let user = normalize_username(&config.admin_username)?;
+    (!config.admin_token.trim().is_empty()).then(|| credential_hash(&user, &config.admin_token))
+}
+
+fn credential_hash(username: &str, password: &str) -> [u8; 20] {
+    let mut hash = Sha1::new();
+    hash.update(username);
+    hash.update([0]);
+    hash.update(password);
+    hash.finalize().into()
 }
 
 #[derive(Default)]
@@ -57,20 +96,31 @@ fn random_key() -> ApiResult<String> {
 }
 
 fn session_key(headers: &HeaderMap) -> Option<&str> {
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "none")
+    {
+        return None;
+    }
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .find_map(|part| {
-            part.trim().strip_prefix("pley302_portal=").filter(|token| {
-                token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
+            let (name, token) = part.trim().split_once('=')?;
+            (name == SESSION_COOKIE
+                && token.len() == 64
+                && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then_some(token)
         })
 }
 
-pub(crate) fn require_session(runtime: &Runtime, headers: &HeaderMap) -> ApiResult<Session> {
-    let login = || fail(StatusCode::UNAUTHORIZED, "请先登录用户面板");
+pub(crate) fn session_access(
+    runtime: &Runtime,
+    headers: &HeaderMap,
+) -> ApiResult<(Session, Access)> {
+    let login = || fail(StatusCode::UNAUTHORIZED, "请先登录");
     let key = session_key(headers).ok_or_else(login)?;
     let session = {
         let sessions = runtime
@@ -84,13 +134,45 @@ pub(crate) fn require_session(runtime: &Runtime, headers: &HeaderMap) -> ApiResu
             .cloned()
             .ok_or_else(login)?
     };
-    let active = runtime.config().enabled().any(|server| {
-        server.host.trim_end_matches('/') == session.server && server.proxy_port == session.port
-    });
-    if !active {
-        return Err(login());
+    let config = runtime.config();
+    let access = match &session.principal {
+        Principal::Local(proof) if local_credential(&config.server).as_ref() == Some(proof) => {
+            Access::LocalAdmin
+        }
+        Principal::Local(_) => return Err(login()),
+        Principal::Media {
+            port,
+            authenticated_name,
+        } => {
+            let server = config
+                .enabled()
+                .find(|server| {
+                    server.host.trim_end_matches('/') == session.server
+                        && server.proxy_port == *port
+                })
+                .ok_or_else(login)?;
+            if authenticated_name.as_deref().is_some_and(|name| {
+                server
+                    .portal_admins
+                    .iter()
+                    .any(|admin| admin.trim() == name)
+            }) {
+                Access::MediaAdmin
+            } else {
+                Access::User
+            }
+        }
+    };
+    Ok((session, access))
+}
+
+pub(crate) fn require_session(runtime: &Runtime, headers: &HeaderMap) -> ApiResult<Session> {
+    let (session, access) = session_access(runtime, headers)?;
+    if access.has_media() {
+        Ok(session)
+    } else {
+        Err(fail(StatusCode::FORBIDDEN, "此功能需要使用媒体账号登录"))
     }
-    Ok(session)
 }
 
 fn set_cookie(response: &mut Response, headers: &HeaderMap, token: &str, age: u64) {
@@ -103,7 +185,7 @@ fn set_cookie(response: &mut Response, headers: &HeaderMap, token: &str, age: u6
         ""
     };
     let cookie = format!(
-        "{SESSION_COOKIE}={token}; Path=/api/portal; HttpOnly; SameSite=Strict; Max-Age={age}{secure}"
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}"
     );
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -112,7 +194,8 @@ fn set_cookie(response: &mut Response, headers: &HeaderMap, token: &str, age: u6
 
 pub(crate) fn routes() -> Router<Arc<Runtime>> {
     Router::new()
-        .route("/portal", get(|| async { Html(PORTAL) }))
+        .route("/", get(login_page))
+        .route("/portal", get(login_page))
         .route("/api/portal/servers", get(servers))
         .route("/api/portal/login", post(login))
         .route("/api/portal/logout", post(logout))
@@ -121,13 +204,17 @@ pub(crate) fn routes() -> Router<Arc<Runtime>> {
         .merge(folders::routes())
 }
 
+async fn login_page() -> Html<&'static str> {
+    Html(PORTAL)
+}
+
 async fn servers(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
     let config = runtime.config();
     let servers: Vec<_> = config
         .enabled()
         .map(|server| json!({"name": server.name, "port": server.proxy_port}))
         .collect();
-    Json(json!({"servers": servers}))
+    Json(json!({"servers": servers, "local_login": local_credential(&config.server).is_some()}))
 }
 
 #[derive(Deserialize)]
@@ -143,23 +230,64 @@ async fn login(
     Json(input): Json<Login>,
 ) -> ApiResult<Response> {
     let config = runtime.config();
-    if config.server.admin_token.trim().is_empty() {
-        return Err(fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "管理员需先设置管理令牌",
-        ));
-    }
     let username = normalize_username(&input.username)
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "请填写登录用户名"))?;
     if input.password.len() > 1024 {
         return Err(fail(StatusCode::BAD_REQUEST, "密码长度超出范围"));
     }
-    let server = config
-        .enabled()
-        .find(|server| server.proxy_port == input.server)
-        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "请选择已启用的服务器"))?;
+    let session = if input.server == 0 {
+        let proof = credential_hash(&username, &input.password);
+        if local_credential(&config.server) != Some(proof) {
+            return Err(fail(
+                StatusCode::UNAUTHORIZED,
+                "登录失败，请检查用户名和密码",
+            ));
+        }
+        Session {
+            server: String::new(),
+            id: String::new(),
+            username: config.server.admin_username.trim().into(),
+            principal: Principal::Local(proof),
+            server_name: "本地账号".into(),
+            expires: Instant::now() + SESSION_AGE,
+            binding: Default::default(),
+        }
+    } else {
+        let server = config
+            .enabled()
+            .find(|server| server.proxy_port == input.server)
+            .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "请选择已启用的服务器"))?;
+        authenticate_media(&runtime, server, input, username).await?
+    };
+    let key = random_key()?;
+    let mut sessions = runtime
+        .sessions
+        .0
+        .lock()
+        .map_err(|_| storage_error(String::new()))?;
+    sessions.retain(|_, session| session.expires > Instant::now());
+    if let Some(old) = session_key(&headers) {
+        sessions.remove(old);
+    }
+    if sessions.len() >= 4096 {
+        return Err(fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "当前登录会话过多，请稍后再试",
+        ));
+    }
+    sessions.insert(key.clone(), session);
+    let mut response = Json(json!({"ok": true})).into_response();
+    set_cookie(&mut response, &headers, &key, SESSION_AGE.as_secs());
+    Ok(response)
+}
+
+async fn authenticate_media(
+    runtime: &Runtime,
+    server: &EmbyServer,
+    input: Login,
+    username: String,
+) -> ApiResult<Session> {
     let host = server.host.trim_end_matches('/');
-    use sha1::{Digest, Sha1};
     let device = Sha1::digest(format!("{host}\n{username}"));
     let authorization = format!(
         r#"Emby Client="pley302", Device="Portal", DeviceId="pley302-{device:x}", Version="2.0""#
@@ -197,42 +325,31 @@ async fn login(
     if account["User"]["Policy"]["IsDisabled"] == true {
         return Err(fail(StatusCode::UNAUTHORIZED, "此账号已被停用"));
     }
-    if token.starts_with(crate::emby::PLEY_COMPAT_TOKEN_PREFIX) {
+    let authenticated_name = if token.starts_with(crate::emby::PLEY_COMPAT_TOKEN_PREFIX) {
         runtime
             .library()
             .store_pley_username(host, &id, &username)
             .map_err(storage_error)?;
-    }
-
-    let key = random_key()?;
-    let session = Session {
+        // Pley can return a profile display name here. Only its verified login name grants access.
+        Some(input.username.trim().to_string())
+    } else {
+        account["User"]["Name"]
+            .as_str()
+            .filter(|name| normalize_username(name).is_some())
+            .map(|name| name.trim().to_string())
+    };
+    Ok(Session {
         server: host.into(),
         id,
         username,
-        port: input.server,
+        principal: Principal::Media {
+            port: input.server,
+            authenticated_name,
+        },
         server_name: server.name.clone(),
         expires: Instant::now() + SESSION_AGE,
-        binding: Arc::new(tokio::sync::Mutex::new(None)),
-    };
-    let mut sessions = runtime
-        .sessions
-        .0
-        .lock()
-        .map_err(|_| storage_error(String::new()))?;
-    sessions.retain(|_, session| session.expires > Instant::now());
-    if let Some(old) = session_key(&headers) {
-        sessions.remove(old);
-    }
-    if sessions.len() >= 4096 {
-        return Err(fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "当前登录会话过多，请稍后再试",
-        ));
-    }
-    sessions.insert(key.clone(), session);
-    let mut response = Json(json!({"ok": true})).into_response();
-    set_cookie(&mut response, &headers, &key, SESSION_AGE.as_secs());
-    Ok(response)
+        binding: Default::default(),
+    })
 }
 
 async fn logout(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Response {
@@ -247,13 +364,19 @@ async fn logout(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
 }
 
 async fn me(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
-    let user = require_session(&runtime, &headers)?;
-    let profile = runtime
-        .library()
-        .personal_account(&user.server, &user.id)
-        .map_err(storage_error)?;
+    let (user, access) = session_access(&runtime, &headers)?;
+    let profile = if access.has_media() {
+        runtime
+            .library()
+            .personal_account(&user.server, &user.id)
+            .map_err(storage_error)?
+    } else {
+        None
+    };
     Ok(Json(json!({
         "username": user.username, "server": user.server_name,
+        "role": if access.is_admin() { "admin" } else { "user" },
+        "media": access.has_media(),
         "account": profile.map(|profile| json!({
             "folder": if !profile.folder.is_empty() { profile.folder.as_str() }
                 else if profile.cid == "0" { "根目录" }

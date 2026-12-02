@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -331,39 +331,40 @@ impl Runtime {
     }
 }
 
-fn authorized(runtime: &Runtime, request: &Request) -> bool {
-    let token = runtime.config().server.admin_token;
-    if token.is_empty() {
-        return true;
+fn authorize_request(runtime: &Runtime, request: &Request) -> portal::ApiResult<()> {
+    // Retain token-in-query support for the existing settings and cache API.
+    if let Err(error) = require_admin(runtime, request.headers()) {
+        let token = runtime.config().server.admin_token;
+        let query = request.uri().query().unwrap_or_default();
+        if !token.trim().is_empty()
+            && url::form_urlencoded::parse(query.as_bytes())
+                .any(|(key, value)| key == "token" && value == token)
+        {
+            return Ok(());
+        }
+        return Err(error);
     }
-    if let Some(header) = request
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        && let Some(supplied) = header.strip_prefix("Bearer ")
-        && supplied.trim() == token
-    {
-        return true;
-    }
-    let query = request.uri().query().unwrap_or_default();
-    url::form_urlencoded::parse(query.as_bytes())
-        .any(|(key, value)| key == "token" && value == token)
+    Ok(())
 }
 
 pub(crate) fn require_admin(runtime: &Runtime, headers: &HeaderMap) -> portal::ApiResult<()> {
     let token = runtime.config().server.admin_token;
-    if token.is_empty() {
-        return Err(portal::fail(StatusCode::FORBIDDEN, "请先设置管理令牌"));
-    }
-    if headers
-        .get(header::AUTHORIZATION)
-        .and_then(|header| header.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        == Some(token.as_str())
+    if !token.trim().is_empty()
+        && headers
+            .get(header::AUTHORIZATION)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::trim)
+            == Some(token.as_str())
     {
         return Ok(());
     }
-    Err(portal::fail(StatusCode::UNAUTHORIZED, "管理令牌无效"))
+    let (_, access) = portal::session_access(runtime, headers)?;
+    if access.is_admin() {
+        Ok(())
+    } else {
+        Err(portal::fail(StatusCode::FORBIDDEN, "此账号没有管理权限"))
+    }
 }
 
 async fn watch_stats(
@@ -376,14 +377,6 @@ async fn watch_stats(
         .watch_dashboard(None)
         .map(Json)
         .map_err(portal::storage_error)
-}
-
-fn unauthorized() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(json!({"detail": "unauthorized"})),
-    )
-        .into_response()
 }
 
 pub fn settings_view(config: &Config) -> Value {
@@ -401,6 +394,7 @@ pub fn settings_view(config: &Config) -> Value {
                 "local_filepath": item.local_filepath,
                 "direct_path": item.direct_path,
                 "library_roots": item.library_roots,
+                "portal_admins": item.portal_admins,
                 "user_115": user_accounts_view(item.user_115.as_ref()),
                 "user_115_by_name": user_accounts_view(item.user_115_by_name.as_ref()),
             })
@@ -409,6 +403,7 @@ pub fn settings_view(config: &Config) -> Value {
     json!({
         "server": {
             "admin_port": config.server.admin_port,
+            "admin_username": config.server.admin_username,
             "admin_token_set": !config.server.admin_token.is_empty(),
             "redirect_cache_ttl": config.server.redirect_cache_ttl,
             "file_id_ttl": config.server.file_id_ttl,
@@ -535,6 +530,9 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
             .and_then(Value::as_u64)
             .map(|value| value as u16)
             .unwrap_or(current.server.admin_port);
+        if let Some(username) = server.get("admin_username").and_then(Value::as_str) {
+            next.server.admin_username = username.trim().to_string();
+        }
         if let Some(token) = server.get("admin_token").and_then(Value::as_str)
             && !token.is_empty()
         {
@@ -643,6 +641,22 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                 normalize_username,
                 previous.and_then(|server| server.user_115.as_ref()),
             )?;
+            let portal_admins = match entry.get("portal_admins") {
+                Some(values) => values
+                    .as_array()
+                    .ok_or("面板管理员必须为用户名列表")?
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map(|name| name.trim().to_string())
+                            .ok_or("面板管理员用户名必须为文本")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => previous
+                    .map(|server| server.portal_admins.clone())
+                    .unwrap_or_default(),
+            };
             parsed.push(EmbyServer {
                 name: if name.is_empty() { "emby".into() } else { name },
                 host,
@@ -653,6 +667,7 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                 local_filepath: text("local_filepath"),
                 direct_path: text("direct_path"),
                 library_roots: text("library_roots"),
+                portal_admins,
                 user_115,
                 user_115_by_name,
             });
@@ -668,7 +683,7 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
 
 pub fn app(runtime: Arc<Runtime>) -> Router {
     Router::new()
-        .route("/", get(panel))
+        .route("/admin", get(panel))
         .merge(portal::routes())
         .merge(crate::media_requests::routes())
         .route("/api/v1/watch", get(watch_stats))
@@ -711,15 +726,31 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
         .with_state(runtime)
 }
 
-async fn panel() -> Html<&'static str> {
-    Html(PANEL)
+async fn panel(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Response {
+    let view = match portal::session_access(&runtime, &headers) {
+        Ok((_, access)) if access.is_admin() => Html(PANEL).into_response(),
+        Ok(_) => Redirect::to("/portal").into_response(),
+        Err(_) => Redirect::to("/").into_response(),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], view).into_response()
 }
 
 async fn version() -> Json<Value> {
     Json(json!({"success": true, "data": {"app_version": VERSION}}))
 }
 
-async fn health(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
+async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Response {
+    let uptime = runtime.started.elapsed().as_secs();
+    if require_admin(&runtime, &headers).is_err() {
+        return (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "success": true,
+                "data": { "version": VERSION, "uptime_seconds": uptime },
+            })),
+        )
+            .into_response();
+    }
     let config = runtime.config();
     let servers: Vec<Value> = config
         .emby_servers
@@ -743,27 +774,31 @@ async fn health(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!({
-        "success": true,
-        "data": {
-            "version": VERSION,
-            "uptime_seconds": runtime.started.elapsed().as_secs(),
-            "counters": crate::metrics::snapshot(),
-            "servers": servers,
-        }
-    }))
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "success": true,
+            "data": {
+                "version": VERSION,
+                "uptime_seconds": uptime,
+                "counters": crate::metrics::snapshot(),
+                "servers": servers,
+            }
+        })),
+    )
+        .into_response()
 }
 
 async fn get_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
-    if !authorized(&runtime, &request) {
-        return unauthorized();
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
     }
     Json(json!({"success": true, "data": settings_view(&runtime.config())})).into_response()
 }
 
 async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
-    if !authorized(&runtime, &request) {
-        return unauthorized();
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
     }
     let bytes = match axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024).await {
         Ok(bytes) => bytes,
@@ -806,8 +841,8 @@ fn bad(message: &str) -> Response {
 }
 
 async fn p115_test(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
-    if !authorized(&runtime, &request) {
-        return unauthorized();
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
     }
     let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
         .await
@@ -867,8 +902,8 @@ async fn p115_test(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
 }
 
 async fn url_cache(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
-    if !authorized(&runtime, &request) {
-        return unauthorized();
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
     }
     let config = runtime.config();
     let now = SystemTime::now()
@@ -904,8 +939,8 @@ async fn url_cache(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
 }
 
 async fn clear_one(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
-    if !authorized(&runtime, &request) {
-        return unauthorized();
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
     }
     let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
         .await
@@ -929,8 +964,8 @@ async fn clear_one(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
 
 /// Drop what the index knows about the account: the next play lists the folders.
 async fn clear_index(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
-    if !authorized(&runtime, &request) {
-        return unauthorized();
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
     }
     for server in runtime
         .config()
@@ -946,8 +981,8 @@ async fn clear_index(State(runtime): State<Arc<Runtime>>, request: Request) -> R
 }
 
 async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
-    if !authorized(&runtime, &request) {
-        return unauthorized();
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
     }
     for server in runtime
         .config()

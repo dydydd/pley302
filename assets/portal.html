@@ -3,21 +3,21 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pley302 · 用户面板</title>
+<title>pley302</title>
 <link rel="stylesheet" href="/assets/console.css">
 <script defer src="/assets/portal.js"></script>
 </head>
 <body>
 <div class="center" id="login-view">
   <form class="card login" id="login">
-    <header><h2>登录用户面板</h2></header>
+    <header><h2>登录 pley302</h2></header>
     <div class="body">
-      <label class="field"><span>媒体服务器</span><select id="login-server" required></select></label>
+      <label class="field"><span>账号来源</span><select id="login-server" required><option value="">正在加载…</option></select></label>
       <label class="field"><span>登录用户名</span><input id="login-user" required autocomplete="username" maxlength="128"></label>
       <label class="field"><span>密码</span><input id="login-pass" type="password" autocomplete="current-password"></label>
       <div class="toolbar">
-        <a href="/">管理员入口</a><span class="spacer"></span>
-        <button class="btn primary" id="login-submit" type="submit">登录</button>
+        <span class="spacer"></span>
+        <button class="btn primary" id="login-submit" type="submit" disabled>登录</button>
       </div>
       <p class="form-feedback" role="alert" id="login-error" hidden></p>
     </div>
@@ -35,6 +35,7 @@
       <button data-view="catalog">求片</button>
       <button data-view="requests">我的求片</button>
       <button data-view="account">115 账号</button>
+      <a id="portal-admin" href="/admin" hidden>管理控制台</a>
     </nav>
     <div class="side-foot"><button class="btn ghost" id="portal-theme" type="button">切换主题</button></div>
   </aside>

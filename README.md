@@ -119,8 +119,9 @@ systemd 单元见 `deploy/pley302.service`。
 
 ## 用户面板与管理控制台
 
-- 管理端口上的 `/portal` 是用户入口。用户选择已启用的 Emby、Jellyfin 或 Pley 服务器，用自己的用户名和密码登录。原来的 `/` 是管理员入口，独立使用 `server.admin_token`。
-- 用户在「115 账号」里选目标目录，使用 115 App 扫码确认。Cookie 只保存在服务端，播放时优先使用扫码绑定的账号，公共小号配置继续服务其他用户。主号仍提供秒传片源。
+- 管理端口上的 `/` 和 `/portal` 使用同一个登录表单。媒体用户选择已启用的 Emby、Jellyfin 或 Pley 服务器，用自己的用户名和密码登录。本地管理员选择「本地账号」，填写 `server.admin_username`（默认 `admin`），密码为 `server.admin_token`。
+- 管理员在「服务器 → 编辑」的「面板管理员用户名」里按行授权媒体账号，也可以配置 `emby_servers[].portal_admins`。用户名需与该服务器上的账号大小写一致。管理权限按服务器配置，授权后进入 `/admin` 并可切换回用户面板。
+- 用户在「115 账号」里用 115 App 扫码确认，然后按名称浏览并选择自己的网盘目录。已绑定的用户可以直接更换目录。Cookie 只保存在服务端，播放时优先使用扫码绑定的账号，公共小号配置继续服务其他用户。主号仍提供秒传片源。
 - 「观影记录」汇总经此代理上报的播放事件。观看时长根据播放进度和经过时间累计，暂停和向前拖进度不会把整段跳跃计入。历史从启用后开始记录。
 - 「求片」提供 TMDB 趋势、电影、电视剧和搜索。管理员在「设置 → 访问与求片」填入 TMDB API 读取令牌，或设置 `PLEY302_TMDB_TOKEN`。用户可以查看自己的求片状态，管理员在「求片管理」填写处理结果和说明。
 - 「观影统计」展示全站数据，「实时日志」使用 SSE 推送最近日志与新事件。反代管理端口时保留 SSE 流式响应并关闭响应缓冲。
@@ -150,8 +151,9 @@ systemd 单元见 `deploy/pley302.service`。
 配置，进程不退出。
 
 ```text
-GET  /                                     页面
-GET  /api/v1/health
+GET  /                                     共用登录页
+GET  /admin                                管理控制台
+GET  /api/v1/health                        未登录时只返回基本运行状态
 GET  /api/v1/settings                      除密钥之外的全部配置
 POST /api/v1/settings                      写文件并生效
 POST /api/v1/p115/test                     {"cookie": "…"} 或测试已保存的
@@ -162,7 +164,7 @@ POST /api/v1/reverse/cache/clear_index       忘掉索引，下次重新列目�
 ```
 
 cookie 不会回显：接口只给 `cookie_set` 和一段提示（`UID=…`、长度），只有你输入新的才会
-替换。`admin_token` 为空时接口对任何能连上的人开放，暴露端口前记得设置。
+替换。首次使用本地管理员时，在配置文件中设置 `server.admin_token`。脚本调用管理 API 时仍可使用 `Authorization: Bearer <admin_token>`。
 
 ## 115 直链怎么来的
 

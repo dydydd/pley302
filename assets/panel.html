@@ -8,20 +8,6 @@
 </head>
 <body>
 
-<div class="center" id="gate">
-  <div class="card login">
-    <div class="body">
-      <div class="brand" style="padding:0 0 14px">
-        <div class="mark" id="mark"></div>
-        <div><b>pley302</b><span>管理控制台</span></div>
-      </div>
-      <label class="field"><span>管理令牌</span><input id="gate-token" placeholder="config.yaml 里的 server.admin_token"></label>
-      <div class="toolbar"><a href="/portal">用户面板</a><span class="spacer"></span><button class="btn primary" id="gate-go">进入</button></div>
-      <div class="hint" id="gate-hint" style="margin-top:10px">令牌只存在这台浏览器里。</div>
-    </div>
-  </div>
-</div>
-
 <div class="shell" id="shell" hidden>
   <aside class="side">
     <div class="brand">
@@ -37,7 +23,7 @@
       <button data-view="p115"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M6.5 20a4.5 4.5 0 01-.42-8.98A6 6 0 0117.8 9.2 4.4 4.4 0 0118 17.9V18a2 2 0 010 4H6.5z"/></svg><span>115 网盘</span></button>
       <button data-view="cache"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg><span>直链缓存</span></button>
       <button data-view="settings"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M19.14 12.94a7.9 7.9 0 000-1.88l2.03-1.58a.5.5 0 00.12-.64l-1.92-3.32a.5.5 0 00-.6-.22l-2.39.96a7.6 7.6 0 00-1.63-.94l-.36-2.54a.5.5 0 00-.5-.42h-3.84a.5.5 0 00-.5.42l-.36 2.54a7.6 7.6 0 00-1.63.94l-2.39-.96a.5.5 0 00-.6.22L2.65 8.84a.5.5 0 00.12.64l2.03 1.58a7.9 7.9 0 000 1.88l-2.03 1.58a.5.5 0 00-.12.64l1.92 3.32a.5.5 0 00.6.22l2.39-.96c.5.38 1.05.7 1.63.94l.36 2.54a.5.5 0 00.5.42h3.84a.5.5 0 00.5-.42l.36-2.54c.58-.24 1.13-.56 1.63-.94l2.39.96a.5.5 0 00.6-.22l1.92-3.32a.5.5 0 00-.12-.64l-2.03-1.58zM12 15.6A3.6 3.6 0 1112 8.4a3.6 3.6 0 010 7.2z"/></svg><span>设置</span></button>
-      <a href="/portal">用户面板</a>
+      <a id="admin-portal" href="/portal" hidden>用户面板</a>
     </nav>
     <div class="side-foot">
       <span id="version">—</span>
@@ -50,7 +36,9 @@
       <h1 id="page-title">概览</h1>
       <span class="chip" id="status-chip"><i class="dot"></i><span id="status-text">未连接</span></span>
       <span class="spacer"></span>
+      <span class="chip" id="admin-user"></span>
       <button class="btn" id="reload">刷新</button>
+      <button class="btn" id="admin-logout" type="button">退出</button>
       <button class="btn primary" id="save-top" hidden>保存并应用</button>
     </div>
 
@@ -195,7 +183,10 @@
       <div class="card" style="margin-bottom:16px">
         <header><h2>访问与求片</h2></header>
         <div class="body grid cols-2">
-          <label class="field"><span>管理令牌</span>
+          <label class="field"><span>本地管理员用户名</span>
+            <input id="admin-username" spellcheck="false" maxlength="128">
+          </label>
+          <label class="field"><span>本地管理员密码与 API 令牌</span>
             <input id="admin-token" type="password" autocomplete="new-password" placeholder="留空保留已设置的令牌">
           </label>
           <label class="field"><span>TMDB API 读取令牌</span>
@@ -243,6 +234,10 @@
         <label class="field"><span>忽略路径（命中后交给上游）</span><textarea id="f-direct"></textarea></label>
       </div>
       <label class="field"><span>strm 库目录（扫 .strm，按文件名还原路径）</span><textarea id="f-roots"></textarea></label>
+      <label class="field"><span>面板管理员用户名</span>
+        <textarea id="f-admins" rows="2" spellcheck="false"></textarea>
+        <div class="hint">每行一个该媒体服务器的用户名，按账号的大小写填写。</div>
+      </label>
       <label class="switch"><input type="checkbox" id="f-switch"><span class="track"></span><span>启用</span></label>
     </div>
     <footer><button class="btn" id="editor-cancel">取消</button><button class="btn primary" id="editor-save">确定</button></footer>

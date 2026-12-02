@@ -106,10 +106,9 @@ pub(crate) async fn stream(
         let replay = LOGS.replay.lock().expect("log buffer");
         (replay.clone(), LOGS.live.subscribe())
     };
-    let token = runtime.config().server.admin_token;
     let stream = futures_util::stream::unfold(
-        (replay, receiver, runtime, token),
-        |(mut replay, mut receiver, runtime, token)| async move {
+        (replay, receiver, runtime, headers),
+        |(mut replay, mut receiver, runtime, headers)| async move {
             let entry = match replay.pop_front() {
                 Some(entry) => entry,
                 None => loop {
@@ -120,13 +119,13 @@ pub(crate) async fn stream(
                     }
                 },
             };
-            if runtime.config().server.admin_token != token {
+            if require_admin(&runtime, &headers).is_err() {
                 return None;
             }
             let data = serde_json::to_string(&*entry).ok()?;
             Some((
                 Ok::<_, Infallible>(Event::default().event("log").data(data)),
-                (replay, receiver, runtime, token),
+                (replay, receiver, runtime, headers),
             ))
         },
     );

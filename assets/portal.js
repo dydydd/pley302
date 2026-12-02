@@ -70,18 +70,30 @@ async function showLogin() {
   el('portal-shell').hidden = true;
   el('login-view').hidden = false;
   el('login-pass').value = '';
+  el('login-submit').disabled = true;
+  const previous = el('login-server').value;
   try {
-    const { servers } = await api('/servers');
-    el('login-server').replaceChildren(...servers.map((server) => new Option(server.name, server.port)));
-    el('login-submit').disabled = !servers.length;
-    feedback('login-error', servers.length ? '' : '暂无可登录的服务器，请联系管理员。');
+    const { servers, local_login } = await api('/servers');
+    const options = servers.map((server) => new Option(server.name, server.port));
+    if (local_login) options.push(new Option('本地账号', '0'));
+    el('login-server').replaceChildren(...options);
+    if (options.some((option) => option.value === previous)) el('login-server').value = previous;
+    el('login-submit').disabled = !options.length;
+    feedback('login-error', options.length ? '' : '暂无可登录的账号来源，请联系管理员。');
   } catch (error) {
     feedback('login-error', error.message);
   }
 }
 
-async function enter() {
-  await refreshProfile();
+async function enter(afterLogin = false) {
+  const profile = await api('/me');
+  const home = profile.role === 'admin' && (afterLogin || !profile.media || location.pathname === '/')
+    ? '/admin' : '/portal';
+  if (location.pathname !== home) {
+    return location.replace(home);
+  }
+  renderAccount(profile);
+  el('portal-admin').hidden = profile.role !== 'admin';
   el('login-view').hidden = true;
   el('portal-shell').hidden = false;
   await navigate('watch');
@@ -153,7 +165,7 @@ el('login').onsubmit = async (event) => {
       password: el('login-pass').value,
     }) });
     el('login-pass').value = '';
-    await enter();
+    await enter(true);
   } catch (error) { feedback('login-error', error.message); }
   finally { el('login-submit').disabled = false; }
 };
@@ -163,7 +175,7 @@ el('portal-nav').onclick = (event) => {
 };
 el('watch-refresh').onclick = loadWatch;
 el('logout').onclick = async () => {
-  try { await api('/logout', { method: 'POST' }); await showLogin(); }
+  try { await api('/logout', { method: 'POST' }); location.replace('/'); }
   catch (error) { feedback('portal-error', error.message); }
 };
 el('portal-theme').onclick = () => theme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
@@ -431,5 +443,6 @@ el('my-requests-refresh').onclick = loadRequests;
 el('my-requests-prev').onclick = () => { requestPage--; loadRequests(); };
 el('my-requests-next').onclick = () => { requestPage++; loadRequests(); };
 
+localStorage.removeItem('pley302_token');
 theme(localStorage.getItem('pley302_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
 enter().catch(showLogin);

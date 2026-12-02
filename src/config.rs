@@ -15,6 +15,7 @@ pub struct Server {
     pub host: String,
     pub admin_port: u16,
     pub admin_token: String,
+    pub admin_username: String,
     pub redirect_cache_ttl: u64,
     pub file_id_ttl: u64,
     /// How long a folder that turned out not to hold a path is left alone.
@@ -36,6 +37,7 @@ impl Default for Server {
             host: "0.0.0.0".into(),
             admin_port: 15896,
             admin_token: String::new(),
+            admin_username: "admin".into(),
             redirect_cache_ttl: 900,
             file_id_ttl: 0,
             relist_guard_seconds: 30,
@@ -176,6 +178,8 @@ pub struct EmbyServer {
     pub local_filepath: String,
     pub direct_path: String,
     pub library_roots: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub portal_admins: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_115: Option<BTreeMap<String, User115>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,6 +198,7 @@ impl Default for EmbyServer {
             local_filepath: String::new(),
             direct_path: String::new(),
             library_roots: String::new(),
+            portal_admins: Vec::new(),
             user_115: None,
             user_115_by_name: None,
         }
@@ -276,6 +281,9 @@ impl Config {
 
     pub fn check(&self) -> Result<(), String> {
         self.p115.rapid_upload_scope()?;
+        if normalize_username(&self.server.admin_username).is_none() {
+            return Err("本地管理员用户名无效".into());
+        }
         if self.emby_servers.is_empty() {
             return Err("至少需要一台 Emby/Pley 服务器".into());
         }
@@ -288,6 +296,12 @@ impl Config {
             }
             if item.uses_user_115() && self.server.admin_token.trim().is_empty() {
                 return Err("配置用户 115 账号前，请设置管理令牌 server.admin_token".into());
+            }
+            let mut admins = HashSet::new();
+            for name in &item.portal_admins {
+                if normalize_username(name).is_none() || !admins.insert(name.trim()) {
+                    return Err(format!("{}: 面板管理员用户名无效或重复", item.name));
+                }
             }
             let mut ids = HashSet::new();
             for (id, account) in item.user_115.iter().flatten() {
