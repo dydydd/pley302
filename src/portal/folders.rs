@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -13,11 +13,14 @@ use crate::admin::Runtime;
 use crate::portal_store::Personal115;
 
 const QR_AGE: Duration = Duration::from_secs(180);
+const DEFAULT_QR_PLATFORM: &str = "web";
 const FOLDER_AGE: Duration = Duration::from_secs(10 * 60);
 
 pub(super) struct Qr {
     uid: String,
     sign: String,
+    platform: &'static str,
+    attempt: Option<String>,
     started: Instant,
     polled: Instant,
     client: driver115::Client,
@@ -37,6 +40,7 @@ struct Folder {
 pub(super) struct FolderPicker {
     client: driver115::Client,
     previous: Option<Personal115>,
+    scan_attempt: Option<String>,
     opened: Instant,
     path: Vec<Folder>,
     children: Vec<Folder>,
@@ -62,6 +66,7 @@ impl FolderPicker {
         Self {
             client,
             previous,
+            scan_attempt: None,
             opened: Instant::now(),
             path: vec![Folder {
                 id: "0".into(),
@@ -161,11 +166,29 @@ async fn unbind(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiR
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct StartQr {
+    platform: Option<String>,
+}
+
+impl StartQr {
+    fn platform(&self) -> ApiResult<&'static str> {
+        let platform = self.platform.as_deref().unwrap_or(DEFAULT_QR_PLATFORM);
+        driver115::driver::qr_clients()
+            .iter()
+            .copied()
+            .find(|&client| client == platform)
+            .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "请选择支持的 115 登录端"))
+    }
+}
+
 async fn start_qr(
     State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
+    Query(input): Query<StartQr>,
 ) -> ApiResult<Json<Value>> {
     let user = require_session(&runtime, &headers)?;
+    let platform = input.platform()?;
     let mut session = lock_binding(&user)?;
     if matches!(session.as_ref(), Some(Binding::Scan(qr)) if qr.started.elapsed() < Duration::from_secs(3))
     {
@@ -180,7 +203,7 @@ async fn start_qr(
     };
     let reply = tokio::time::timeout(
         Duration::from_secs(20),
-        driver115::driver::qr_start_with(&client, "web"),
+        driver115::driver::qr_start_with(&client, platform),
     )
     .await
     .map_err(|_| unavailable())?
@@ -195,27 +218,41 @@ async fn start_qr(
     if !image.starts_with("iVBORw0KGgo") || image.len() > 512 * 1024 {
         return Err(unavailable());
     }
+    // A page opened before the platform selector still uses the original web flow.
+    let attempt = input.platform.is_some().then(random_key).transpose()?;
     *session = Some(Binding::Scan(Qr {
         uid: field("uid")?.into(),
         sign: field("sign")?.into(),
+        platform,
+        attempt: attempt.clone(),
         client,
         started: Instant::now(),
         polled: Instant::now(),
     }));
     Ok(Json(
-        json!({"image": image, "expires_in": QR_AGE.as_secs()}),
+        json!({"image": image, "expires_in": QR_AGE.as_secs(), "platform": platform, "attempt": attempt}),
     ))
+}
+
+#[derive(Deserialize)]
+struct PollQr {
+    attempt: Option<String>,
 }
 
 async fn poll_qr(
     State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
+    Query(input): Query<PollQr>,
 ) -> ApiResult<Json<Value>> {
     let user = require_session(&runtime, &headers)?;
     let mut session = lock_binding(&user)?;
     let qr = match session.as_mut() {
-        Some(Binding::Scan(qr)) => qr,
-        Some(Binding::Choose(picker)) if picker.opened.elapsed() < FOLDER_AGE => {
+        Some(Binding::Scan(qr)) if qr.attempt == input.attempt => qr,
+        Some(Binding::Choose(picker))
+            if picker.previous.is_none()
+                && picker.scan_attempt == input.attempt
+                && picker.opened.elapsed() < FOLDER_AGE =>
+        {
             return Ok(Json(json!({"status":"choose_folder"})));
         }
         _ => return Ok(Json(json!({"status":"expired"}))),
@@ -232,7 +269,7 @@ async fn poll_qr(
         let unavailable = || fail(StatusCode::BAD_GATEWAY, "暂时无法验证 115 二维码");
         let reply = tokio::time::timeout(
             Duration::from_secs(16),
-            driver115::driver::qr_poll_with(&qr.client, &qr.uid, &qr.sign, "web"),
+            driver115::driver::qr_poll_with(&qr.client, &qr.uid, &qr.sign, qr.platform),
         )
         .await
         .map_err(|_| unavailable())?
@@ -248,9 +285,9 @@ async fn poll_qr(
     let Some(Binding::Scan(qr)) = session.take() else {
         unreachable!()
     };
-    *session = Some(Binding::Choose(Box::new(FolderPicker::new(
-        qr.client, None,
-    ))));
+    let mut picker = FolderPicker::new(qr.client, None);
+    picker.scan_attempt = qr.attempt;
+    *session = Some(Binding::Choose(Box::new(picker)));
     Ok(Json(json!({"status":"choose_folder"})))
 }
 

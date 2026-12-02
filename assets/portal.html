@@ -101,7 +101,33 @@
       <div class="card">
         <header><h2>115 播放账号</h2><span class="spacer"></span><span class="pill" id="account-pill"></span></header>
         <div class="body">
-          <p class="section-note" id="account-status">用 115 App 扫码，将自己的账号用于播放。</p>
+          <p class="section-note" id="account-status">选择 115 登录端，扫码绑定你的播放账号。</p>
+          <label class="field qr-platform">
+            <span>115 登录端</span>
+            <select id="qr-platform">
+              <optgroup label="网页与电脑">
+                <option value="web" selected>115 网页版</option>
+                <option value="browser">115 浏览器</option>
+                <option value="pc">PC 通用客户端</option>
+                <option value="windows">Windows</option>
+                <option value="mac">macOS</option>
+                <option value="linux">Linux</option>
+              </optgroup>
+              <optgroup label="手机与平板">
+                <option value="android">Android</option>
+                <option value="qandroid">Android 平板</option>
+                <option value="ios">iPhone</option>
+                <option value="ipad">iPad</option>
+                <option value="harmony">鸿蒙</option>
+              </optgroup>
+              <optgroup label="小程序与电视">
+                <option value="wechatmini">微信小程序</option>
+                <option value="alipaymini">支付宝小程序</option>
+                <option value="douyinmini">抖音小程序</option>
+                <option value="tv">电视端</option>
+              </optgroup>
+            </select>
+          </label>
           <div class="inline-actions account-actions">
             <button class="btn primary" id="qr-start" type="button">扫码绑定</button>
             <button class="btn" id="folder-open" type="button" hidden>更换目录</button>

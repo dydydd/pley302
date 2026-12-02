@@ -49,7 +49,7 @@ function renderAccount(profile) {
   el('portal-user').textContent = profile.username + ' · ' + profile.server;
   el('account-pill').textContent = account ? '已绑定' : '未绑定';
   el('account-pill').className = account ? 'pill on' : 'pill';
-  el('account-status').textContent = account ? '播放目录 · ' + account.folder : '用 115 App 扫码绑定你的播放账号。';
+  el('account-status').textContent = account ? '播放目录 · ' + account.folder : '选择 115 登录端，扫码绑定你的播放账号。';
   el('qr-start').textContent = account ? '重新扫码' : '扫码绑定';
   el('folder-open').hidden = !account;
   el('unbind').hidden = !account;
@@ -189,24 +189,39 @@ function cancelBinding() {
 el('qr-cancel').onclick = cancelBinding;
 el('folder-cancel').onclick = cancelBinding;
 
+el('qr-platform').onchange = () => {
+  if (!el('qr-box').hidden) {
+    stopQr();
+    el('qr-status').textContent = '已切换登录端，请重新获取二维码。';
+  }
+};
+
 el('qr-start').onclick = async () => {
   stopQr();
   const generation = qrGeneration;
+  const select = el('qr-platform');
+  const platform = select.value;
+  const label = select.selectedOptions[0].textContent;
+  select.disabled = true;
   el('qr-start').disabled = true;
   el('qr-status').textContent = '正在获取二维码…';
   try {
-    const reply = await api('/115/qr', { method: 'POST' });
+    const reply = await api('/115/qr?' + new URLSearchParams({ platform }), { method: 'POST' });
     if (generation !== qrGeneration) return;
     el('qr-image').src = 'data:image/png;base64,' + reply.image;
-    el('qr-status').textContent = '请在 115 App 中扫码并确认。';
+    el('qr-image').alt = label + '登录二维码';
+    el('qr-status').textContent = '请用 115 App 的「扫一扫」扫描二维码，并确认「' + label + '」登录。';
     el('qr-box').hidden = false;
     const deadline = Date.now() + reply.expires_in * 1000;
-    qrTimer = setTimeout(() => pollQr(generation, deadline), 2300);
+    qrTimer = setTimeout(() => pollQr(generation, deadline, reply.attempt), 2300);
   } catch (error) { if (generation === qrGeneration) el('qr-status').textContent = error.message; }
-  finally { el('qr-start').disabled = false; }
+  finally {
+    select.disabled = false;
+    el('qr-start').disabled = false;
+  }
 };
 
-async function pollQr(generation, deadline) {
+async function pollQr(generation, deadline, attempt) {
   if (generation !== qrGeneration) return;
   if (Date.now() >= deadline) {
     stopQr();
@@ -214,19 +229,19 @@ async function pollQr(generation, deadline) {
     return;
   }
   try {
-    const reply = await api('/115/qr/poll', { method: 'POST' });
+    const reply = await api('/115/qr/poll?' + new URLSearchParams({ attempt }), { method: 'POST' });
     if (generation !== qrGeneration) return;
     if (reply.status === 'choose_folder') {
       el('qr-box').hidden = true;
       el('qr-image').removeAttribute('src');
       return showFolders();
     }
-    if (reply.status === 'expired') return pollQr(generation, 0);
-    qrTimer = setTimeout(() => pollQr(generation, deadline), 2300);
+    if (reply.status === 'expired') return pollQr(generation, 0, attempt);
+    qrTimer = setTimeout(() => pollQr(generation, deadline, attempt), 2300);
   } catch (error) {
     if (generation !== qrGeneration) return;
     el('qr-status').textContent = error.message;
-    if ([409, 429, 502].includes(error.status)) qrTimer = setTimeout(() => pollQr(generation, deadline), 3000);
+    if ([409, 429, 502].includes(error.status)) qrTimer = setTimeout(() => pollQr(generation, deadline, attempt), 3000);
     else stopQr();
   }
 }
