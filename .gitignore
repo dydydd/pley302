@@ -2,3 +2,5 @@ target
 *.log
 file_ids.json
 /data
+/frontend/node_modules/
+/.finesse/

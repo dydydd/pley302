@@ -119,6 +119,14 @@ systemd 单元见 `deploy/pley302.service`。
 
 ## 用户面板与管理控制台
 
+React 源码位于 `frontend/src/`，Rust 构建直接嵌入仓库中的 `assets/app.js` 和样式，无需安装 Node.js。
+修改 React 源码后，使用 Node.js 24 和 pnpm 11 执行以下命令，并提交重新生成的 `assets/app.js`。
+
+```bash
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend run build
+```
+
 - 管理端口上的 `/` 和 `/portal` 使用同一个登录表单。媒体用户选择已启用的 Emby、Jellyfin 或 Pley 服务器，用自己的用户名和密码登录。本地管理员选择「本地账号」，填写 `server.admin_username`（默认 `admin`），密码为 `server.admin_token`。
 - 管理员在「服务器 → 编辑」的「面板管理员用户名」里按行授权媒体账号，也可以配置 `emby_servers[].portal_admins`。用户名需与该服务器上的账号大小写一致。管理权限按服务器配置，授权后进入 `/admin` 并可切换回用户面板。
 - 用户在「115 账号」里选择登录端，支持网页、手机和平板、桌面客户端、小程序和电视端，默认使用 115 网页版。用 115 App 扫码确认后，可以按名称浏览并选择自己的网盘目录。已绑定的用户可以直接更换目录。Cookie 只保存在服务端，播放时优先使用扫码绑定的账号，公共小号配置继续服务其他用户。主号仍提供秒传片源。

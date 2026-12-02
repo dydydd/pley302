@@ -1,0 +1,267 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  Clock3, Film, Link2, ListVideo, Pause, Play, RefreshCw, Search, Terminal, Users,
+} from 'lucide-react';
+import { adminApi, returnToPortal } from './admin-api.js';
+import {
+  Badge, Button, Confirm, Empty, Feedback, Field, Metric, Modal, PageHeading, Pagination, Panel,
+  REQUEST_STATES, RequestBadge, ResourceState, Table, duration, useResource,
+} from './shared.jsx';
+import { WatchTable } from './portal.jsx';
+
+export function WatchStatistics() {
+  const resource = useResource(adminApi, '/api/v1/watch');
+  return <>
+    <PageHeading title="观影统计" description="查看全站的观看时长、播放次数和最近播放记录。"
+      actions={<Button icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
+    <ResourceState resource={resource} loading="正在读取观影记录…">{(data) => <>
+      <div className="metric-row">
+        <Metric label="累计观看" value={duration(data.watched)} icon={Clock3} />
+        <Metric label="播放次数" value={data.sessions} icon={Play} />
+        <Metric label="观影用户" value={data.viewers} icon={Users} />
+      </div>
+      <Panel title="全站最近播放"><WatchTable recent={data.recent} admin /></Panel>
+    </>}</ResourceState>
+  </>;
+}
+
+export function Requests() {
+  const [status, setStatus] = useState('');
+  const [page, setPage] = useState(1);
+  const [editing, setEditing] = useState(null);
+  const [message, setMessage] = useState('');
+  const resource = useResource(adminApi, '/api/v1/requests?' + new URLSearchParams({ status, page }));
+  const data = resource.data;
+  const pages = Math.max(1, Math.ceil((data?.total ?? 0) / 30));
+
+  useEffect(() => {
+    if (data && data.page > pages) setPage(pages);
+  }, [data, pages]);
+
+  return <>
+    <PageHeading title="求片管理" description="审核用户提交的电影和剧集求片，更新状态与处理说明。"
+      actions={<Button icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
+    <Feedback tone="success">{message}</Feedback>
+    <Panel title="求片列表" actions={<select className="auto-width" aria-label="筛选求片状态" value={status}
+      onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
+      <option value="">全部状态</option>
+      {Object.entries(REQUEST_STATES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+    </select>}>
+      <ResourceState resource={resource} loading="正在读取求片…">{({ items }) => items.length
+        ? <ul className="admin-request-list">{items.map((item) => <li key={item.id}>
+          <span className="list-icon"><Film size={18} aria-hidden="true" /></span>
+          <div className="request-title"><strong>{item.title}</strong><small>{item.kind === 'tv' ? '电视剧' : '电影'} · {item.username}</small>
+            {item.note && <p>{item.note}</p>}</div>
+          <time className="muted">{new Date(item.created_at).toLocaleString()}</time>
+          <RequestBadge status={item.status} />
+          <Button onClick={() => { setMessage(''); setEditing(item); }} aria-label={'处理 ' + item.title}>处理</Button>
+        </li>)}</ul> : <Empty icon={ListVideo}>这个分类暂无求片。</Empty>}</ResourceState>
+    </Panel>
+    {data && <Pagination page={data.page} pages={pages} onChange={setPage} disabled={resource.loading} />}
+    {editing && <RequestEditor item={editing} onClose={() => setEditing(null)} onSaved={() => {
+      setEditing(null);
+      setMessage('已更新求片进度。');
+      resource.refresh();
+    }} />}
+  </>;
+}
+
+function RequestEditor({ item, onClose, onSaved }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  async function submit(event) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    setSaving(true);
+    setError('');
+    try {
+      await adminApi('/api/v1/requests/' + item.id, { method: 'PATCH', body: {
+        status: form.get('status'), note: form.get('note'), updated_at: item.updated_at,
+      } });
+      onSaved();
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <Modal title="处理求片" onClose={onClose} busy={saving} compact>
+    <form onSubmit={submit}>
+      <div className="modal-body form-stack">
+        <div><strong>{item.title}</strong><p className="muted">{item.username} · {new Date(item.created_at).toLocaleString()}</p></div>
+        <Field label="处理状态"><select name="status" data-initial-focus defaultValue={item.status} disabled={saving}>
+          {Object.entries(REQUEST_STATES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select></Field>
+        <Field label="处理说明" hint="说明会显示在用户的求片进度中。">
+          <textarea name="note" defaultValue={item.note} maxLength={500} rows={4} disabled={saving} />
+        </Field>
+        <Feedback>{error}</Feedback>
+      </div>
+      <footer><Button onClick={onClose} disabled={saving}>取消</Button>
+        <Button type="submit" variant="primary" disabled={saving}>{saving ? '正在保存…' : '保存'}</Button></footer>
+    </form>
+  </Modal>;
+}
+
+export function cacheEntries(data) {
+  return Object.entries(data?.cache ?? {});
+}
+
+export function redirectHost(url) {
+  return (url ?? '').split('/')[2] ?? '';
+}
+
+export function shortPath(url) {
+  const path = String(url ?? '').split(/[?#]/)[0];
+  const parts = path.split('/').filter(Boolean);
+  const prefix = parts[0]?.toLowerCase();
+  const media = parts.length >= 2 && ['videos', 'audio', 'items'].includes(prefix);
+  const value = media ? parts[1] : parts.length <= 2 ? path : '…/' + parts.slice(-2).join('/');
+  let text = value;
+  try { text = decodeURIComponent(value); } catch { /* Preserve malformed path escapes. */ }
+  return media ? prefix + ' · ' + text : text;
+}
+
+const cacheActions = {
+  clear_index: ['重建索引', '清空目录与文件索引？下次播放时会重新读取目录。', '索引已清空。'],
+  clear_all_url_cache: ['清空直链', '清空所有直链缓存？', '直链缓存已清空。'],
+  clear_url_cache: ['清除直链', '清除这条直链缓存？', '已清除该条缓存。'],
+};
+
+export function Cache({ resource }) {
+  const [filter, setFilter] = useState('');
+  const [action, setAction] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+  const term = filter.trim().toLowerCase();
+  const entries = cacheEntries(resource.data).filter(([, entry]) =>
+    !term || (entry.original_url ?? '').toLowerCase().includes(term) || (entry.user_agent ?? '').toLowerCase().includes(term));
+
+  function choose(type, key) {
+    setAction({ type, key });
+    setError('');
+    setMessage('');
+  }
+
+  async function clearCache() {
+    setBusy(true);
+    setError('');
+    try {
+      await adminApi('/api/v1/reverse/cache/' + action.type, { method: 'POST', body: action.key ? { key: action.key } : {} });
+      setMessage(cacheActions[action.type][2]);
+      setAction(null);
+      resource.refresh();
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <>
+    <PageHeading title="直链缓存" description="查看播放器使用的暂存直链、剩余有效期和索引操作。"
+      actions={<><Button icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>
+        <Button onClick={() => choose('clear_index')}>重建索引</Button>
+        <Button variant="danger" onClick={() => choose('clear_all_url_cache')}>清空直链</Button></>} />
+    <Feedback tone="success">{message}</Feedback>
+    <Panel title="缓存列表" actions={<label className="search-field"><Search size={17} aria-hidden="true" />
+      <input type="search" aria-label="按文件或播放器过滤" placeholder="按文件或播放器过滤" value={filter}
+        onChange={(event) => setFilter(event.target.value)} />
+    </label>}>
+      <ResourceState resource={resource} loading="正在读取直链缓存…">{(data) => entries.length ? <Table
+        columns={['文件', '播放器', '目标', '剩余', '操作']} label="直链缓存列表">
+        {entries.map(([key, entry]) => <tr key={key}>
+          <td><code>{entry.original_url}</code></td>
+          <td>{entry.user_agent || '—'}<small>{entry.device_id?.slice(0, 8)}</small></td>
+          <td><code>{redirectHost(entry.redirect_url) || '—'}</code></td>
+          <td className="tabular">{duration(Math.max(0, Math.ceil((data.cache_expire ?? 900) - (Date.now() / 1000 - entry.timestamp))))}</td>
+          <td><Button variant="ghost" onClick={() => choose('clear_url_cache', key)}>清除</Button></td>
+        </tr>)}
+      </Table> : <Empty icon={Link2}>{term ? '没有匹配的缓存条目。' : '暂无缓存。'}</Empty>}</ResourceState>
+    </Panel>
+    {action && <Confirm title={cacheActions[action.type][0]} action={cacheActions[action.type][0]} busy={busy}
+      onClose={() => setAction(null)} onConfirm={clearCache}
+      message={<><p>{cacheActions[action.type][1]}</p><Feedback>{error}</Feedback></>} />}
+  </>;
+}
+
+export function Logs({ active }) {
+  const [paused, setPaused] = useState(false);
+  const [state, setState] = useState('连接中');
+  const [entries, setEntries] = useState([]);
+  const list = useRef(null);
+  const follow = useRef(true);
+
+  useLayoutEffect(() => {
+    if (follow.current && list.current) list.current.scrollTop = list.current.scrollHeight;
+  }, [active, entries]);
+
+  useEffect(() => {
+    if (!active || paused) return;
+    const controller = new AbortController();
+    let timer;
+    async function connect() {
+      setState('连接中');
+      try {
+        const response = await fetch('/api/v1/logs', { signal: controller.signal, cache: 'no-store' });
+        if (controller.signal.aborted) return;
+        if ([401, 403].includes(response.status)) return returnToPortal(response.status);
+        if (!response.ok || !response.body) throw new Error('连接中断');
+        setState('实时更新');
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+        let pending = '';
+        while (!controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done || controller.signal.aborted) break;
+          pending += value;
+          const events = pending.split(/\r?\n\r?\n/);
+          pending = events.pop();
+          const added = events.flatMap((event) => {
+            const line = event.split(/\r?\n/).find((value) => value.startsWith('data:'));
+            if (!line) return [];
+            try {
+              const entry = JSON.parse(line.slice(5));
+              return [[JSON.stringify(entry), entry]];
+            } catch {
+              return [];
+            }
+          });
+          if (added.length) setEntries((previous) => [...new Map([...previous, ...added])].slice(-300));
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+      }
+      if (!controller.signal.aborted) {
+        setState('正在重连');
+        timer = setTimeout(connect, 2500);
+      }
+    }
+    connect();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [active, paused]);
+
+  if (!active) return null;
+  return <>
+    <PageHeading title="实时日志" description="查看服务输出，可暂停更新以检查当前日志。"
+      actions={<Button icon={paused ? Play : Pause} onClick={() => setPaused(!paused)}>{paused ? '继续' : '暂停'}</Button>} />
+    <Panel title="服务日志" actions={<span role="status"><Badge tone={state === '实时更新' && !paused ? 'success' : 'neutral'}>
+      {paused ? '已暂停' : state}</Badge></span>}>
+      <div className="log-body" ref={list} role="region" aria-label="服务日志" tabIndex={0} onScroll={(event) => {
+        const node = event.currentTarget;
+        follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 45;
+      }}>
+        {entries.length ? entries.map(([key, entry]) => <div className="log-line" key={key}>
+          <time>{new Date(entry.time).toLocaleTimeString()}</time>
+          <span className="log-level" data-level={entry.level}>{entry.level}</span>
+          <span title={entry.target}>{entry.message}</span>
+        </div>) : <Empty icon={Terminal}>等待日志事件…</Empty>}
+      </div>
+    </Panel>
+  </>;
+}

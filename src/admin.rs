@@ -689,11 +689,14 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
         .route("/api/v1/watch", get(watch_stats))
         .route("/api/v1/logs", get(crate::logs::stream))
         .route(
-            "/assets/admin.js",
+            "/assets/app.js",
             get(|| async {
                 (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../assets/admin.js"),
+                    [
+                        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    include_str!("../assets/app.js"),
                 )
             }),
         )
@@ -701,17 +704,11 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
             "/assets/console.css",
             get(|| async {
                 (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    [
+                        (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
                     include_str!("../assets/console.css"),
-                )
-            }),
-        )
-        .route(
-            "/assets/portal.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../assets/portal.js"),
                 )
             }),
         )
