@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -20,6 +20,7 @@ use crate::config::{
 };
 use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
+use crate::portal;
 use crate::proxy::{self, Proxy};
 use crate::rapid115::Rapid115;
 use crate::v115::V115;
@@ -37,8 +38,10 @@ pub struct Runtime {
     pub config_path: PathBuf,
     pub config: RwLock<Config>,
     listeners: Mutex<HashMap<u16, Listener>>,
+    library: RwLock<Arc<Library>>,
     settings_update: tokio::sync::Mutex<()>,
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
+    pub(crate) sessions: portal::Sessions,
     started: Instant,
 }
 
@@ -50,18 +53,25 @@ pub struct Saved {
 }
 
 impl Runtime {
-    pub fn new(config_path: PathBuf, config: Config) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(config_path: PathBuf, config: Config) -> Result<Arc<Self>, String> {
+        let library = Self::build_library(&config)?;
+        Ok(Arc::new(Self {
             config_path,
             config: RwLock::new(config),
             listeners: Mutex::new(HashMap::new()),
+            library: RwLock::new(library),
             settings_update: tokio::sync::Mutex::new(()),
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(60))
                 .build()
                 .unwrap_or_default(),
             started: Instant::now(),
-        })
+            sessions: portal::Sessions::default(),
+        }))
+    }
+
+    pub(crate) fn library(&self) -> Arc<Library> {
+        self.library.read().expect("library handle").clone()
     }
 
     pub fn config(&self) -> Config {
@@ -88,23 +98,14 @@ impl Runtime {
         ports
     }
 
-    fn build_library(config: &Config) -> Arc<Library> {
+    fn build_library(config: &Config) -> Result<Arc<Library>, String> {
         let shared = &config.server;
         let library_path = if shared.file_id_cache_file.is_empty() {
             PathBuf::from("library.sqlite3")
         } else {
             PathBuf::from(&shared.file_id_cache_file)
         };
-        let library = match Library::open(&library_path, shared.file_id_ttl) {
-            Ok(library) => Arc::new(library),
-            Err(err) => {
-                tracing::error!("索引库 {}: {err}", library_path.display());
-                Arc::new(Library::memory(shared.file_id_ttl).unwrap_or_else(|_| {
-                    Library::open(std::path::Path::new(":memory:"), shared.file_id_ttl)
-                        .expect("memory")
-                }))
-            }
-        };
+        let library = Arc::new(Library::open(&library_path, shared.file_id_ttl)?);
         let stats = library.stats();
         tracing::info!(
             "index: {} 目录 / {} 文件 / {} 旧记录",
@@ -112,7 +113,7 @@ impl Runtime {
             stats.files,
             stats.legacy
         );
-        library
+        Ok(library)
     }
 
     fn build_proxy(&self, config: &Config, server: &EmbyServer, v115: V115) -> Proxy {
@@ -132,7 +133,7 @@ impl Runtime {
                 shared.max_cache_entries,
             ),
             playback: Ttl::new(shared.mediasources_cache_ttl),
-            login_names: server.uses_user_115().then(|| v115.library().clone()),
+            login_names: Some(v115.library().clone()),
             v115: Arc::new(v115),
             http: self.http.clone(),
             rewrite_cors_js: shared.rewrite_cors_js,
@@ -215,10 +216,14 @@ impl Runtime {
 
     pub async fn start(self: &Arc<Self>) -> Result<(), String> {
         let config = self.config();
-        self.start_with(&config).await
+        self.start_with(&config, self.library()).await
     }
 
-    async fn start_with(self: &Arc<Self>, config: &Config) -> Result<(), String> {
+    async fn start_with(
+        self: &Arc<Self>,
+        config: &Config,
+        library: Arc<Library>,
+    ) -> Result<(), String> {
         if config.enabled().next().is_none() {
             return Ok(());
         }
@@ -231,7 +236,6 @@ impl Runtime {
                 scope,
             ))
         });
-        let library = Self::build_library(config);
         for server in config.enabled() {
             let accounts_by_id = server.user_115.iter().flatten().map(|(key, account)| {
                 (normalize_user_id(key).map(|id| format!("id:{id}")), account)
@@ -264,7 +268,8 @@ impl Runtime {
                 shared.url_share_limit,
                 shared.relist_guard_seconds,
             )
-            .with_rapid_accounts(rapid.clone(), server.uses_user_115().then_some(users));
+            .with_rapid_accounts(rapid.clone(), server.uses_user_115().then_some(users))
+            .with_personal_accounts(server.host.trim_end_matches('/'));
             self.start_port(config, server, v115).await?;
         }
         Ok(())
@@ -274,20 +279,29 @@ impl Runtime {
         new_config.check()?;
         let before = self.ports();
         let previous = self.config();
+        let previous_library = self.library();
+        let library = if new_config.server.file_id_cache_file == previous.server.file_id_cache_file
+            && new_config.server.file_id_ttl == previous.server.file_id_ttl
+        {
+            previous_library.clone()
+        } else {
+            Self::build_library(&new_config)?
+        };
         self.stop_all().await;
         if let Err(err) = self
-            .start_with(&new_config)
+            .start_with(&new_config, library.clone())
             .await
             .and_then(|()| new_config.save(&self.config_path))
         {
             tracing::error!("could not apply the new configuration: {err}");
             self.stop_all().await;
-            if let Err(rollback) = self.start_with(&previous).await {
+            if let Err(rollback) = self.start_with(&previous, previous_library).await {
                 tracing::error!("could not restore the previous configuration: {rollback}");
             }
             return Err(err);
         }
         if let Ok(mut guard) = self.config.write() {
+            *self.library.write().expect("library handle") = library;
             *guard = new_config.clone();
         }
         let after = self.ports();
@@ -618,6 +632,25 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
 pub fn app(runtime: Arc<Runtime>) -> Router {
     Router::new()
         .route("/", get(panel))
+        .merge(portal::routes())
+        .route(
+            "/assets/console.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../assets/console.css"),
+                )
+            }),
+        )
+        .route(
+            "/assets/portal.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../assets/portal.js"),
+                )
+            }),
+        )
         .route("/api/v1/system/app_version", get(version))
         .route("/api/v1/health", get(health))
         .route("/api/v1/settings", get(get_settings).post(put_settings))

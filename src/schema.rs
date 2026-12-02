@@ -50,3 +50,31 @@ diesel::table! {
         username -> Text,
     }
 }
+
+diesel::table! {
+    personal_115 (server, user_id) {
+        server -> Text,
+        user_id -> Text,
+        cookie -> Text,
+        cid -> Text,
+    }
+}
+
+diesel::table! {
+    viewings (key) {
+        key -> Text,
+        server -> Text,
+        user_id -> Text,
+        username -> Text,
+        item_id -> Text,
+        title -> Text,
+        series -> Text,
+        kind -> Text,
+        started_at -> BigInt,
+        last_at -> BigInt,
+        watched -> Integer,
+        position_ticks -> BigInt,
+        paused -> Bool,
+        stopped -> Bool,
+    }
+}

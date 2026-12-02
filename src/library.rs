@@ -67,6 +67,19 @@ impl Library {
         if let Some(directory) = path.parent() {
             let _ = std::fs::create_dir_all(directory);
         }
+        #[cfg(unix)]
+        if path != Path::new(":memory:") {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .map_err(|err| err.to_string())?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| err.to_string())?;
+        }
         let conn = SqliteConnection::establish(&path.to_string_lossy())
             .map_err(|err| format!("{}: {err}", path.display()))?;
         let library = Self {

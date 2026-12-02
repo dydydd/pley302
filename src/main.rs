@@ -36,7 +36,13 @@ async fn main() {
     let host = config.server.host.clone();
     let admin_port = config.server.admin_port;
 
-    let runtime: Arc<admin::Runtime> = admin::Runtime::new(path.clone(), config);
+    let runtime: Arc<admin::Runtime> = match admin::Runtime::new(path, config) {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("数据库启动失败: {err}");
+            std::process::exit(1);
+        }
+    };
     if let Err(err) = runtime.start().await {
         eprintln!("启动失败: {err}");
         std::process::exit(1);

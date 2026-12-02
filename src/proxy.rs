@@ -281,6 +281,9 @@ async fn playback_info(
     }
 
     if proxy.prefetch
+        && !proxy.login_names.as_ref().is_some_and(|library| {
+            library.has_personal_accounts(proxy.server.host.trim_end_matches('/'))
+        })
         && let Some(source) = pick_source(&answer, "")
     {
         let path = media_source_path(&source);
@@ -327,7 +330,12 @@ async fn play(
     let wanted = query.get("MediaSourceId").cloned().unwrap_or_default();
     let token = api_key_from(query, headers);
     let pley_login = token.starts_with(PLEY_COMPAT_TOKEN_PREFIX);
-    let user = if !proxy.server.uses_user_115() {
+    let private = proxy.server.uses_user_115();
+    let has_personal = !token.is_empty()
+        && proxy.login_names.as_ref().is_some_and(|library| {
+            library.has_personal_accounts(proxy.server.host.trim_end_matches('/'))
+        });
+    let user = if !private && !has_personal {
         None
     } else {
         match emby::current_user(&proxy.http, &proxy.server.host, &token).await {
@@ -424,6 +432,10 @@ async fn play(
     }
     let target = proxy.resolve(&path);
     let account_key = user.as_ref().and_then(|user| {
+        let personal = format!("personal:{}", user.id);
+        if proxy.v115.has_user_account(&personal) {
+            return Some(personal);
+        }
         user.username
             .as_ref()
             .map(|name| format!("name:{name}"))
@@ -434,7 +446,7 @@ async fn play(
             })
     });
     if let Some(user) = &user {
-        if target.needs_115() && account_key.is_none() {
+        if private && target.needs_115() && account_key.is_none() {
             let message = if pley_login && user.username.is_none() {
                 "请通过当前代理重新登录 Pley 一次，以验证登录用户名"
             } else {
@@ -448,7 +460,11 @@ async fn play(
         }
         cache_key.push(':');
         cache_key.push_str(&target.value);
-        if let Some(url) = proxy.redirects.reuse(&cache_key, &agent, &device) {
+        if !account_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("personal:"))
+            && let Some(url) = proxy.redirects.reuse(&cache_key, &agent, &device)
+        {
             crate::metrics::add(&crate::metrics::URL_HITS);
             return redirect_response(&url);
         }
@@ -653,6 +669,7 @@ async fn passthrough(
     body: Option<&[u8]>,
     force_buffer: bool,
 ) -> Response {
+    let observed_at = crate::watch::now_ms();
     let mut target = format!("{}{}", proxy.server.host.trim_end_matches('/'), uri.path());
     if let Some(query) = uri.query() {
         target.push('?');
@@ -676,6 +693,27 @@ async fn passthrough(
         Ok(response) => response,
         Err(err) => return error(StatusCode::BAD_GATEWAY, &format!("upstream: {err}")),
     };
+    if let Some(library) = &proxy.login_names
+        && *method == Method::POST
+        && upstream.status().is_success()
+        && let Some(report) = crate::watch::Report::parse(uri.path())
+        && let Some(payload) = body.and_then(|body| serde_json::from_slice::<Value>(body).ok())
+    {
+        let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .into_owned()
+            .collect();
+        let token = api_key_from(&query, headers);
+        let device = device_id_from(&query, headers);
+        crate::watch::record(
+            &proxy.http,
+            library,
+            proxy.server.host.trim_end_matches('/'),
+            &token,
+            &device,
+            (report, payload, observed_at),
+        )
+        .await;
+    }
     if let Some(library) = &proxy.login_names
         && *method == Method::POST
         && SIGN_IN.is_match(uri.path())

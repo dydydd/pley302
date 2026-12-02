@@ -11,9 +11,11 @@ use std::sync::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cache::Redirects;
+use crate::config::P115;
 use crate::library::{FileId, Library, Node, ROOT};
 use crate::mapping::{Kind, Target};
 use crate::metrics;
+use crate::portal_store::Personal115;
 use crate::rapid115::Rapid115;
 
 pub struct V115 {
@@ -23,6 +25,8 @@ pub struct V115 {
     urls: Redirects,
     rapid: Option<Arc<Rapid115>>,
     rapid_users: Option<HashMap<String, Arc<Rapid115>>>,
+    personal_server: String,
+    personal: Mutex<HashMap<String, (Personal115, Arc<Rapid115>)>>,
     /// One gate per folder, so concurrent misses list it once.
     gates: Mutex<std::collections::HashMap<i64, Arc<AsyncMutex<()>>>>,
     /// How long a folder that came back without the file is left alone.
@@ -45,6 +49,8 @@ impl V115 {
             urls: Redirects::new(reuse_secs, share_limit, 4096),
             rapid: None,
             rapid_users: None,
+            personal_server: String::new(),
+            personal: Mutex::new(HashMap::new()),
             gates: Mutex::new(std::collections::HashMap::new()),
             guard,
         }
@@ -60,10 +66,49 @@ impl V115 {
         self
     }
 
+    pub(crate) fn with_personal_accounts(mut self, server: &str) -> Self {
+        self.personal_server = server.to_string();
+        self
+    }
+
     pub(crate) fn has_user_account(&self, user_id: &str) -> bool {
+        if let Some(id) = user_id.strip_prefix("personal:") {
+            return self
+                .library
+                .personal_account(&self.personal_server, id)
+                .ok()
+                .flatten()
+                .is_some();
+        }
         self.rapid_users
             .as_ref()
             .is_some_and(|users| users.contains_key(user_id))
+    }
+
+    fn personal_resolver(&self, id: &str) -> Result<(Arc<Rapid115>, String), String> {
+        use sha1::{Digest, Sha1};
+        let profile = self
+            .library
+            .personal_account(&self.personal_server, id)?
+            .ok_or("115 账号绑定已取消，请重新播放")?;
+        let p115 = P115 {
+            cookie: driver::cookie(&self.client)?,
+            ..P115::default()
+        };
+        let scope = p115.copy_scope(&profile.cookie, &profile.cid)?;
+        let key = format!("personal:{id}:{scope}:{:x}", Sha1::digest(&profile.cookie));
+        let mut cache = self.personal.lock().map_err(|_| "115 用户账号缓存不可用")?;
+        if let Some((cached, rapid)) = cache.get(id)
+            && cached == &profile
+        {
+            return Ok((rapid.clone(), key));
+        }
+        let rapid = Arc::new(Rapid115::new(&profile.cookie, &profile.cid, scope));
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(id.into(), (profile, rapid.clone()));
+        Ok((rapid, key))
     }
 
     pub fn library(&self) -> &Arc<Library> {
@@ -113,14 +158,23 @@ impl V115 {
         fresh: bool,
         user_id: Option<&str>,
     ) -> Result<String, String> {
-        let rapid = if let Some(users) = self.rapid_users.as_ref().filter(|_| target.needs_115()) {
+        let mut account = user_id.unwrap_or_default().to_string();
+        let rapid = if let Some(id) = user_id
+            .and_then(|key| key.strip_prefix("personal:"))
+            .filter(|_| target.needs_115())
+        {
+            let (rapid, versioned) = self.personal_resolver(id)?;
+            account = versioned;
+            Some(rapid)
+        } else if let Some(users) = self.rapid_users.as_ref().filter(|_| target.needs_115()) {
             Some(
                 user_id
                     .and_then(|id| users.get(id))
-                    .ok_or("此用户没有配置自己的 115 Cookie")?,
+                    .ok_or("此用户没有配置自己的 115 Cookie")?
+                    .clone(),
             )
         } else {
-            self.rapid.as_ref().filter(|_| target.needs_115())
+            self.rapid.clone().filter(|_| target.needs_115())
         };
         if let Some(rapid) = rapid {
             let ua = if user_agent.is_empty() {
@@ -128,9 +182,8 @@ impl V115 {
             } else {
                 user_agent
             };
-            let account = user_id.unwrap_or_default();
             let key = &target.value;
-            if !fresh && let Some(url) = self.urls.reuse(key, ua, account) {
+            if !fresh && let Some(url) = self.urls.reuse(key, ua, &account) {
                 return Ok(url);
             }
             let file = if target.kind == Kind::Path {
@@ -142,7 +195,7 @@ impl V115 {
                 }
             };
             let url = rapid.link(&self.client, &self.library, &file, ua).await?;
-            self.urls.put(key, ua, account, &url);
+            self.urls.put(key, ua, &account, &url);
             return Ok(url);
         }
         match target.kind {

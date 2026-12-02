@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pley302 · 用户面板</title>
+<link rel="stylesheet" href="/assets/console.css">
+<script defer src="/assets/portal.js"></script>
+</head>
+<body>
+<div class="center" id="login-view">
+  <form class="card login" id="login">
+    <header><h2>登录用户面板</h2></header>
+    <div class="body">
+      <label class="field"><span>媒体服务器</span><select id="login-server" required></select></label>
+      <label class="field"><span>登录用户名</span><input id="login-user" required autocomplete="username" maxlength="128"></label>
+      <label class="field"><span>密码</span><input id="login-pass" type="password" autocomplete="current-password"></label>
+      <div class="toolbar">
+        <a href="/">管理员入口</a><span class="spacer"></span>
+        <button class="btn primary" id="login-submit" type="submit">登录</button>
+      </div>
+      <p class="form-feedback" role="alert" id="login-error" hidden></p>
+    </div>
+  </form>
+</div>
+
+<div class="shell" id="portal-shell" hidden>
+  <aside class="side">
+    <div class="brand">
+      <div class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18"><path d="M12 2l9 5v10l-9 5-9-5V7l9-5zm0 3.3L6 8.6v6.8l6 3.3 6-3.3V8.6l-6-3.3z"/></svg></div>
+      <div><b>pley302</b><span>用户面板</span></div>
+    </div>
+    <nav class="nav" id="portal-nav" aria-label="用户面板">
+      <button data-view="watch" aria-current="page">观影记录</button>
+      <button data-view="account">115 账号</button>
+    </nav>
+    <div class="side-foot"><button class="btn ghost" id="portal-theme" type="button">切换主题</button></div>
+  </aside>
+  <main>
+    <header class="topbar">
+      <h1 id="portal-title">观影记录</h1><span class="spacer"></span>
+      <span class="chip" id="portal-user"></span>
+      <button class="btn" id="logout" type="button">退出</button>
+    </header>
+    <p class="form-feedback" role="alert" id="portal-error" hidden></p>
+
+    <section class="view active" data-page="watch">
+      <div class="workspace-stack">
+        <div class="grid cols-2" id="watch-summary" aria-live="polite"></div>
+        <div class="card">
+          <header><h2>近 7 天</h2></header>
+          <div class="body watch-chart" id="watch-chart"></div>
+        </div>
+        <div class="card">
+          <header><h2>最近播放</h2><span class="spacer"></span><button class="btn" id="watch-refresh">刷新</button></header>
+          <div class="body overflow-table" id="watch-recent" aria-live="polite"><p class="section-note">正在载入观影记录…</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" data-page="account">
+      <div class="card">
+        <header><h2>115 播放账号</h2><span class="spacer"></span><span class="pill" id="account-pill"></span></header>
+        <div class="body">
+          <p class="section-note" id="account-status">用 115 App 扫码，将自己的账号用于播放。</p>
+          <form id="qr-form" style="margin-top:16px">
+            <label class="field"><span>目标目录 ID</span><input id="qr-cid" inputmode="numeric" pattern="[0-9]+" required value="0" placeholder="0 代表根目录"></label>
+            <div class="inline-actions">
+              <button class="btn primary" id="qr-start" type="submit">获取二维码</button>
+              <button class="btn" id="qr-cancel" type="button" hidden>取消</button>
+              <button class="btn danger" id="unbind" type="button" hidden>解除绑定</button>
+            </div>
+          </form>
+          <div class="qr-box" id="qr-box" hidden><img id="qr-image" alt="115 登录二维码"></div>
+          <p id="qr-status" class="section-note" role="status"></p>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+</body>
+</html>
