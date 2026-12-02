@@ -452,6 +452,7 @@ async fn play(
                 proxy.v115.has_user_account(&key).then_some(key)
             })
     });
+    let mut directory = None;
     if let Some(user) = &user {
         if private && target.needs_115() && account_key.is_none() {
             let message = if pley_login && user.username.is_none() {
@@ -464,6 +465,28 @@ async fn play(
         if let Some(key) = &account_key {
             cache_key.push(':');
             cache_key.push_str(key);
+            if target.needs_115()
+                && !key.starts_with("personal:")
+                && let Some(library) = &proxy.login_names
+                && let Some(account) = proxy
+                    .server
+                    .assigned_115(&user.id, user.username.as_deref())
+                && let Some(scope) = proxy.server.assigned_folder_scope(account)
+            {
+                match library.assigned_folder(
+                    proxy.server.host.trim_end_matches('/'),
+                    &user.id,
+                    &scope,
+                ) {
+                    Ok(Some((cid, _))) if cid != account.target_cid.trim() => {
+                        cache_key.push(':');
+                        cache_key.push_str(&cid);
+                        directory = Some(cid);
+                    }
+                    Ok(_) => {}
+                    Err(message) => return error(StatusCode::BAD_GATEWAY, &message),
+                }
+            }
         }
         cache_key.push(':');
         cache_key.push_str(&target.value);
@@ -478,7 +501,13 @@ async fn play(
     }
     let mut url = match proxy
         .v115
-        .resolve_for_user(&target, &agent, false, account_key.as_deref())
+        .resolve_in_directory(
+            &target,
+            &agent,
+            false,
+            account_key.as_deref(),
+            directory.as_deref(),
+        )
         .await
     {
         Ok(url) => url,
@@ -491,7 +520,13 @@ async fn play(
         tracing::info!("the link for {item} did not answer; minting another");
         url = match proxy
             .v115
-            .resolve_for_user(&target, &agent, true, account_key.as_deref())
+            .resolve_in_directory(
+                &target,
+                &agent,
+                true,
+                account_key.as_deref(),
+                directory.as_deref(),
+            )
             .await
         {
             Ok(url) => url,

@@ -25,6 +25,7 @@ pub struct V115 {
     urls: Redirects,
     rapid: Option<Arc<Rapid115>>,
     rapid_users: Option<HashMap<String, Arc<Rapid115>>>,
+    assigned: Mutex<HashMap<String, Arc<Rapid115>>>,
     personal_server: String,
     personal: Mutex<HashMap<String, (Personal115, Arc<Rapid115>)>>,
     /// One gate per folder, so concurrent misses list it once.
@@ -49,6 +50,7 @@ impl V115 {
             urls: Redirects::new(reuse_secs, share_limit, 4096),
             rapid: None,
             rapid_users: None,
+            assigned: Mutex::new(HashMap::new()),
             personal_server: String::new(),
             personal: Mutex::new(HashMap::new()),
             gates: Mutex::new(std::collections::HashMap::new()),
@@ -111,6 +113,24 @@ impl V115 {
         Ok((rapid, key))
     }
 
+    fn assigned_resolver(
+        &self,
+        key: &str,
+        cid: &str,
+        default: &Rapid115,
+    ) -> Result<Arc<Rapid115>, String> {
+        let mut cache = self.assigned.lock().map_err(|_| "115 用户目录缓存不可用")?;
+        if let Some(rapid) = cache.get(key) {
+            return Ok(rapid.clone());
+        }
+        let rapid = Arc::new(default.in_directory(cid)?);
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key.to_string(), rapid.clone());
+        Ok(rapid)
+    }
+
     pub fn library(&self) -> &Arc<Library> {
         &self.library
     }
@@ -148,7 +168,8 @@ impl V115 {
         user_agent: &str,
         fresh: bool,
     ) -> Result<String, String> {
-        self.resolve_for_user(target, user_agent, fresh, None).await
+        self.resolve_for_user(target, user_agent, fresh, None, None)
+            .await
     }
 
     pub(crate) async fn resolve_for_user(
@@ -157,6 +178,7 @@ impl V115 {
         user_agent: &str,
         fresh: bool,
         user_id: Option<&str>,
+        directory: Option<&str>,
     ) -> Result<String, String> {
         let mut account = user_id.unwrap_or_default().to_string();
         let rapid = if let Some(id) = user_id
@@ -167,12 +189,14 @@ impl V115 {
             account = versioned;
             Some(rapid)
         } else if let Some(users) = self.rapid_users.as_ref().filter(|_| target.needs_115()) {
-            Some(
-                user_id
-                    .and_then(|id| users.get(id))
-                    .ok_or("此用户没有配置自己的 115 Cookie")?
-                    .clone(),
-            )
+            let key = user_id.ok_or("此用户没有配置自己的 115 Cookie")?;
+            let default = users.get(key).ok_or("此用户没有配置自己的 115 Cookie")?;
+            if let Some(cid) = directory {
+                account = format!("{key}:{cid}");
+                Some(self.assigned_resolver(&account, cid, default)?)
+            } else {
+                Some(default.clone())
+            }
         } else {
             self.rapid.clone().filter(|_| target.needs_115())
         };

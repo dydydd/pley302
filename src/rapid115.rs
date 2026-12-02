@@ -31,6 +31,15 @@ impl Rapid115 {
         }
     }
 
+    pub(crate) fn in_directory(&self, cid: &str) -> Result<Self, String> {
+        if cid.is_empty() || !cid.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("115 播放目录 ID 无效".into());
+        }
+        let (accounts, _) = self.scope.rsplit_once(':').ok_or("115 播放账号无效")?;
+        let cookie = driver::cookie(&self.destination)?;
+        Ok(Self::new(&cookie, cid, format!("{accounts}:{cid}")))
+    }
+
     pub(crate) async fn link(
         &self,
         source: &Client,

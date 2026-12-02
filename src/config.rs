@@ -227,6 +227,32 @@ impl EmbyServer {
         self.user_115.is_some() || self.user_115_by_name.is_some()
     }
 
+    pub(crate) fn assigned_115(&self, id: &str, username: Option<&str>) -> Option<&User115> {
+        let by_name = username.and_then(|name| {
+            self.user_115_by_name
+                .iter()
+                .flatten()
+                .find(|(key, _)| normalize_username(key).as_deref() == Some(name))
+        });
+        by_name
+            .or_else(|| {
+                self.user_115
+                    .iter()
+                    .flatten()
+                    .find(|(key, _)| normalize_user_id(key).as_deref() == Some(id))
+            })
+            .map(|(_, account)| account)
+    }
+
+    pub(crate) fn assigned_folder_scope(&self, account: &User115) -> Option<String> {
+        let uid = driver115::driver::user_id_from_cookie(&account.cookie)?;
+        Some(format!(
+            "{}:{uid}:{}",
+            self.proxy_port,
+            account.target_cid.trim()
+        ))
+    }
+
     pub fn local_paths(&self) -> Vec<String> {
         lines(&self.local_filepath)
             .into_iter()

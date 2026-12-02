@@ -51,6 +51,21 @@ impl Resolver for Stub115 {
         Ok(format!("{}/{}", self.url, user))
     }
 
+    async fn resolve_in_directory(
+        &self,
+        target: &Target,
+        agent: &str,
+        fresh: bool,
+        user_id: Option<&str>,
+        directory: Option<&str>,
+    ) -> Result<String, String> {
+        let url = self.resolve_for_user(target, agent, fresh, user_id).await?;
+        Ok(match directory {
+            Some(directory) => format!("{url}/{directory}"),
+            None => url,
+        })
+    }
+
     fn clear(&self) {}
 
     fn clear_index(&self) {}
@@ -204,6 +219,7 @@ async fn uses_the_authenticated_users_115_account_and_isolates_cached_redirects(
 
 #[tokio::test]
 async fn emby_revalidates_the_user_from_a_successful_proxy_login() {
+    use diesel::{Connection, RunQueryDsl, SqliteConnection, sql_types::Text};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let revoked = Arc::new(AtomicBool::new(false));
@@ -255,10 +271,24 @@ async fn emby_revalidates_the_user_from_a_successful_proxy_login() {
     config.server.user_115_by_name = Some(
         ["alice", "bob"]
             .into_iter()
-            .map(|name| (name.to_string(), User115::default()))
+            .map(|name| {
+                (
+                    name.to_string(),
+                    User115 {
+                        cookie: "UID=123_R2_stamp".into(),
+                        ..User115::default()
+                    },
+                )
+            })
             .collect(),
     );
-    config.login_names = Some(Arc::new(pley302::library::Library::memory(0).unwrap()));
+    let unique = getrandom::u64().unwrap();
+    let directory = std::env::temp_dir().join(format!("pley302-proxy-{unique:x}"));
+    std::fs::create_dir(&directory).unwrap();
+    let database = directory.join("playback.sqlite");
+    config.login_names = Some(Arc::new(
+        pley302::library::Library::open(&database, 0).unwrap(),
+    ));
 
     let stream = "/Videos/42/stream?UserId=uid-bob&api_key=emby-alice-token";
     let (status, _, message) = call(proxy.clone(), "GET", stream).await;
@@ -279,9 +309,23 @@ async fn emby_revalidates_the_user_from_a_successful_proxy_login() {
     assert_eq!(headers["location"], "https://edge.example/alice");
     assert_eq!(*stub.asked.lock().unwrap(), ["alice:/emby/film.mkv"]);
 
+    {
+        let mut connection = SqliteConnection::establish(database.to_str().unwrap()).unwrap();
+        diesel::sql_query(
+            "INSERT INTO assigned_115_folders VALUES (?, 'uid-alice', '8096:123:0', '22', '动画')",
+        )
+        .bind::<Text, _>(&host)
+        .execute(&mut connection)
+        .unwrap();
+    }
+    let (status, headers, _) = call(proxy.clone(), "GET", stream).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "https://edge.example/alice/22");
+
     revoked.store(true, Ordering::Relaxed);
     let (status, _, _) = call(proxy, "GET", stream).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]

@@ -28,6 +28,18 @@ pub trait Resolver: Send + Sync {
         self.resolve(target, user_agent, fresh).await
     }
 
+    async fn resolve_in_directory(
+        &self,
+        target: &Target,
+        user_agent: &str,
+        fresh: bool,
+        user_id: Option<&str>,
+        _directory: Option<&str>,
+    ) -> Result<String, String> {
+        self.resolve_for_user(target, user_agent, fresh, user_id)
+            .await
+    }
+
     /// Drop the links minted so far; the index of the account stays.
     fn clear(&self);
 
@@ -60,7 +72,19 @@ impl Resolver for crate::v115::V115 {
         fresh: bool,
         user_id: Option<&str>,
     ) -> Result<String, String> {
-        crate::v115::V115::resolve_for_user(self, target, user_agent, fresh, user_id).await
+        crate::v115::V115::resolve_for_user(self, target, user_agent, fresh, user_id, None).await
+    }
+
+    async fn resolve_in_directory(
+        &self,
+        target: &Target,
+        user_agent: &str,
+        fresh: bool,
+        user_id: Option<&str>,
+        directory: Option<&str>,
+    ) -> Result<String, String> {
+        crate::v115::V115::resolve_for_user(self, target, user_agent, fresh, user_id, directory)
+            .await
     }
 
     fn clear(&self) {

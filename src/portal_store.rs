@@ -3,7 +3,7 @@ use diesel::prelude::*;
 use serde::Serialize;
 
 use crate::library::Library;
-use crate::schema::{personal_115, viewings};
+use crate::schema::{assigned_115_folders, personal_115, viewings};
 
 #[derive(Clone, PartialEq, Eq, Queryable, Selectable)]
 #[diesel(table_name = personal_115)]
@@ -109,6 +109,45 @@ impl Library {
     pub(crate) fn remove_personal_account(&self, server: &str, user: &str) -> Result<(), String> {
         let mut conn = self.lock()?;
         diesel::delete(personal_115::table.find((server, user)))
+            .execute(&mut *conn)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn assigned_folder(
+        &self,
+        server: &str,
+        user: &str,
+        scope: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        use assigned_115_folders as folders;
+        let mut conn = self.lock()?;
+        folders::table
+            .find((server, user, scope))
+            .select((folders::cid, folders::name))
+            .first(&mut *conn)
+            .optional()
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn save_assigned_folder(
+        &self,
+        server: &str,
+        user: &str,
+        scope: &str,
+        cid: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        use assigned_115_folders as folders;
+        let mut conn = self.lock()?;
+        diesel::replace_into(folders::table)
+            .values((
+                folders::server.eq(server),
+                folders::user_id.eq(user),
+                folders::scope.eq(scope),
+                folders::cid.eq(cid),
+                folders::name.eq(name),
+            ))
             .execute(&mut *conn)
             .map(|_| ())
             .map_err(|err| err.to_string())

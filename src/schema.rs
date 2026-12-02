@@ -70,6 +70,16 @@ diesel::table! {
 }
 
 diesel::table! {
+    assigned_115_folders (server, user_id, scope) {
+        server -> Text,
+        user_id -> Text,
+        scope -> Text,
+        cid -> Text,
+        name -> Text,
+    }
+}
+
+diesel::table! {
     viewings (key) {
         key -> Text,
         server -> Text,

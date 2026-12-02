@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
 use crate::admin::Runtime;
-use crate::config::{EmbyServer, Server, normalize_user_id, normalize_username};
+use crate::config::{Config, EmbyServer, Server, User115, normalize_user_id, normalize_username};
 
 mod folders;
 
@@ -46,6 +46,30 @@ enum Principal {
         port: u16,
         authenticated_name: Option<String>,
     },
+}
+
+impl Session {
+    fn media_server<'a>(&self, config: &'a Config) -> Option<&'a EmbyServer> {
+        let Principal::Media { port, .. } = &self.principal else {
+            return None;
+        };
+        config.enabled().find(|server| {
+            server.host.trim_end_matches('/') == self.server && server.proxy_port == *port
+        })
+    }
+
+    fn assigned_115<'a>(&self, config: &'a Config) -> Option<(&'a User115, String)> {
+        let Principal::Media {
+            authenticated_name, ..
+        } = &self.principal
+        else {
+            return None;
+        };
+        let server = self.media_server(config)?;
+        let name = authenticated_name.as_deref().and_then(normalize_username);
+        let account = server.assigned_115(&self.id, name.as_deref())?;
+        Some((account, server.assigned_folder_scope(account)?))
+    }
 }
 
 pub(crate) enum Access {
@@ -141,16 +165,9 @@ pub(crate) fn session_access(
         }
         Principal::Local(_) => return Err(login()),
         Principal::Media {
-            port,
-            authenticated_name,
+            authenticated_name, ..
         } => {
-            let server = config
-                .enabled()
-                .find(|server| {
-                    server.host.trim_end_matches('/') == session.server
-                        && server.proxy_port == *port
-                })
-                .ok_or_else(login)?;
+            let server = session.media_server(&config).ok_or_else(login)?;
             if authenticated_name.as_deref().is_some_and(|name| {
                 server
                     .portal_admins
@@ -366,10 +383,7 @@ async fn logout(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
 async fn me(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let (user, access) = session_access(&runtime, &headers)?;
     let profile = if access.has_media() {
-        runtime
-            .library()
-            .personal_account(&user.server, &user.id)
-            .map_err(storage_error)?
+        folders::profile(&runtime, &user)?
     } else {
         None
     };
@@ -377,11 +391,7 @@ async fn me(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResul
         "username": user.username, "server": user.server_name,
         "role": if access.is_admin() { "admin" } else { "user" },
         "media": access.has_media(),
-        "account": profile.map(|profile| json!({
-            "folder": if !profile.folder.is_empty() { profile.folder.as_str() }
-                else if profile.cid == "0" { "根目录" }
-                else { "已保存目录" }
-        })),
+        "account": profile,
     })))
 }
 

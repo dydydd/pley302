@@ -19,6 +19,7 @@ export function Account({ profile, onProfile, load }) {
   const timer = useRef(null);
   const folderHeading = useRef(null);
   const account = profile.account;
+  const assigned = account?.source === 'assigned';
 
   useEffect(() => {
     const controller = new AbortController();
@@ -176,7 +177,8 @@ export function Account({ profile, onProfile, load }) {
       <div className="panel-body form-stack">
         <div className="account-summary"><span className="empty-icon"><Cloud size={23} aria-hidden="true" /></span>
           <div><strong>{account ? '播放目录' : '绑定播放账号'}</strong>
-            <p className="muted">{account ? account.folder : '选择登录端后，使用 115 App 扫码。'}</p></div>
+            <p className="muted">{account ? account.folder : '选择登录端后，使用 115 App 扫码。'}</p>
+            {assigned && <p className="muted">使用管理员分配的 115 账号。</p>}</div>
         </div>
         <Field label="115 登录端" className="platform-field"><select value={platform} disabled={busy} onChange={(event) => {
           setPlatform(event.target.value);
@@ -190,11 +192,11 @@ export function Account({ profile, onProfile, load }) {
           </optgroup>)}
         </select></Field>
         <div className="actions">
-          <Button variant="primary" icon={QrCode} onClick={startQr} disabled={busy}>{account ? '重新扫码' : '扫码绑定'}</Button>
-          {account && <>
-            <Button icon={FolderOpen} onClick={openFolders} disabled={busy}>更换目录</Button>
-            <Button icon={Unlink} variant="ghost" onClick={() => setConfirm(true)} disabled={busy}>解除绑定</Button>
-          </>}
+          {account && <Button variant="primary" icon={FolderOpen} onClick={openFolders} disabled={busy}>选择目录</Button>}
+          <Button variant={account ? undefined : 'primary'} icon={QrCode} onClick={startQr} disabled={busy}>
+            {assigned ? '绑定其他账号' : account ? '重新扫码' : '扫码绑定'}
+          </Button>
+          {account && !assigned && <Button icon={Unlink} variant="ghost" onClick={() => setConfirm(true)} disabled={busy}>解除绑定</Button>}
         </div>
         {!folders && !confirm && message}
         {qr && <div className="qr-box">
