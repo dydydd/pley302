@@ -59,31 +59,7 @@ impl<'a> Session<'a> {
             .map_err(|_| "无法获取秒传时间戳")?
             .as_secs();
         let timestamp = u32::try_from(timestamp).map_err(|_| "秒传时间戳超出范围")?;
-        let (sign_key, sign_val) = proof.unwrap_or_default();
-        let inner = Sha1::digest(format!("{}{}{}0", self.user_id, media.sha1, self.target));
-        let sig = Sha1::digest(format!("{}{inner:x}000000", self.user_key));
-        let user_hash = md5::compute(self.user_id.as_bytes());
-        let token = md5::compute(format!(
-            "Qclm8MGWUv59TnrR0XPg{}{}{sign_key}{sign_val}{}{timestamp}{user_hash:x}{APP_VERSION}",
-            media.sha1, media.size, self.user_id,
-        ));
-        let form = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("appid", "0")
-            .append_pair("appversion", APP_VERSION)
-            .append_pair("fileid", &media.sha1)
-            .append_pair("filename", name)
-            .append_pair("filesize", &media.size.to_string())
-            .append_pair("sig", &format!("{sig:X}"))
-            .append_pair("sign_key", sign_key)
-            .append_pair("sign_val", sign_val)
-            .append_pair("t", &timestamp.to_string())
-            .append_pair("target", &self.target)
-            .append_pair("token", &format!("{token:x}"))
-            .append_pair("topupload", "true")
-            .append_pair("userid", &self.user_id)
-            .append_pair("userkey", &self.user_key)
-            .finish();
-        let mut body = form.into_bytes();
+        let mut body = self.signed_form(media, name, proof, timestamp).into_bytes();
         let len = body.len();
         body.resize(len + 16, 0);
         let encrypted = cbc::Encryptor::<aes::Aes128>::new(&KEY.into(), &IV.into())
@@ -112,6 +88,40 @@ impl<'a> Session<'a> {
             .await
             .map_err(|_| "无法读取 115 秒传响应")?;
         decode_reply(&raw).ok_or_else(|| "无法解码 115 秒传响应".to_string())
+    }
+
+    fn signed_form(
+        &self,
+        media: &Media,
+        name: &str,
+        proof: Option<(&str, &str)>,
+        timestamp: u32,
+    ) -> String {
+        let (sign_key, sign_val) = proof.unwrap_or_default();
+        let inner = Sha1::digest(format!("{}{}{}0", self.user_id, media.sha1, self.target));
+        let sig = Sha1::digest(format!("{}{inner:x}000000", self.user_key));
+        let user_hash = md5::compute(self.user_id.as_bytes());
+        let token = md5::compute(format!(
+            "Qclm8MGWUv59TnrR0XPg{}{}{sign_key}{sign_val}{}{timestamp}{user_hash:x}{APP_VERSION}",
+            media.sha1, media.size, self.user_id,
+        ));
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("appversion", APP_VERSION)
+            .append_pair("fileid", &media.sha1)
+            .append_pair("filename", name)
+            .append_pair("filesize", &media.size.to_string())
+            .append_pair("sig", &format!("{sig:X}"));
+        if let Some((key, value)) = proof {
+            form.append_pair("sign_key", key)
+                .append_pair("sign_val", value);
+        }
+        form.append_pair("t", &timestamp.to_string())
+            .append_pair("target", &self.target)
+            .append_pair("token", &format!("{token:x}"))
+            .append_pair("topupload", "true")
+            .append_pair("userid", &self.user_id)
+            .append_pair("userkey", &self.user_key);
+        form.finish()
     }
 }
 
@@ -174,6 +184,37 @@ fn decode_payload(plain: &[u8]) -> Option<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn signs_the_file_id_and_includes_proof_only_when_requested() {
+        let client = Client::new("");
+        let session = Session {
+            client: &client,
+            cookie: String::new(),
+            user_id: "123456".into(),
+            user_key: "test-upload-key".into(),
+            target: "U_1_42".into(),
+        };
+        let name = "play sample.mkv";
+        let media = Media::from_info(&json!({
+            "name": name, "size": 987654, "sha1": "abcdef0123456789abcdef0123456789abcdef01",
+        }))
+        .unwrap();
+        let first = session.signed_form(&media, name, None, 1_700_000_000);
+        assert!(!first.contains("appid="));
+        assert!(!first.contains("sign_key="));
+        assert!(!first.contains("sign_val="));
+        let proof = session.signed_form(&media, name, Some(("challenge", "AA11")), 1_700_000_000);
+        assert_eq!(
+            proof,
+            concat!(
+                "appversion=36.2.28&fileid=ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+                "&filename=play+sample.mkv&filesize=987654&sig=2819B0FFFB139A9FD58F341D3FACC98200CC1147",
+                "&sign_key=challenge&sign_val=AA11&t=1700000000&target=U_1_42",
+                "&token=9c724c4530f894c03c06c555768d73de&topupload=true&userid=123456&userkey=test-upload-key"
+            )
+        );
+    }
 
     #[test]
     fn upload_exchange_matches_the_wire_format() {

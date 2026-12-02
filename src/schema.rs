@@ -52,6 +52,14 @@ diesel::table! {
 }
 
 diesel::table! {
+    playback_logins (server, token_hash) {
+        server -> Text,
+        token_hash -> Text,
+        user_id -> Text,
+    }
+}
+
+diesel::table! {
     personal_115 (server, user_id) {
         server -> Text,
         user_id -> Text,

@@ -119,7 +119,13 @@ impl Rapid115 {
             Some(2) => {}
             Some(1) => return Err("115 未命中秒传".into()),
             Some(code) => {
-                return Err(format!("115 小号秒传失败（status {code}）"));
+                let status = match number(&reply, &["statuscode", "errno", "code"]) {
+                    Some(error_code) if error_code != 0 => {
+                        format!("status {code}，错误码 {error_code}")
+                    }
+                    _ => format!("status {code}"),
+                };
+                return Err(format!("115 小号秒传失败（{status}）"));
             }
             None => {
                 let code = number(&reply, &["statuscode", "errno", "code"]);

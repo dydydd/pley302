@@ -203,6 +203,88 @@ async fn uses_the_authenticated_users_115_account_and_isolates_cached_redirects(
 }
 
 #[tokio::test]
+async fn emby_revalidates_the_user_from_a_successful_proxy_login() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let revoked = Arc::new(AtomicBool::new(false));
+    let host = serve(Router::new().fallback(any({
+        let revoked = revoked.clone();
+        move |request: Request<Body>| {
+            let revoked = revoked.clone();
+            async move {
+                match request.uri().path() {
+                    "/emby/Users/AuthenticateByName" => axum::Json(serde_json::json!({
+                        "User": {"Id": "uid-alice", "Name": "Alice"},
+                        "AccessToken": "emby-alice-token",
+                    }))
+                    .into_response(),
+                    "/Users/Me" => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Unrecognized Guid format.",
+                    )
+                        .into_response(),
+                    "/Users/uid-alice" => {
+                        assert_eq!(request.headers()["x-emby-token"], "emby-alice-token");
+                        if revoked.load(Ordering::Relaxed) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        axum::Json(serde_json::json!({"Id": "uid-alice", "Name": "Alice"}))
+                            .into_response()
+                    }
+                    "/Items/42/PlaybackInfo" => {
+                        assert_eq!(request.headers()["x-emby-token"], "emby-alice-token");
+                        assert_eq!(request.uri().query(), Some("UserId=uid-alice"));
+                        axum::Json(serde_json::json!({"MediaSources": [{
+                            "Id": "src-1",
+                            "Path": "/CloudNAS/CloudDrive/115open/emby/film.mkv",
+                        }]}))
+                        .into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }
+    })))
+    .await;
+    let (mut proxy, stub) = make_proxy(
+        &host,
+        "/CloudNAS/CloudDrive/115open/emby => /emby",
+        "https://edge.example",
+    );
+    let config = Arc::get_mut(&mut proxy).unwrap();
+    config.server.user_115_by_name = Some(
+        ["alice", "bob"]
+            .into_iter()
+            .map(|name| (name.to_string(), User115::default()))
+            .collect(),
+    );
+    config.login_names = Some(Arc::new(pley302::library::Library::memory(0).unwrap()));
+
+    let stream = "/Videos/42/stream?UserId=uid-bob&api_key=emby-alice-token";
+    let (status, _, message) = call(proxy.clone(), "GET", stream).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(message.contains("重新登录 Emby"));
+
+    let login = Request::post("/emby/Users/AuthenticateByName")
+        .header("Content-Type", "application/json")
+        .body(Body::from(r#"{"Username":"Alice","Pw":"mock-password"}"#))
+        .unwrap();
+    let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), login)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let (status, headers, _) = call(proxy.clone(), "GET", stream).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "https://edge.example/alice");
+    assert_eq!(*stub.asked.lock().unwrap(), ["alice:/emby/film.mkv"]);
+
+    revoked.store(true, Ordering::Relaxed);
+    let (status, _, _) = call(proxy, "GET", stream).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn pley_uses_the_verified_login_name_instead_of_the_display_name() {
     let host = serve(
         Router::new().fallback(any(|request: Request<Body>| async move {

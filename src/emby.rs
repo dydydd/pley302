@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::config::{normalize_user_id, normalize_username};
+use crate::library::Library;
 
 #[derive(Debug, Clone)]
 pub struct UpstreamError {
@@ -82,6 +83,7 @@ pub(crate) struct PlaybackUser {
 
 pub(crate) async fn current_user(
     http: &reqwest::Client,
+    library: Option<&Library>,
     host: &str,
     token: &str,
 ) -> Result<PlaybackUser, UpstreamError> {
@@ -91,21 +93,51 @@ pub(crate) async fn current_user(
     };
     let unavailable = || UpstreamError {
         status: 502,
-        message: "Emby/Pley 无法验证当前登录用户（/Users/Me）".into(),
+        message: "Emby/Pley 无法验证当前登录用户".into(),
     };
     if token.is_empty() {
         return Err(unauthorized());
     }
+    let host = host.trim_end_matches('/');
+    let known_id = library
+        .map(|library| library.playback_user_id(host, token))
+        .transpose()
+        .map_err(|_| unavailable())?
+        .flatten();
+    // Native Emby lacks /Users/Me. A successful login binds its token to the ID
+    // returned by the server. Recheck the same token and ID on every request.
+    let user_path = known_id.as_deref().unwrap_or("Me");
     let response = http
-        .get(format!("{}/Users/Me", host.trim_end_matches('/')))
+        .get(format!("{host}/Users/{user_path}"))
         .header("X-Emby-Token", token)
         .header("Accept", "application/json")
         .timeout(std::time::Duration::from_secs(8))
         .send()
         .await
         .map_err(|_| unavailable())?;
+    let retry_login = || UpstreamError {
+        status: 401,
+        message: "请在播放器中通过当前代理重新登录 Emby".into(),
+    };
     match response.status().as_u16() {
         401 | 403 => return Err(unauthorized()),
+        404 if known_id.is_some() => return Err(unauthorized()),
+        404 | 405 => return Err(retry_login()),
+        500 if known_id.is_none() => {
+            let guid_error = |message: &str| message.trim() == "Unrecognized Guid format.";
+            let known_error = response
+                .headers()
+                .get("X-Application-Error-Code")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(guid_error);
+            return Err(
+                if known_error || response.text().await.as_deref().is_ok_and(guid_error) {
+                    retry_login()
+                } else {
+                    unavailable()
+                },
+            );
+        }
         status if !(200..300).contains(&status) => return Err(unavailable()),
         _ => {}
     }
@@ -119,6 +151,9 @@ pub(crate) async fn current_user(
         .and_then(Value::as_str)
         .and_then(normalize_user_id)
         .ok_or_else(unauthorized)?;
+    if known_id.as_ref().is_some_and(|expected| expected != &id) {
+        return Err(unauthorized());
+    }
     // Pley's compatibility DTO uses Name for the display name. Only an
     // explicit username field or an observed successful login proves it.
     let username = ["Username", "UserName", "username"]
@@ -137,17 +172,38 @@ pub(crate) async fn current_user(
     Ok(PlaybackUser { id, username })
 }
 
-/// Only a successful Pley login ties the submitted account name to the
-/// authenticated profile. Compatibility status and account ID come upstream.
-pub(crate) fn confirmed_pley_login(request: &[u8], response: &[u8]) -> Option<(String, String)> {
-    let reply: Value = serde_json::from_slice(response).ok()?;
-    if !reply["AccessToken"]
-        .as_str()?
-        .starts_with(PLEY_COMPAT_TOKEN_PREFIX)
-    {
-        return None;
+pub(crate) fn remember_playback_login(
+    library: &Library,
+    host: &str,
+    request: &[u8],
+    response: &[u8],
+) -> Result<(), String> {
+    let Ok(reply) = serde_json::from_slice::<Value>(response) else {
+        return Ok(());
+    };
+    let Some(token) = reply["AccessToken"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(());
+    };
+    let Some(id) = reply["User"]["Id"].as_str().and_then(normalize_user_id) else {
+        return Ok(());
+    };
+    let host = host.trim_end_matches('/');
+    if token.starts_with(PLEY_COMPAT_TOKEN_PREFIX) {
+        // Pley's reply can contain a display name. Only a verified login ties
+        // the submitted username to that account.
+        if let Some(username) = login_username(request) {
+            library.store_pley_username(host, &id, &username)?;
+        }
+        Ok(())
+    } else {
+        library.store_playback_login(host, token, &id)
     }
-    let id = normalize_user_id(reply["User"]["Id"].as_str()?)?;
+}
+
+fn login_username(request: &[u8]) -> Option<String> {
     let request: Value = serde_json::from_slice(request).ok()?;
     let mut names = request
         .as_object()?
@@ -157,7 +213,7 @@ pub(crate) fn confirmed_pley_login(request: &[u8], response: &[u8]) -> Option<(S
     if names.next().is_some() {
         return None;
     }
-    Some((id, username))
+    Some(username)
 }
 
 pub fn device_id_from(

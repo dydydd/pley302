@@ -338,7 +338,14 @@ async fn play(
     let user = if !private && !has_personal {
         None
     } else {
-        match emby::current_user(&proxy.http, &proxy.server.host, &token).await {
+        match emby::current_user(
+            &proxy.http,
+            proxy.login_names.as_deref(),
+            &proxy.server.host,
+            &token,
+        )
+        .await
+        {
             Ok(mut user) => {
                 if pley_login
                     && user.username.is_none()
@@ -726,11 +733,8 @@ async fn passthrough(
             Ok(bytes) => bytes,
             Err(_) => return error(StatusCode::BAD_GATEWAY, "无法读取登录响应"),
         };
-        if let Some((id, name)) = emby::confirmed_pley_login(body, &bytes)
-            && let Err(err) =
-                library.store_pley_username(proxy.server.host.trim_end_matches('/'), &id, &name)
-        {
-            tracing::warn!("{err}");
+        if let Err(err) = emby::remember_playback_login(library, &proxy.server.host, body, &bytes) {
+            tracing::warn!("could not record playback login: {err}");
         }
         return upstream_response(status, headers, Body::from(bytes));
     }

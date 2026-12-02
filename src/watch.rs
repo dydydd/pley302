@@ -48,7 +48,7 @@ pub(crate) async fn record(
     if token.is_empty() || item.is_empty() || item.len() > 256 {
         return;
     }
-    let Ok(user) = emby::current_user(http, server, token).await else {
+    let Ok(user) = emby::current_user(http, Some(library), server, token).await else {
         return;
     };
     let username = user

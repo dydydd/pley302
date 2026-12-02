@@ -43,7 +43,7 @@ emby_servers:
     # 此服务器拥有控制台权限的媒体用户名，大小写与媒体账号一致
     portal_admins: []
     # 一行一个 a => b，最长前缀优先；b 可以是 115 路径、pickcode:xxx 或 https 地址
-    filepath_mapping: /CloudNAS/CloudDrive/115open(dy) => /
+    filepath_mapping: /CloudNAS/CloudDrive/115open/emby => /emby
     local_filepath: ""              # 这些前缀由本服务发字节
     direct_path: ""                 # 这些前缀直接交给上游
     library_roots: /media           # 扫这里的 .strm，按文件名还原路径

@@ -46,13 +46,13 @@ emby_servers:
     host: http://127.0.0.1:7539
     proxy_port: 8096
     switch: true
-    filepath_mapping: /CloudNAS/CloudDrive/115open(dy) => /
+    filepath_mapping: /CloudNAS/CloudDrive/115open/emby => /emby
     local_filepath: ""
     direct_path: ""
     library_roots: /root/media   # 扫这里的 .strm，按文件名还原路径
 ```
 
-`filepath_mapping` 一行一个 `a => b`，按最长前缀匹配；`b` 可以是 115 里的路径、
+`filepath_mapping` 一行一个 `a => b`，按最长前缀匹配。`a` 取上游 `PlaybackInfo` 返回的媒体源路径前缀，`b` 可以是 115 里的路径、
 `pickcode:xxx`，或者一个 `https://` 地址（如 OpenList），后者直接 302 过去。
 
 ## 用小号出播放直链
@@ -87,10 +87,13 @@ curl -sS -D - -o /dev/null -A '播放器的 User-Agent' \
 115 Cookie 和目标目录 ID，再点「保存并应用」。昵称仅用于管理列表。
 需要配置 `server.admin_token`。用户 Cookie 保存到配置文件，面板只显示掩码。
 
-第一条绑定保存后，该反代端口进入按用户播放模式。上游需要支持 `GET /Users/Me`，
+第一条绑定保存后，该反代端口进入按用户播放模式。
 代理用播放请求的用户登录令牌确认身份，向上游获取该用户可访问的媒体源，然后秒传到该用户自己的 115。
 未绑定的用户请求 115 播放会收到 403。此模式使用媒体条目的播放或下载路由，
 例如 `/videos/<媒体 ID>/stream?api_key=<用户登录令牌>`。播放器打开的 302 直链按用户隔离。
+
+对于不支持 `GET /Users/Me` 的 Emby，播放器需要通过代理登录一次。代理保存登录令牌的哈希和
+上游返回的用户 ID，后续通过 `/Users/{Id}` 实时向上游校验令牌和账号状态。
 
 Pley 的兼容接口会把显示昵称填在用户资料里。为验证真实登录用户名，Pley 用户需要通过当前代理完成
 一次用户名密码登录。服务只保存验证后的用户名与上游账号的对应关系，之后该账号的登录令牌可以复用。

@@ -14,8 +14,9 @@ use diesel::prelude::*;
 use diesel::upsert::excluded;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use libsqlite3_sys as _;
+use sha1::{Digest, Sha1};
 
-use crate::schema::{absent, flat, listings, nodes, pley_usernames, rapid_copies};
+use crate::schema::{absent, flat, listings, nodes, playback_logins, pley_usernames, rapid_copies};
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
@@ -355,6 +356,40 @@ impl Library {
             .first(&mut *conn)
             .optional()
             .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn playback_user_id(
+        &self,
+        server: &str,
+        token: &str,
+    ) -> Result<Option<String>, String> {
+        let mut conn = self.lock()?;
+        let hash = format!("{:x}", Sha1::digest(token));
+        playback_logins::table
+            .find((server, hash))
+            .select(playback_logins::user_id)
+            .first(&mut *conn)
+            .optional()
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn store_playback_login(
+        &self,
+        server: &str,
+        token: &str,
+        id: &str,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let hash = format!("{:x}", Sha1::digest(token));
+        diesel::replace_into(playback_logins::table)
+            .values((
+                playback_logins::server.eq(server),
+                playback_logins::token_hash.eq(hash),
+                playback_logins::user_id.eq(id),
+            ))
+            .execute(&mut *conn)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     pub(crate) fn store_pley_username(
