@@ -43,11 +43,14 @@ export function LivePlayback({ resource, path, onSettings }) {
       return <>
         <div className="panel-body live-playback-heading">
           <div className="actions">
+            <span className={`status-dot ${data.fallback ? 'status-dot--warn' : 'status-dot--ok'}`} aria-hidden="true" />
             <Badge tone={data.fallback ? 'warning' : 'info'}>{data.source === 'upstream' ? '上游会话' : '代理近 2 分钟上报'}</Badge>
-            <small className="muted">{data.fallback ? '上游会话暂不可用，显示代理上报。' : '每 15 秒刷新。并发数仅统计播放中会话。'}</small>
+            <small className="muted">{data.fallback ? '上游会话暂不可用，显示代理上报。' : '每 15 秒自动刷新 · 并发仅统计播放中会话'}</small>
           </div>
-          {data.geoip_db_ip && <a className="live-playback-attribution" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>}
-          {!data.geoip_configured && <Button variant="ghost" onClick={onSettings}>配置地区数据库</Button>}
+          <div className="actions">
+            {data.geoip_db_ip && <a className="live-playback-attribution" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>}
+            {!data.geoip_configured && <Button variant="ghost" onClick={onSettings}>配置地区数据库</Button>}
+          </div>
         </div>
         {sessions.length
           ? <div className="panel-body media-progress-grid">{sessions.map((item) => <PlaybackCard key={item.id} item={item} path={path} />)}</div>

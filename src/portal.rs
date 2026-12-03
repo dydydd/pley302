@@ -67,7 +67,7 @@ impl From<TmdbError> for ApiError {
             TmdbError::InvalidCredential => {
                 (StatusCode::BAD_GATEWAY, "TMDB API Key 或读取令牌无效")
             }
-            TmdbError::RateLimited => {
+            TmdbError::RateLimited(_) => {
                 (StatusCode::TOO_MANY_REQUESTS, "TMDB 请求太频繁，请稍后重试")
             }
         };

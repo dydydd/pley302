@@ -124,22 +124,25 @@ export function MissingEpisodes({ onSettings, onServers }) {
   const ready = Boolean(sources.data?.moviepilot_configured && server?.management_key_set);
   const hasScanTarget = servers.some((item) => item.management_key_set) && sources.data?.tmdb_configured;
   const scan = server?.scan;
+  const retryTime = scan?.error && scan.next_at > Date.now() ? chinaClock.format(scan.next_at) : null;
 
   return <>
-    <PageHeading title="缺集工单" description="从 Emby 查找连载剧缺集，按季提交给 MoviePilot 补全。"
+    <PageHeading eyebrow="MISSING EPISODES" title="缺集工单" description="从 Emby 查找连载剧缺集，按季提交给 MoviePilot 补全。"
       actions={<Button variant="primary" icon={ScanSearch} disabled={!hasScanTarget || Boolean(busy)}
         onClick={() => run('scan', '/scan', '扫描已排队，列表会自动刷新。')}>立即扫描</Button>} />
     <ResourceState resource={sources} loading="正在读取扫描配置…">{(data) => <>
-      <div className="toolbar-card account-admin-toolbar">
+      <div className="filter-bar">
         <div className="actions">
-          {server && <SelectMenu aria-label="媒体服务器" value={String(port)} onChange={(value) => {
+          <div className="segments" role="group" aria-label="缺集工单状态">
+            {[['open', '待补齐'], ['resolved', '已补齐']].map(([value, label]) => (
+              <button type="button" key={value} aria-pressed={filter === value}
+                onClick={() => { setFilter(value); setPage(1); }}>{label}</button>
+            ))}
+          </div>
+          {server && servers.length > 1 && <SelectMenu aria-label="媒体服务器" value={String(port)} onChange={(value) => {
             setSelected(value);
             setPage(1);
           }} options={servers.map((item) => [String(item.port), item.name || ':' + item.port])} />}
-          <SelectMenu aria-label="缺集工单状态" value={filter} onChange={(value) => {
-            setFilter(value);
-            setPage(1);
-          }} options={[['open', '待补齐'], ['resolved', '已补齐']]} />
         </div>
         <div className="actions">
           <Badge tone={data.auto_repair ? 'success' : 'neutral'}>{data.auto_repair ? '自动补集已开启' : '手动补集'}</Badge>
@@ -151,7 +154,7 @@ export function MissingEpisodes({ onSettings, onServers }) {
       {!server ? <Panel title="缺集记录"><Empty>暂无启用的媒体服务器。</Empty></Panel> : <>
         {(!server.management_key_set || !data.tmdb_configured || scan?.error) && <div className="workspace-feedback">
           <Feedback>{!server.management_key_set ? '当前服务器需要 Emby 管理 API Key。'
-            : !data.tmdb_configured ? '请先配置 TMDB API Key 或读取令牌。' : scan.error}</Feedback>
+            : !data.tmdb_configured ? '请先配置 TMDB API Key 或读取令牌。' : scan.error + (retryTime ? '。预计 ' + retryTime + ' 后重试。' : '')}</Feedback>
           {!server.management_key_set && <Button variant="ghost" onClick={onServers}>前往服务器配置</Button>}
           {server.management_key_set && !data.tmdb_configured && <Button variant="ghost" onClick={onSettings}>前往设置</Button>}
         </div>}
@@ -167,7 +170,7 @@ export function MissingEpisodes({ onSettings, onServers }) {
                 const disabled = !ready || Boolean(busy) || ['queued', 'submitted'].includes(item.repair_state);
                 return <tr key={seasonKey + ':' + item.episode}>
                   <th scope="row">{item.series_title}</th>
-                  <td>{episodeCode(item)}{item.episode_title && <small className="automation-episode-title">{item.episode_title}</small>}</td>
+                  <td><code className="episode-code">{episodeCode(item)}</code>{item.episode_title && <small className="automation-episode-title">{item.episode_title}</small>}</td>
                   <td><time dateTime={item.air_date}>{item.air_date}</time></td>
                   <td><Badge tone={tone}>{label}</Badge></td>
                   <td>{!item.available && <Button disabled={disabled} aria-label={'补全集数 ' + item.series_title + ' 第 ' + item.season + ' 季'}
@@ -210,8 +213,8 @@ function CalendarEpisode({ item, today, onSelect }) {
       onClick={() => onSelect({ kind: 'tv', id: item.tmdb_id, library_id: item.series_id, title: item.series_title })}>
       <span className="calendar-episode-poster"><Poster src={item.poster} fallback={item.fallback_poster} /></span>
       <span className="calendar-episode-details">
-        <strong>{item.series_title}</strong>
-        <small className="muted">{episodeCode(item)}{item.episode_title && ' · ' + item.episode_title}</small>
+        <strong title={item.series_title}>{item.series_title}</strong>
+        <small className="muted tabular">{episodeCode(item)}{item.episode_title && ' · ' + item.episode_title}</small>
         <Badge tone={tone}>{label}</Badge>
       </span>
     </button>
@@ -224,18 +227,17 @@ export function Calendar({ load, favoriteVersion, onSelect }) {
   const resource = useCachedPortalResource(load, '/calendar?' + new URLSearchParams({ start, version: favoriteVersion }), 30_000);
 
   return <>
-    <PageHeading title="追剧日历" description="按周查看收藏剧集的播出安排和入库状态。"
-      actions={<Button variant="ghost" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>} />
-    <div className="toolbar-card account-admin-toolbar">
-      <strong aria-live="polite">{shortDate(start)} — {shortDate(dateAt(start, 6))}</strong>
-      <nav className="actions" aria-label="切换播出周">
-        <Button icon={ChevronLeft} className="icon-button" aria-label="上一周" onClick={() => setOffset((week) => week - 1)} />
-        <Button onClick={() => setOffset(0)} disabled={offset === 0}>本周</Button>
-        <Button icon={ChevronRight} className="icon-button" aria-label="下一周" onClick={() => setOffset((week) => week + 1)} />
-      </nav>
-    </div>
+    <PageHeading eyebrow="CALENDAR" title="追剧日历" description={`${shortDate(start)} — ${shortDate(dateAt(start, 6))} · 收藏剧集播出与入库安排`}
+      actions={<>
+        <nav className="calendar-nav" aria-label="切换播出周">
+          <Button icon={ChevronLeft} className="icon-button" aria-label="上一周" onClick={() => setOffset((week) => week - 1)} />
+          <Button onClick={() => setOffset(0)} disabled={offset === 0}>本周</Button>
+          <Button icon={ChevronRight} className="icon-button" aria-label="下一周" onClick={() => setOffset((week) => week + 1)} />
+        </nav>
+        <Button variant="ghost" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新</Button>
+      </>} />
     <ResourceState resource={resource} loading="正在读取播出安排…">{({ items, today, configured }) => {
-      if (!items.length) return <Panel title="播出安排"><div className="panel-body">
+      if (!items.length) return <Panel title="本周播出安排"><div className="panel-body">
         {configured
           ? <DashedEmpty icon={CalendarDays} title="这周暂无收藏剧集更新" description="把想追的剧加入「我的收藏」，有更新安排时就会显示在这里。" />
           : <Empty icon={CalendarDays}>媒体服务器尚未启用日历同步。</Empty>}
@@ -244,10 +246,16 @@ export function Calendar({ load, favoriteVersion, onSelect }) {
         const date = dateAt(start, index);
         const episodes = items.filter((item) => item.air_date === date);
         return <section key={date} className="calendar-day" aria-label={shortDate(date) + name} aria-current={date === today ? 'date' : undefined}>
-          <header><span>{name}</span><time dateTime={date}>{date.slice(5).replace('-', '/')}</time></header>
+          <header>
+            <div className="calendar-day-title">
+              <span>{name}</span>
+              <time dateTime={date}>{date.slice(5).replace('-', '/')}</time>
+            </div>
+            {episodes.length > 0 && <span className="calendar-day-count tabular">{episodes.length}</span>}
+          </header>
           {episodes.length
             ? <ul>{episodes.map((item) => <CalendarEpisode key={item.tmdb_id + ':' + item.season + ':' + item.episode} item={item} today={today} onSelect={onSelect} />)}</ul>
-            : <p className="calendar-empty muted">暂无更新</p>}
+            : <p className="calendar-empty">暂无更新</p>}
         </section>;
       })}</div>;
     }}</ResourceState>

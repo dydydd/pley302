@@ -1,8 +1,7 @@
-import { SelectMenu } from './select-menu.jsx';
 import { useEffect, useState } from 'react';
-import { ArrowUpRight, Bell, Check, Copy, Film, Heart, Plus, RefreshCw, Server, Star, ThumbsUp, Tv } from 'lucide-react';
+import { ArrowUpRight, Bell, Check, Copy, Film, Heart, Plus, RefreshCw, Server, ThumbsUp, X } from 'lucide-react';
 import {
-  Badge, Button, DashedEmpty, Feedback, Metric, Modal, PageHeading, Pagination, Panel,
+  Badge, Button, DashedEmpty, Feedback, Modal, PageHeading, Pagination, Panel,
   RequestBadge, ResourceState, useResource, useToast,
 } from './shared.jsx';
 import { useCachedPortalResource } from './portal-cache.jsx';
@@ -111,19 +110,19 @@ export function MediaDetail({ item, load, submitted, onClose, onFavorite, onRequ
             <div className="pill-row">
               <Badge>{kindLabel(media)}</Badge>
               <Badge tone={media.in_library === true ? 'success' : media.in_library === false ? 'neutral' : 'warning'}>
-                {media.in_library === true ? '库内已有' : media.in_library === false ? '库内未收录' : '暂无法确认是否在库'}
+                {media.in_library === true ? '库内已有' : media.in_library === false ? '库内未收录' : '暂无法确认'}
               </Badge>
             </div>
             <dl className="media-detail-facts">
               <div><dt>TMDB 评分</dt><dd>{media.rating == null ? '暂无评分' : media.rating.toFixed(1) + ' / 10'}</dd></div>
               <div><dt>{media.kind === 'movie' ? '上映日期' : media.episode ? '播出日期' : '首播日期'}</dt><dd>{media.date || '暂无日期'}</dd></div>
             </dl>
-            {media.genres.length > 0 && <div className="pill-row" aria-label="类型标签">
-              {media.genres.map((genre) => <Badge key={genre} tone="info">{genre}</Badge>)}
+            {media.genres.length > 0 && <div className="genre-chips" aria-label="类型标签">
+              {media.genres.map((genre) => <span className="genre-chip" key={genre}>{genre}</span>)}
             </div>}
           </div>
         </div>
-        <section className="media-overview"><h3>简介</h3><p>{media.overview || '暂无简介。'}</p></section>
+        <section className="media-overview"><h3>剧情简介</h3><p>{media.overview || '暂无简介。'}</p></section>
       </>}</ResourceState>
       <Feedback tone={feedback?.tone}>{feedback?.text}</Feedback>
     </div>
@@ -165,26 +164,31 @@ export function Favorites({ load, version, onSelect, onChange }) {
     }
   }
 
+  const tabs = [
+    ['', '全部', stats?.total],
+    ['movie', '电影', stats?.movie],
+    ['tv', '剧集', stats?.tv],
+  ];
+
   return <>
-    <PageHeading eyebrow="FAVORITES" title="我的收藏" />
-    <div className="metric-row metric-row--4">
-      <Metric label="收藏总数" value={stats?.total ?? '—'} icon={Heart} tone="violet" />
-      <Metric label="电影" value={stats?.movie ?? '—'} icon={Film} />
-      <Metric label="剧集" value={stats?.tv ?? '—'} icon={Tv} tone="emerald" />
-      <Metric label="带评分" value={stats?.rated ?? '—'} icon={Star} tone="amber" />
-    </div>
-    <div className="toolbar-card">
-      <SelectMenu aria-label="筛选收藏类型" value={kind} onChange={(value) => { setKind(value); setPage(1); }}
-        options={[['', '全部类型'], ['movie', '电影'], ['tv', '剧集']]} />
-    </div>
+    <PageHeading eyebrow="FAVORITES" title="我的收藏"
+      actions={<div className="segments" role="group" aria-label="筛选收藏类型">
+        {tabs.map(([value, label, count]) => (
+          <button type="button" key={value || 'all'} aria-pressed={kind === value}
+            onClick={() => { setKind(value); setPage(1); }}>
+            {label}{count != null && <span className="segment-count">{count}</span>}
+          </button>
+        ))}
+      </div>} />
     <Feedback>{error}</Feedback>
     <ResourceState resource={resource} loading="正在读取收藏…">{(data) => <>
       {data.items.length ? <div className="discover-grid">{data.items.map((item) => <article className="favorite-card" key={item.key}>
         <MediaCard item={item} onSelect={onSelect} />
-        <Button variant="ghost" icon={Heart} aria-label={'取消收藏 ' + item.title} disabled={!!busy} onClick={() => remove(item)}>
-          {busy === item.key ? '正在取消…' : '取消收藏'}
-        </Button>
-      </article>)}</div> : <DashedEmpty icon={Heart} title="暂无收藏" />}
+        <button type="button" className="favorite-remove" aria-label={'取消收藏 ' + item.title} title="取消收藏"
+          disabled={!!busy} onClick={() => remove(item)}>
+          <X size={14} aria-hidden="true" />
+        </button>
+      </article>)}</div> : <DashedEmpty icon={Heart} title="暂无收藏" description="在首页或发现页点击影片详情，即可将想看的作品加入收藏。" />}
       <Pagination page={data.page} pages={pages(data.total)} onChange={setPage} disabled={resource.loading} />
     </>}</ResourceState>
   </>;
@@ -247,34 +251,44 @@ export function PlaybackLines({ load }) {
   }
 
   return <>
-    <PageHeading eyebrow="PLAYBACK ENTRIES" title="播放线路" actions={<Button variant="primary" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新状态</Button>} />
-    <div className="metric-row">
-      <Metric label="线路总数" value={resource.data ? items.length : '—'} icon={Server} tone="sky" />
-      <Metric label="在线线路" value={resource.data ? onlineCount : '—'} icon={Check} tone="emerald" />
-      <Metric label="暂不可达" value={resource.data ? offlineCount : '—'} icon={Server} tone="amber" />
-    </div>
+    <PageHeading eyebrow="PLAYBACK" title="播放线路" description="复制下方接入地址到你的 Emby / Jellyfin 客户端即可直连播放。"
+      actions={<>
+        {resource.data && <Badge tone={offlineCount === 0 && items.length ? 'success' : 'warning'}>
+          {onlineCount} / {items.length} 条在线
+        </Badge>}
+        <Button variant="primary" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新状态</Button>
+      </>} />
     <ResourceState resource={resource} loading="正在检查线路…">{({ items }) => items.length
-      ? <div className="connection-grid">{items.map((line) => {
+      ? <div className="line-list">{items.map((line) => {
         const address = lineAddress(line);
-        return <Panel key={line.port} title={line.name} actions={<Badge tone={line.online ? 'success' : 'warning'}>{line.online ? '在线' : '暂不可达'}</Badge>}>
-          <div className="panel-body form-stack">
-            <span className="muted">{line.public_address ? '公网接入地址' : '代理端口接入地址'}</span>
+        return <article className="line-card" key={line.port}>
+          <div className="line-card-head">
+            <span className={`status-dot ${line.online ? 'status-dot--ok' : 'status-dot--warn'}`} aria-hidden="true" />
+            <div>
+              <h2>{line.name}</h2>
+              <small className="muted">{line.public_address ? '公网接入地址' : '代理端口接入地址'}</small>
+            </div>
+            <Badge tone={line.online ? 'success' : 'warning'}>{line.online ? '在线' : '暂不可达'}</Badge>
+          </div>
+          <div className="line-card-controls">
             <input className="connection-address" value={address} readOnly aria-label={line.name + '接入地址'} onFocus={(event) => event.target.select()} />
             <div className="actions">
               <Button variant="primary" icon={copied === line.port ? Check : Copy} onClick={() => copy(line)}>
                 {copied === line.port ? '已复制' : '复制地址'}
               </Button>
-              <a className="button" href={address} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={16} aria-hidden="true" />打开网页</a>
+              <a className="button" href={address} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={15} aria-hidden="true" />打开</a>
             </div>
           </div>
-        </Panel>;
+        </article>;
       })}</div> : <DashedEmpty icon={Server} title="暂无已启用的播放线路" />}</ResourceState>
-    <div className="section-head"><h2>播放器接入</h2></div>
-    <div className="connection-grid">
-      {players.map((player) => <Panel key={player.name} title={player.name}><div className="panel-body form-stack">
+
+    <div className="section-head"><h2>推荐客户端接入</h2></div>
+    <div className="player-guide-grid">
+      {players.map((player) => <article className="player-guide-card" key={player.name}>
+        <h3>{player.name}</h3>
         <p>{player.text}</p>
-        <a className="resource-link" href={player.href} target="_blank" rel="noopener noreferrer">官方资料 <ArrowUpRight size={14} aria-hidden="true" /></a>
-      </div></Panel>)}
+        <a className="resource-link" href={player.href} target="_blank" rel="noopener noreferrer">官方配置说明 <ArrowUpRight size={14} aria-hidden="true" /></a>
+      </article>)}
     </div>
   </>;
 }
@@ -325,7 +339,10 @@ export function Notifications({ load, onRequests }) {
         <ResourceState resource={resource} loading="正在读取消息…">{(data) => <>
           {data.items.length ? <ul className="notice-list">{data.items.map((notice) => <li key={notice.id} className={notice.unread ? 'notice-unread' : ''}>
             <div className="notice-heading">
-              <strong>{notice.title}</strong>
+              <div className="notice-title">
+                {notice.unread && <span className="notice-dot" aria-hidden="true" />}
+                <strong>{notice.title}</strong>
+              </div>
               <Badge tone={notice.request_id ? 'info' : 'neutral'}>{notice.request_id ? '求片' : '公告'}</Badge>
             </div>
             <time className="muted" dateTime={new Date(notice.created_at).toISOString()}>{timestamp.format(notice.created_at)}</time>
@@ -366,7 +383,7 @@ export function RequestBoard({ load, version, onJoin }) {
     }
   }
 
-  return <Panel title="全站进行中的求片" tone="sky">
+  return <Panel title="全站进行中的求片">
     <div className="panel-body">
       <ResourceState resource={resource} loading="正在读取全站求片…">{(data) => <>
         {data.items.length ? <ul className="request-list community-request-list">{data.items.map((item) => <li key={item.id}>

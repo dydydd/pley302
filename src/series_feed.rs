@@ -2,14 +2,13 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
-use futures_util::{StreamExt, TryStreamExt, stream};
 use serde_json::Value;
 
 use crate::config::normalize_user_id;
 use crate::portal::MEDIA_HTTP;
-use crate::tmdb::{MediaKind, Tmdb};
+use crate::tmdb::{MediaKind, Tmdb, TmdbError};
 
-pub(crate) const SCAN_PAGE: i32 = 12;
+pub(crate) const SCAN_PAGE: i32 = 4;
 const ITEM_PAGE: usize = 200;
 
 pub(crate) fn today() -> NaiveDate {
@@ -39,7 +38,7 @@ impl Series {
 }
 
 pub(crate) struct SeriesPage {
-    pub shows: Vec<Series>,
+    pub shows: Vec<(i32, Series)>,
     pub next: Option<i32>,
 }
 
@@ -102,11 +101,19 @@ impl<'a> LibraryFeed<'a> {
             )
             .await?;
         let next_offset = offset.saturating_add(items.len() as i32);
-        let next = (items.len() >= SCAN_PAGE as usize
-            && total.is_none_or(|total| (next_offset as usize) < total))
+        let next = (!items.is_empty()
+            && total.map_or(items.len() >= SCAN_PAGE as usize, |total| {
+                (next_offset as usize) < total
+            }))
         .then_some(next_offset);
         Ok(SeriesPage {
-            shows: items.iter().filter_map(Series::parse).collect(),
+            shows: items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    Some((offset.saturating_add(index as i32), Series::parse(item)?))
+                })
+                .collect(),
             next,
         })
     }
@@ -253,11 +260,8 @@ impl SeriesPlan {
         tmdb: &Tmdb<'_>,
         id: i64,
         scope: SeasonScope,
-    ) -> Result<Self, &'static str> {
-        let metadata = tmdb
-            .get(&format!("/tv/{id}"), &[])
-            .await
-            .map_err(|_| "无法读取 TMDB 剧集资料")?;
+    ) -> Result<Self, TmdbError> {
+        let metadata = tmdb.get_background(&format!("/tv/{id}")).await?;
         let ongoing = metadata["in_production"] == true
             || matches!(
                 metadata["status"].as_str(),
@@ -292,14 +296,19 @@ impl SeriesPlan {
         {
             numbers.push(season);
         }
-        let seasons = stream::iter(numbers.into_iter().map(|number| async move {
-            let reply = tmdb
-                .get(&format!("/tv/{id}/season/{number}"), &[])
+        let mut seasons = Vec::with_capacity(numbers.len());
+        for number in numbers {
+            let reply = match tmdb
+                .get_background(&format!("/tv/{id}/season/{number}"))
                 .await
-                .map_err(|_| "无法读取 TMDB 季集播出时间")?;
+            {
+                Ok(reply) => reply,
+                Err(TmdbError::NotFound) => continue,
+                Err(err) => return Err(err),
+            };
             let episodes = reply["episodes"]
                 .as_array()
-                .ok_or("TMDB 未返回该季集数")?
+                .ok_or(TmdbError::Unavailable)?
                 .iter()
                 .filter_map(|episode| {
                     Some(DatedEpisode {
@@ -310,11 +319,8 @@ impl SeriesPlan {
                     })
                 })
                 .collect();
-            Ok::<_, &'static str>(Season { number, episodes })
-        }))
-        .buffered(2)
-        .try_collect()
-        .await?;
+            seasons.push(Season { number, episodes });
+        }
         Ok(Self { seasons })
     }
 }

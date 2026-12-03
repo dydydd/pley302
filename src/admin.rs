@@ -11,8 +11,11 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::future::join_all;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
+use url::Url;
 
 use crate::cache::{Redirects, Ttl};
 use crate::config::{Config, EmbyServer, mask_cookie};
@@ -20,10 +23,11 @@ use crate::emby_admin::EmbyAdmin;
 use crate::geoip::GeoIp;
 use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
+use crate::moviepilot::MoviePilot;
 use crate::portal::{self, ApiError, ApiResult};
 use crate::portal_store::WatchDashboard;
 use crate::proxy::{self, Proxy};
-use crate::tmdb::Tmdb;
+use crate::tmdb::{Tmdb, TmdbThrottle};
 use crate::v115::V115;
 use crate::watch_analytics;
 use crate::{
@@ -49,6 +53,7 @@ pub struct Runtime {
     pub(crate) settings_update: tokio::sync::Mutex<()>,
     pub(crate) media_sync: media_automation::Coordinator,
     pub(crate) http: reqwest::Client,
+    tmdb_throttle: TmdbThrottle,
     pub(crate) sessions: portal::Sessions,
     started: Instant,
 }
@@ -75,6 +80,7 @@ impl Runtime {
             library: RwLock::new(library),
             settings_update: tokio::sync::Mutex::new(()),
             media_sync: media_automation::Coordinator::default(),
+            tmdb_throttle: TmdbThrottle::default(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()
@@ -108,7 +114,7 @@ impl Runtime {
             .ok()
             .filter(|token| !token.trim().is_empty())
             .unwrap_or_else(|| self.config().tmdb_token);
-        Tmdb::new(&self.http, token)
+        Tmdb::new(&self.http, token, &self.tmdb_throttle)
     }
 
     pub(crate) fn management_key(&self, server: &EmbyServer) -> ApiResult<String> {
@@ -712,6 +718,7 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
         .route("/api/v1/system/app_version", get(version))
         .route("/api/v1/health", get(health))
         .route("/api/v1/settings", get(get_settings).post(put_settings))
+        .route("/api/v1/network/probe", post(network_probe))
         .route("/api/v1/p115/test", post(p115_test))
         .route("/api/v1/reverse/cache/url_cache", get(url_cache))
         .route("/api/v1/reverse/cache/clear_url_cache", post(clear_one))
@@ -886,6 +893,230 @@ fn bad(message: &str) -> Response {
         .into_response()
 }
 
+/// Which upstream group a network diagnostic request should test.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum ProbeTarget {
+    #[default]
+    All,
+    Tmdb,
+    Emby,
+    Moviepilot,
+}
+
+#[derive(Default, Deserialize)]
+struct ProbeRequest {
+    #[serde(default)]
+    target: ProbeTarget,
+}
+
+/// Outcome of a single upstream connectivity check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ProbeStatus {
+    Ok,
+    Error,
+    Unconfigured,
+}
+
+/// One upstream probe result returned to the admin console.
+#[derive(Debug, Serialize)]
+struct ProbeResult {
+    id: String,
+    kind: &'static str,
+    name: String,
+    status: ProbeStatus,
+    latency_ms: Option<u64>,
+    detail: String,
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn short_host(raw: &str) -> String {
+    let Ok(parsed) = Url::parse(raw) else {
+        return raw.trim().into();
+    };
+    match (parsed.host_str(), parsed.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.into(),
+        _ => raw.trim().into(),
+    }
+}
+
+async fn probe_tmdb(runtime: &Runtime) -> ProbeResult {
+    let tmdb = runtime.tmdb();
+    if !tmdb.is_configured() {
+        return ProbeResult {
+            id: "tmdb".into(),
+            kind: "tmdb",
+            name: "TMDB".into(),
+            status: ProbeStatus::Unconfigured,
+            latency_ms: None,
+            detail: "未配置 TMDB 密钥".into(),
+        };
+    }
+    let started = Instant::now();
+    match tmdb.ping().await {
+        Ok(()) => ProbeResult {
+            id: "tmdb".into(),
+            kind: "tmdb",
+            name: "TMDB".into(),
+            status: ProbeStatus::Ok,
+            latency_ms: Some(elapsed_ms(started)),
+            detail: "api.themoviedb.org".into(),
+        },
+        Err(err) => ProbeResult {
+            id: "tmdb".into(),
+            kind: "tmdb",
+            name: "TMDB".into(),
+            status: ProbeStatus::Error,
+            latency_ms: Some(elapsed_ms(started)),
+            detail: err.message().into(),
+        },
+    }
+}
+
+async fn probe_emby_servers(config: &Config) -> Vec<ProbeResult> {
+    let enabled: Vec<&EmbyServer> = config
+        .emby_servers
+        .iter()
+        .filter(|server| server.switch)
+        .collect();
+    if enabled.is_empty() {
+        return vec![ProbeResult {
+            id: "emby".into(),
+            kind: "emby",
+            name: "Emby".into(),
+            status: ProbeStatus::Unconfigured,
+            latency_ms: None,
+            detail: "未启用媒体服务器".into(),
+        }];
+    }
+    join_all(enabled.into_iter().map(|server| async move {
+        let name = if server.name.trim().is_empty() {
+            format!("Emby :{}", server.proxy_port)
+        } else {
+            server.name.clone()
+        };
+        let id = format!("emby:{}", server.proxy_port);
+        let url = format!("{}/System/Info/Public", server.host.trim_end_matches('/'));
+        let started = Instant::now();
+        match portal::MEDIA_HTTP
+            .get(url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(reply) if reply.status().is_success() => ProbeResult {
+                id,
+                kind: "emby",
+                name,
+                status: ProbeStatus::Ok,
+                latency_ms: Some(elapsed_ms(started)),
+                detail: short_host(&server.host),
+            },
+            Ok(reply) => ProbeResult {
+                id,
+                kind: "emby",
+                name,
+                status: ProbeStatus::Error,
+                latency_ms: Some(elapsed_ms(started)),
+                detail: format!("HTTP {}", reply.status().as_u16()),
+            },
+            Err(err) => ProbeResult {
+                id,
+                kind: "emby",
+                name,
+                status: ProbeStatus::Error,
+                latency_ms: Some(elapsed_ms(started)),
+                detail: if err.is_timeout() {
+                    "连接超时".into()
+                } else {
+                    "无法连接上游".into()
+                },
+            },
+        }
+    }))
+    .await
+}
+
+async fn probe_moviepilot(config: &Config) -> ProbeResult {
+    let Some(client) = MoviePilot::configured(&config.media_automation) else {
+        return ProbeResult {
+            id: "moviepilot".into(),
+            kind: "moviepilot",
+            name: "MoviePilot".into(),
+            status: ProbeStatus::Unconfigured,
+            latency_ms: None,
+            detail: "未配置 MoviePilot".into(),
+        };
+    };
+    let started = Instant::now();
+    match client.check().await {
+        Ok(()) => ProbeResult {
+            id: "moviepilot".into(),
+            kind: "moviepilot",
+            name: "MoviePilot".into(),
+            status: ProbeStatus::Ok,
+            latency_ms: Some(elapsed_ms(started)),
+            detail: short_host(client.origin),
+        },
+        Err(err) => ProbeResult {
+            id: "moviepilot".into(),
+            kind: "moviepilot",
+            name: "MoviePilot".into(),
+            status: ProbeStatus::Error,
+            latency_ms: Some(elapsed_ms(started)),
+            detail: err.into(),
+        },
+    }
+}
+
+async fn network_probe(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
+    if let Err(err) = authorize_request(&runtime, &request) {
+        return err.into_response();
+    }
+    let bytes = axum::body::to_bytes(request.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let probe: ProbeRequest = serde_json::from_slice(&bytes).unwrap_or_default();
+    let config = runtime.config();
+    let items = match probe.target {
+        ProbeTarget::All => {
+            let (tmdb, emby, mp) = tokio::join!(
+                probe_tmdb(&runtime),
+                probe_emby_servers(&config),
+                probe_moviepilot(&config),
+            );
+            let mut items = Vec::with_capacity(emby.len() + 2);
+            items.push(tmdb);
+            items.extend(emby);
+            items.push(mp);
+            items
+        }
+        ProbeTarget::Tmdb => vec![probe_tmdb(&runtime).await],
+        ProbeTarget::Emby => probe_emby_servers(&config).await,
+        ProbeTarget::Moviepilot => vec![probe_moviepilot(&config).await],
+    };
+    let checked_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "success": true,
+            "data": {
+                "checked_at": checked_at,
+                "items": items,
+            }
+        })),
+    )
+        .into_response()
+}
+
 async fn p115_test(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
     if let Err(err) = authorize_request(&runtime, &request) {
         return err.into_response();
@@ -1041,6 +1272,19 @@ mod tests {
         assert_eq!(
             cleared.emby_servers[0].management_api_key.as_deref(),
             Some("")
+        );
+    }
+
+    #[test]
+    fn probe_request_defaults_to_all_and_short_host_strips_paths() {
+        let default_req: ProbeRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_req.target, ProbeTarget::All);
+        let tmdb_req: ProbeRequest = serde_json::from_str(r#"{"target":"tmdb"}"#).unwrap();
+        assert_eq!(tmdb_req.target, ProbeTarget::Tmdb);
+        assert_eq!(short_host("http://127.0.0.1:8096/emby"), "127.0.0.1:8096");
+        assert_eq!(
+            short_host("https://media.example.com/web/index.html"),
+            "media.example.com"
         );
     }
 }

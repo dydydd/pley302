@@ -11,7 +11,6 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Datelike, Days, NaiveDate};
-use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify};
@@ -24,13 +23,15 @@ use crate::library::Library;
 use crate::moviepilot::{ActiveDownload, MoviePilot, Subscription};
 use crate::portal::{ApiError, ApiResult, require_session};
 use crate::series_feed::{LibraryFeed, SeasonScope, SeriesPlan, today};
-use crate::tmdb::{MediaKind, Tmdb};
+use crate::tmdb::{MediaKind, Tmdb, TmdbError};
 use crate::watch;
 
 const TICK_MS: i64 = 45_000;
 const DOWNLOAD_INTERVAL: Duration = Duration::from_secs(10);
 const DOWNLOAD_MAX_AGE: Duration = Duration::from_secs(35);
 const HOUR_MS: i64 = 3_600_000;
+const SCAN_RETRY_MS: i64 = 120_000;
+const TMDB_RATE_LIMIT: &str = TmdbError::RateLimited(0).message();
 const NO_EMBY_KEY: &str = "请在服务器配置中填写 Emby 管理 API Key";
 const NO_MOVIEPILOT: &str = "请在设置中配置 MoviePilot 地址和 API Key";
 
@@ -39,6 +40,7 @@ pub(crate) struct Coordinator {
     pub dispatch: Mutex<()>,
     notify: Notify,
     force_scan: AtomicBool,
+    scan_notify: Notify,
     downloads: RwLock<Option<DownloadSnapshot>>,
 }
 
@@ -85,12 +87,13 @@ impl Coordinator {
 
     fn scan(&self) {
         self.force_scan.store(true, Ordering::Release);
-        self.wake();
+        self.scan_notify.notify_one();
     }
 }
 
 pub(crate) fn spawn(runtime: &Arc<Runtime>) {
     spawn_downloads(runtime);
+    spawn_scans(runtime);
     let runtime = Arc::downgrade(runtime);
     tokio::spawn(async move {
         let mut interval = time::interval(Duration::from_millis(TICK_MS as u64));
@@ -100,16 +103,50 @@ pub(crate) fn spawn(runtime: &Arc<Runtime>) {
                 _ = interval.tick() => {}
                 _ = runtime.media_sync.notify.notified() => {}
             }
-            let force = runtime.media_sync.force_scan.swap(false, Ordering::AcqRel);
             let config = runtime.config();
             let tmdb = runtime.tmdb();
             let mut servers = HashSet::new();
             for server in config.enabled() {
                 let host = server.host.trim_end_matches('/');
                 if servers.insert(host)
-                    && let Err(err) = sync_server(&runtime, &config, server, &tmdb, force).await
+                    && let Err(err) = sync_server(&runtime, &config, server, &tmdb).await
                 {
                     tracing::warn!(port = server.proxy_port, %err, "media automation sync");
+                }
+            }
+        }
+    });
+}
+
+fn spawn_scans(runtime: &Arc<Runtime>) {
+    let runtime = Arc::downgrade(runtime);
+    tokio::spawn(async move {
+        let mut interval = time::interval(Duration::from_millis(TICK_MS as u64));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        while let Some(runtime) = runtime.upgrade() {
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = runtime.media_sync.scan_notify.notified() => {}
+            }
+            let force = runtime.media_sync.force_scan.swap(false, Ordering::AcqRel);
+            let config = runtime.config();
+            let tmdb = runtime.tmdb();
+            let mut hosts = HashSet::new();
+            for server in config.enabled() {
+                let host = server.host.trim_end_matches('/');
+                if !hosts.insert(host) {
+                    continue;
+                }
+                let Ok(token) = runtime.management_key(server) else {
+                    continue;
+                };
+                if token.is_empty() {
+                    continue;
+                }
+                let emby = LibraryFeed::new(host, &token);
+                if let Err(err) = scan_library(&runtime.library(), host, &emby, &tmdb, force).await
+                {
+                    tracing::warn!(port = server.proxy_port, %err, "missing episode scan");
                 }
             }
         }
@@ -141,7 +178,6 @@ async fn sync_server(
     config: &Config,
     server: &EmbyServer,
     tmdb: &Tmdb<'_>,
-    force: bool,
 ) -> Result<(), String> {
     let db = runtime.library();
     let host = server.host.trim_end_matches('/');
@@ -170,7 +206,6 @@ async fn sync_server(
         });
         db.note_automation(&job, state, &message, target.as_ref(), watch::now_ms())?;
     }
-    scan_library(&db, host, &emby, tmdb, force).await?;
     verify_repairs(&db, host, &emby).await?;
     if let Some(pilot) = pilot {
         repair(
@@ -211,7 +246,9 @@ async fn inspect_request(
         });
     }
     if target.is_none() {
-        let plan = SeriesPlan::load(tmdb, job.tmdb_id, SeasonScope::Recent).await?;
+        let plan = SeriesPlan::load(tmdb, job.tmdb_id, SeasonScope::Recent)
+            .await
+            .map_err(|err| err.message())?;
         *target = plan.seasons.into_iter().find_map(|season| {
             let episodes: Vec<i32> = season
                 .episodes
@@ -314,51 +351,61 @@ async fn scan_library(
 ) -> Result<(), String> {
     let now = watch::now_ms();
     let previous = db.scan_progress(host)?;
-    if !force
-        && previous
-            .as_ref()
-            .is_some_and(|progress| progress.next_at > now)
-    {
+    if previous.as_ref().is_some_and(|progress| {
+        progress.next_at > now
+            && (!force
+                || progress.error == TMDB_RATE_LIMIT
+                || (progress.next_offset > 0 && progress.error.is_empty()))
+    }) {
         return Ok(());
     }
     let offset = previous.as_ref().map_or(0, |progress| progress.next_offset);
     let last = previous.as_ref().map_or(0, |progress| progress.last_scan);
     if !tmdb.is_configured() {
-        return db.save_scan(host, offset, now + HOUR_MS, last, "请先配置 TMDB 密钥");
+        return db.save_scan(
+            host,
+            offset,
+            now + HOUR_MS,
+            last,
+            TmdbError::NotConfigured.message(),
+        );
     }
     let page = match emby.ongoing(offset).await {
         Ok(page) => page,
-        Err(err) => return db.save_scan(host, offset, now + 5 * TICK_MS, last, err),
+        Err(err) => return db.save_scan(host, offset, watch::now_ms() + SCAN_RETRY_MS, last, err),
     };
-    let mut results = stream::iter(page.shows.into_iter().map(|show| async move {
-        let plan = SeriesPlan::load(tmdb, show.tmdb_id, SeasonScope::OngoingSeries).await?;
+    for (index, show) in page.shows {
+        let plan = match SeriesPlan::load(tmdb, show.tmdb_id, SeasonScope::OngoingSeries).await {
+            Ok(plan) => plan,
+            Err(TmdbError::NotFound) => {
+                tracing::debug!(tmdb_id = show.tmdb_id, "TMDB series not found during scan");
+                continue;
+            }
+            Err(err) => {
+                let now = watch::now_ms();
+                let retry_at = match err {
+                    TmdbError::RateLimited(retry_at) => retry_at,
+                    TmdbError::InvalidCredential | TmdbError::NotConfigured => now + HOUR_MS,
+                    _ => now + SCAN_RETRY_MS,
+                };
+                return db.save_scan(host, index, retry_at, last, err.message());
+            }
+        };
         for season in plan.seasons {
-            let episodes = emby.episodes(&show.id, season.number).await?;
-            db.save_episodes(host, &show, &season, &episodes, now)?;
-        }
-        Ok::<_, String>(())
-    }))
-    .buffer_unordered(4);
-    let mut error = None;
-    while let Some(result) = results.next().await {
-        if let Err(err) = result {
-            error = Some(err);
+            let episodes = match emby.episodes(&show.id, season.number).await {
+                Ok(episodes) => episodes,
+                Err(err) => {
+                    return db.save_scan(host, index, watch::now_ms() + SCAN_RETRY_MS, last, err);
+                }
+            };
+            db.save_episodes(host, &show, &season, &episodes, watch::now_ms())?;
         }
     }
-    let next = page.next.unwrap_or(0);
-    let wait = if next != 0 {
-        TICK_MS
-    } else if error.is_some() {
-        HOUR_MS
-    } else {
-        6 * HOUR_MS
-    };
-    let last = if next == 0 && error.is_none() {
-        now
-    } else {
-        last
-    };
-    db.save_scan(host, next, now + wait, last, error.as_deref().unwrap_or(""))
+    let now = watch::now_ms();
+    match page.next {
+        Some(next) => db.save_scan(host, next, now + TICK_MS, last, ""),
+        None => db.save_scan(host, 0, now + 6 * HOUR_MS, now, ""),
+    }
 }
 
 async fn verify_repairs(db: &Library, host: &str, emby: &LibraryFeed<'_>) -> Result<(), String> {
@@ -779,9 +826,8 @@ mod tests {
         let port = server.proxy_port;
         let missing = format!("/api/v1/media-automation/missing/{port}");
         let repair = format!("/api/v1/media-automation/repair/{port}/42/2");
-        sync_server(&runtime, &config, server, &tmdb, true)
-            .await
-            .unwrap();
+        let emby = LibraryFeed::new(&host, "emby-test");
+        scan_library(&db, &host, &emby, &tmdb, true).await.unwrap();
         assert_eq!(state.added.load(Ordering::Relaxed), 0);
         let data = call(&app, "GET", &missing, ADMIN, Value::Null).await.2;
         assert_eq!(data["total"], 1);
@@ -813,9 +859,7 @@ mod tests {
             1
         );
         for _ in 0..2 {
-            sync_server(&runtime, &config, server, &tmdb, false)
-                .await
-                .unwrap();
+            sync_server(&runtime, &config, server, &tmdb).await.unwrap();
         }
         assert_eq!(state.added.load(Ordering::Relaxed), 2);
         assert_eq!(state.searched.load(Ordering::Relaxed), 2);
@@ -894,9 +938,7 @@ mod tests {
 
         state.imported.store(true, Ordering::Relaxed);
         for _ in 0..2 {
-            sync_server(&runtime, &config, server, &tmdb, false)
-                .await
-                .unwrap();
+            sync_server(&runtime, &config, server, &tmdb).await.unwrap();
         }
         let queue = call(&app, "GET", "/api/v1/requests", ADMIN, Value::Null)
             .await
@@ -1024,6 +1066,110 @@ mod tests {
                 .count(),
             1
         );
+        task.abort();
+    }
+    #[derive(Default)]
+    struct ScanFixture {
+        rate_limited: AtomicBool,
+        offsets: Mutex<Vec<i32>>,
+        paths: Mutex<Vec<(String, Instant)>>,
+    }
+
+    async fn scan_upstream(State(state): State<Arc<ScanFixture>>, request: Request) -> Response {
+        let path = request.uri().path();
+        if path.starts_with("/tv/") {
+            state.paths.lock().await.push((path.into(), Instant::now()));
+        }
+        let reply = match path {
+            "/Items" => {
+                let offset =
+                    url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+                        .find_map(|(key, value)| {
+                            (key == "StartIndex").then(|| value.parse::<i32>().unwrap())
+                        })
+                        .unwrap();
+                state.offsets.lock().await.push(offset);
+                let mut shows = Vec::new();
+                if offset == 0 {
+                    shows
+                        .push(json!({"Id":"first","Name":"Completed","ProviderIds":{"Tmdb":"41"}}));
+                }
+                shows.push(json!({"Id":"second","Name":"Continuing","ProviderIds":{"Tmdb":"42"}}));
+                json!({"Items":shows,"TotalRecordCount":2})
+            }
+            "/tv/41" => json!({"status":"Ended"}),
+            "/tv/42" => json!({"in_production":true,"seasons":[{"season_number":2}]}),
+            "/tv/42/season/2" if state.rate_limited.load(Ordering::Relaxed) => {
+                return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "90")])
+                    .into_response();
+            }
+            "/tv/42/season/2" => json!({"episodes":[{"episode_number":1,
+                "air_date":(today() - Days::new(1)).to_string()}]}),
+            "/Shows/second/Episodes" => json!({"Items":[],"TotalRecordCount":0}),
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        Json(reply).into_response()
+    }
+
+    #[tokio::test]
+    async fn scan_resumes_after_rate_limit_and_manual_scan_respects_cooldown() {
+        use crate::tmdb::TmdbThrottle;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(ScanFixture::default());
+        state.rate_limited.store(true, Ordering::Relaxed);
+        let app = Router::new()
+            .fallback(any(scan_upstream))
+            .with_state(state.clone());
+        let task = tokio::spawn(axum::serve(listener, app).into_future());
+        let db = Library::memory(0).unwrap();
+        let http = reqwest::Client::new();
+        let throttle = TmdbThrottle::default();
+        let tmdb = Tmdb::new(&http, "fake-token".into(), &throttle).with_origin(&host);
+        let emby = LibraryFeed::new(&host, "fake-emby");
+        scan_library(&db, &host, &emby, &tmdb, false).await.unwrap();
+
+        let paused = db.scan_progress(&host).unwrap().unwrap();
+        assert_eq!(paused.next_offset, 1);
+        assert_eq!(paused.last_scan, 0);
+        assert_eq!(paused.error, TMDB_RATE_LIMIT);
+        assert!((88_000..=90_000).contains(&(paused.next_at - watch::now_ms())));
+        assert!(
+            matches!(tmdb.get("/tv/42", &[]).await, Err(TmdbError::RateLimited(at)) if at == paused.next_at)
+        );
+
+        let restarted = TmdbThrottle::default();
+        let tmdb = Tmdb::new(&http, "fake-token".into(), &restarted).with_origin(&host);
+        scan_library(&db, &host, &emby, &tmdb, true).await.unwrap();
+        assert_eq!(&*state.offsets.lock().await, &[0]);
+        {
+            let paths = state.paths.lock().await;
+            assert_eq!(paths.len(), 3);
+            assert!(
+                paths
+                    .windows(2)
+                    .all(|pair| pair[1].1 - pair[0].1 >= Duration::from_millis(900))
+            );
+        }
+
+        db.save_scan(
+            &host,
+            paused.next_offset,
+            watch::now_ms() - 1,
+            0,
+            TMDB_RATE_LIMIT,
+        )
+        .unwrap();
+        state.rate_limited.store(false, Ordering::Relaxed);
+        scan_library(&db, &host, &emby, &tmdb, false).await.unwrap();
+        assert_eq!(&*state.offsets.lock().await, &[0, 1]);
+        let complete = db.scan_progress(&host).unwrap().unwrap();
+        assert_ne!(complete.last_scan, 0);
+        assert_eq!(complete.next_offset, 0);
+        assert!(complete.error.is_empty());
+        let (count, _) = db.missing_page(&host, today(), 1, false).unwrap();
+        assert_eq!(count, 1);
         task.abort();
     }
 }

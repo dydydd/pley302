@@ -73,28 +73,36 @@ function Servers({ servers, onEdit, canManageCredentials }) {
 
   return <Panel title="媒体服务器"
     actions={<Button icon={Plus} onClick={() => setEditing(-1)}>添加服务器</Button>}>
-    {servers.length ? <div className="server-grid">{servers.map((server, index) => <article className="server-card" key={index}>
-      <header>
-        <span className="list-icon"><Server size={20} aria-hidden="true" /></span>
-        <div><h3>{server.name || '未命名'}</h3><small>{server.host} → :{server.proxy_port}</small></div>
-        <Badge tone={server.switch ? 'success' : 'neutral'}>{server.switch ? '已启用' : '已停用'}</Badge>
-      </header>
-      <dl>
-        <div><dt>路径替换</dt><dd>{(server.filepath_mapping ?? '').split('\n').filter(Boolean).length} 条</dd></div>
-        <div><dt>strm 目录</dt><dd>{(server.library_roots ?? '').split('\n').find(Boolean) || '—'}</dd></div>
-        <div><dt>公网地址</dt><dd>{server.public_address || '—'}</dd></div>
-        {canManageCredentials && <div><dt>管理 API Key</dt>
-          <dd>{server.clear_management_api_key ? '待清除' : server.management_api_key ? '待验证' : server.management_key_set ? '已配置' : '待配置'}</dd>
-        </div>}
-      </dl>
-      <footer className="actions">
-        <Button onClick={() => setEditing(index)}>编辑</Button>
-        <Button variant="ghost" onClick={() => onEdit((next) => { next.emby_servers[index].switch = !server.switch; })}>
-          {server.switch ? '停用' : '启用'}
-        </Button>
-        <Button variant="ghost" onClick={() => setRemoving(index)}>删除</Button>
-      </footer>
-    </article>)}</div> : <Empty icon={Server}>还没有服务器。点击「添加服务器」创建配置。</Empty>}
+    {servers.length ? <div className="server-grid">{servers.map((server, index) => {
+      const mappingCount = (server.filepath_mapping ?? '').split('\n').filter(Boolean).length;
+      const strmRoot = (server.library_roots ?? '').split('\n').find(Boolean);
+      const keyState = server.clear_management_api_key ? '待清除' : server.management_api_key ? '待验证' : server.management_key_set ? '已配置' : '待配置';
+      return <article className="server-card" key={index}>
+        <header>
+          <span className={`status-dot ${server.switch ? 'status-dot--ok' : 'status-dot--muted'}`} aria-hidden="true" />
+          <div><h3>{server.name || '未命名'}</h3></div>
+          <Badge tone={server.switch ? 'success' : 'neutral'}>{server.switch ? '已启用' : '已停用'}</Badge>
+        </header>
+        <div className="server-route">
+          <code>{server.host}</code>
+          <span className="muted">→</span>
+          <code className="server-port">:{server.proxy_port}</code>
+        </div>
+        <div className="server-facts">
+          <div><span className="muted">路径替换</span><strong>{mappingCount} 条</strong></div>
+          <div><span className="muted">strm 目录</span><strong title={strmRoot}>{strmRoot || '—'}</strong></div>
+          <div><span className="muted">公网地址</span><strong title={server.public_address}>{server.public_address || '—'}</strong></div>
+          {canManageCredentials && <div><span className="muted">管理 Key</span><strong>{keyState}</strong></div>}
+        </div>
+        <footer className="actions">
+          <Button onClick={() => setEditing(index)}>编辑配置</Button>
+          <Button variant="ghost" onClick={() => onEdit((next) => { next.emby_servers[index].switch = !server.switch; })}>
+            {server.switch ? '停用' : '启用'}
+          </Button>
+          <Button variant="ghost" onClick={() => setRemoving(index)}>删除</Button>
+        </footer>
+      </article>;
+    })}</div> : <Empty icon={Server}>还没有服务器。点击「添加服务器」创建配置。</Empty>}
     {editing != null && <ServerEditor server={servers[editing] ?? defaultServer} isNew={editing === -1} canManageCredentials={canManageCredentials} onClose={() => setEditing(null)}
       onSave={(server) => {
         onEdit((next) => {
@@ -192,21 +200,30 @@ function Settings({ settings, onEdit, canManageCredentials }) {
       onEdit((next) => { next.server[key] = value; });
     },
   });
-  return <div className="settings-stack">
-    <Panel title="访问与求片">
-      <div className="panel-body form-grid">
+  return <div className="settings-sections">
+    <section className="settings-row">
+      <div className="settings-row-info">
+        <h2>访问与求片</h2>
+        <p className="muted">配置本地管理员登录凭据与 TMDB 片库元数据密钥。</p>
+      </div>
+      <div className="panel"><div className="panel-body form-grid">
         <Field label="本地管理员用户名"><input {...field('admin_username')} spellCheck={false} maxLength={128} /></Field>
         <Field label="本地管理员密码与 API 令牌"><input {...field('admin_token')} type="password" autoComplete="new-password" placeholder="留空保留现有令牌" /></Field>
-        <Field label="TMDB API Key 或读取令牌" hint={settings.tmdb_token_set ? '已配置，留空保留现有凭据。' : '填写 API Key 或 API 读取令牌以启用求片。'}>
+        <Field label="TMDB API Key 或读取令牌" className="field--full" hint={settings.tmdb_token_set ? '已配置，留空保留现有凭据。' : '填写 API Key 或 API 读取令牌以启用求片。'}>
           <input value={settings.tmdb_token ?? ''} type="password" autoComplete="off" onChange={(event) => {
             const value = event.target.value;
             onEdit((next) => { next.tmdb_token = value; });
           }} />
         </Field>
+      </div></div>
+    </section>
+
+    {canManageCredentials && <section className="settings-row">
+      <div className="settings-row-info">
+        <h2>MoviePilot 自动化</h2>
+        <p className="muted">对接 MoviePilot v3，用于求片自动下载与连载剧缺集补全。</p>
       </div>
-    </Panel>
-    {canManageCredentials && <Panel title="MoviePilot">
-      <div className="panel-body form-stack">
+      <div className="panel"><div className="panel-body form-stack">
         <div className="form-grid">
           <Field label="MoviePilot v3 地址" hint="填写 pley302 可访问的 MoviePilot 地址。">
             <input type="url" placeholder="http://192.168.1.10:3000" value={automation.moviepilot_url ?? ''}
@@ -217,38 +234,49 @@ function Settings({ settings, onEdit, canManageCredentials }) {
               onChange={(event) => setAutomation('moviepilot_key', event.target.value)} />
           </Field>
         </div>
-        <div>
+        <div className="settings-toggle-block">
           <Check checked={Boolean(automation.auto_repair)} onChange={(event) => setAutomation('auto_repair', event.target.checked)}>
             自动补全扫描到的缺集
           </Check>
           <p className="muted">开启后，扫描发现的缺集会自动按季交给 MoviePilot。求片仍需要管理员审批。</p>
         </div>
+      </div></div>
+    </section>}
+
+    {canManageCredentials && <section className="settings-row">
+      <div className="settings-row-info">
+        <h2>播放地区</h2>
+        <p className="muted">本地解析播放 IP 所属国家与地区，用于实时播放与地区热力图。</p>
       </div>
-    </Panel>}
-    {canManageCredentials && <Panel title="播放地区">
-      <div className="panel-body form-grid">
-        <Field label="GeoIP 数据库路径" hint="填写服务器上 City 或 Country .mmdb 文件的路径。地区在本机查询。">
+      <div className="panel"><div className="panel-body">
+        <Field label="GeoIP 数据库路径" hint="填写服务器上 City 或 Country .mmdb 文件的路径，地区完全在本机查询。">
           <input {...field('geoip_database')} placeholder="/data/geoip.mmdb" spellCheck={false} />
         </Field>
+      </div></div>
+    </section>}
+
+    <section className="settings-row">
+      <div className="settings-row-info">
+        <h2>缓存与调优</h2>
+        <p className="muted">控制 302 直链复用窗口、目录索引过期、本地 SQLite 存储与兼容开关。</p>
       </div>
-    </Panel>}
-    <Panel title="缓存与调优">
-      <div className="panel-body form-stack">
+      <div className="panel"><div className="panel-body form-stack">
         <div className="form-grid">
           {numericFields.map(({ key, label, hint, min = 0 }) => <Field label={label} hint={hint} key={key}>
             <input {...field(key)} type="number" min={min} />
           </Field>)}
-          <Field label="SQLite 数据文件" hint="保存目录索引、用户绑定、观影记录和求片。">
+          <Field label="SQLite 数据文件" className="field--full" hint="保存目录索引、用户绑定、观影记录和求片。">
             <input {...field('file_id_cache_file')} />
           </Field>
         </div>
+        <div className="form-divider" />
         <div className="actions checkbox-actions">{Object.entries(toggles).map(([key, label]) => <Check key={key}
           checked={Boolean(server[key])} onChange={(event) => {
             const value = event.target.checked;
             onEdit((next) => { next.server[key] = value; });
           }}>{label}</Check>)}</div>
-      </div>
-    </Panel>
+      </div></div>
+    </section>
   </div>;
 }
 
@@ -256,18 +284,25 @@ function Drive({ settings, onEdit }) {
   const p115 = settings.p115;
   const update = (key, value) => onEdit((next) => { next.p115[key] = value; });
 
-  return <div className="split-grid">
-    <Panel title="115 主号" actions={<Configured status={p115.cookie_set} />}>
+  return <div className="drive-layout">
+    <Panel title="主号凭据" actions={<Configured status={p115.cookie_set} />}>
       <div className="panel-body form-stack">
-        <Field label="主号 Cookie" hint={p115.cookie_hint || '留空保留当前配置。'}>
-          <textarea value={p115.cookie ?? ''} placeholder={cookiePlaceholder} autoComplete="off" spellCheck={false}
+        <Field label="主号 Cookie" hint={p115.cookie_hint || '留空保留当前配置。保存并应用后生效。'}>
+          <textarea rows={4} value={p115.cookie ?? ''} placeholder={cookiePlaceholder} autoComplete="off" spellCheck={false}
             onChange={(event) => update('cookie', event.target.value)} />
         </Field>
         <ConnectionTest cookie={p115.cookie} />
-        <div className="form-divider" />
-        <Field label="接口 User-Agent" hint="播放器请求没有提供 User-Agent 时使用。">
-          <textarea value={p115.user_agent ?? ''} onChange={(event) => update('user_agent', event.target.value)} />
+      </div>
+    </Panel>
+    <Panel title="请求标识与说明">
+      <div className="panel-body form-stack">
+        <Field label="默认接口 User-Agent" hint="当播放器请求未携带 User-Agent 时使用此标识向 115 换取直链。">
+          <textarea rows={3} value={p115.user_agent ?? ''} onChange={(event) => update('user_agent', event.target.value)} />
         </Field>
+        <div className="form-divider" />
+        <p className="muted" style={{ fontSize: 13 }}>
+          主号用于服务端检索目录与解析影片文件 ID；普通用户在「用户面板 → 我的账户」中扫码绑定个人 115 账号后，播放流量将走各自网盘直链。
+        </p>
       </div>
     </Panel>
   </div>;

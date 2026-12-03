@@ -1,5 +1,7 @@
 import { cloneElement, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { CheckCircle2, ChevronLeft, ChevronRight, CircleAlert, Clapperboard, Info, LogOut, Menu, Moon, Sun, X } from 'lucide-react';
+import {
+  CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Clapperboard, Info, LogOut, Menu, Moon, Sun, X,
+} from 'lucide-react';
 
 const ToastContext = createContext(() => {});
 
@@ -99,9 +101,9 @@ export function useTheme() {
       const saved = localStorage.getItem('pley302_theme');
       if (saved === 'light' || saved === 'dark') return saved;
     } catch {
-      // Use the browser preference if storage is unavailable.
+      // Fall back to the default light theme if storage is unavailable.
     }
-    return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    return 'light';
   });
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -125,10 +127,10 @@ export function Button({ children, icon: Icon, variant = 'default', className = 
   </button>;
 }
 
-export function Brand({ label }) {
+export function Brand({ label, minimal = false }) {
   return <div className="brand">
-    <span className="brand-mark"><Clapperboard aria-hidden="true" size={23} /></span>
-    <span className="brand-name"><strong>pley302</strong><small>{label}</small></span>
+    <span className="brand-mark" aria-hidden="true"><Clapperboard size={17} /></span>
+    <span className="brand-name"><strong>pley302</strong>{!minimal && label && <small>{label}</small>}</span>
   </div>;
 }
 
@@ -138,7 +140,61 @@ export function ThemeButton({ theme, toggle }) {
     title={label} aria-label={label} onClick={toggle} />;
 }
 
-export function Shell({ label, groups, page, onNavigate, profile, link, theme, onLogout, tools, children }) {
+function AccountMenu({ profile, link, onLogout }) {
+  const [open, setOpen] = useState(false);
+  const root = useRef(null);
+  const initial = [...profile.username][0]?.toUpperCase() || 'P';
+
+  useEffect(() => {
+    if (!open) return;
+    function onPointerDown(event) {
+      if (!root.current?.contains(event.target)) setOpen(false);
+    }
+    function onKeyDown(event) {
+      if (event.key === 'Escape') setOpen(false);
+    }
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  return <div className="popover-anchor" ref={root}>
+    <button type="button" className="account-menu-trigger" aria-haspopup="menu" aria-expanded={open}
+      aria-label={`账户菜单：${profile.username}`} onClick={() => setOpen((v) => !v)}>
+      <span className="avatar" aria-hidden="true">{initial}</span>
+      <span className="account-menu-name">{profile.username}</span>
+      <ChevronDown size={14} className="account-menu-caret" aria-hidden="true" />
+    </button>
+    {open && <div className="topbar-popover account-popover" role="menu">
+      <div className="account-popover-head">
+        <span className="avatar avatar--lg" aria-hidden="true">{initial}</span>
+        <div className="account-popover-info">
+          <strong title={profile.username}>{profile.username}</strong>
+          <small className="muted">{profile.server || '本地管理员'}</small>
+        </div>
+        <Badge tone="info">{profile.media ? '媒体管理' : '本地管理'}</Badge>
+      </div>
+      <div className="account-popover-actions">
+        {link && <a className="popover-item" role="menuitem" href={link.href} onClick={() => setOpen(false)}>
+          <link.icon size={15} aria-hidden="true" /><span>{link.label}</span>
+          <ChevronRight size={14} className="nav-arrow" aria-hidden="true" />
+        </a>}
+        <button type="button" className="popover-item popover-item--danger" role="menuitem"
+          onClick={() => { setOpen(false); onLogout(); }}>
+          <LogOut size={15} aria-hidden="true" /><span>退出登录</span>
+        </button>
+      </div>
+    </div>}
+  </div>;
+}
+
+export function Shell({
+  label, groups, page, onNavigate, profile, link, theme, onLogout, tools,
+  version, versionTitle, online = true, layout = 'sidebar', children,
+}) {
   const [menu, setMenu] = useState(false);
   const [collapsed, setCollapsed] = useState(() => {
     try {
@@ -150,7 +206,12 @@ export function Shell({ label, groups, page, onNavigate, profile, link, theme, o
   const main = useRef(null);
   const menuButton = useRef(null);
   const firstLink = useRef(null);
-  const active = groups.flatMap((group) => group.items).find((item) => item.id === page);
+  const allItems = groups.flatMap((group) => group.items);
+  const active = allItems.find((item) => item.id === page) ?? allItems[0];
+  const initial = [...profile.username][0]?.toUpperCase() || 'P';
+  const versionText = version ? (version.startsWith('v') ? version : 'v' + version) : '—';
+  const shortVersion = version ? 'v' + version.split('.').slice(0, 2).join('.') : '—';
+
   useEffect(() => {
     if (menu) firstLink.current?.focus();
   }, [menu]);
@@ -174,6 +235,85 @@ export function Shell({ label, groups, page, onNavigate, profile, link, theme, o
     main.current?.focus({ preventScroll: true });
   }
 
+  const drawer = <aside className={`sidebar ${menu ? 'sidebar--open' : ''}`} id="workspace-navigation">
+    <Brand label={label} />
+    {layout === 'sidebar' && <button type="button" className="sidebar-collapse" aria-label={collapsed ? '展开侧边栏' : '折叠侧边栏'}
+      title={collapsed ? '展开侧边栏' : '折叠侧边栏'} onClick={toggleCollapsed}>
+      {collapsed ? <ChevronRight size={14} aria-hidden="true" /> : <ChevronLeft size={14} aria-hidden="true" />}
+    </button>}
+    <nav aria-label={label}>
+      {groups.map((group, groupIndex) => <div className="nav-group" key={group.label ?? group.items[0].id}>
+        {group.label && <p>{group.label}</p>}
+        {group.items.map(({ id, label: text, icon: Icon }, index) => <button
+          ref={groupIndex === 0 && index === 0 ? firstLink : undefined}
+          type="button" key={id} title={layout === 'sidebar' && collapsed ? text : undefined}
+          aria-current={id === page ? 'page' : undefined} onClick={() => select(id)}>
+          <Icon size={18} aria-hidden="true" /><span>{text}</span>
+        </button>)}
+      </div>)}
+      {link && <div className="nav-group nav-switch"><a href={link.href} title={layout === 'sidebar' && collapsed ? link.label : undefined}>
+        <link.icon size={18} aria-hidden="true" /><span>{link.label}</span><ChevronRight className="nav-arrow" size={15} aria-hidden="true" />
+      </a></div>}
+    </nav>
+    {layout === 'sidebar' ? <div className="sidebar-footer sidebar-version" title={versionTitle ? `${versionText} · ${versionTitle}` : versionText}>
+      <span className={`status-dot ${online ? 'status-dot--ok' : 'status-dot--warn'}`} aria-hidden="true" />
+      <span className="sidebar-version-name">pley302</span>
+      <code className="sidebar-version-tag tabular">{collapsed ? shortVersion : versionText}</code>
+    </div> : <div className="sidebar-footer">
+      <span className="avatar" aria-hidden="true">{initial}</span>
+      <div className="identity"><strong title={profile.username}>{profile.username}</strong><small>{profile.server}</small></div>
+    </div>}
+  </aside>;
+
+  const overlay = menu && <button type="button" className="menu-overlay" aria-label="关闭导航" tabIndex={-1} onClick={() => {
+    setMenu(false);
+    menuButton.current?.focus();
+  }} />;
+
+  if (layout === 'topnav') {
+    return <div className="shell shell--topnav" onKeyDown={(event) => {
+      if (event.key === 'Escape' && menu) {
+        setMenu(false);
+        menuButton.current?.focus();
+      }
+    }}>
+      <a className="skip-link" href="#main">跳到主要内容</a>
+      <header className="topnav">
+        <div className="topnav-inner">
+          <div className="topnav-left">
+            <Button ref={menuButton} className="icon-button topnav-menu-button" variant="ghost" icon={menu ? X : Menu}
+              aria-label={menu ? '关闭导航' : '打开导航'} aria-controls="workspace-navigation" aria-expanded={menu}
+              onClick={() => setMenu(!menu)} />
+            <Brand label={label} minimal />
+          </div>
+          <nav className="topnav-links" aria-label={label}>
+            {allItems.map(({ id, label: text, shortLabel }) => (
+              <button type="button" key={id} aria-current={id === page ? 'page' : undefined} onClick={() => select(id)}>
+                <span>{shortLabel ?? text}</span>
+              </button>
+            ))}
+          </nav>
+          <div className="topnav-right">
+            {link && <a className="button button--ghost topnav-switch" href={link.href}>
+              <link.icon size={15} aria-hidden="true" /><span>{link.label}</span>
+            </a>}
+            {tools}
+            <ThemeButton {...theme} />
+            <span className="topbar-divider" aria-hidden="true" />
+            <button type="button" className="topnav-user" title={`${profile.username} · ${profile.server || '本地'}`}
+              onClick={() => select('account')}>
+              <span className="avatar" aria-hidden="true">{initial}</span>
+            </button>
+            <Button variant="ghost" icon={LogOut} className="icon-button" aria-label="退出登录" title="退出登录" onClick={onLogout} />
+          </div>
+        </div>
+      </header>
+      {drawer}
+      {overlay}
+      <main className="content content--portal" id="main" ref={main} tabIndex={-1}>{children}</main>
+    </div>;
+  }
+
   return <div className={`shell ${collapsed ? 'shell--collapsed' : ''}`} onKeyDown={(event) => {
     if (event.key === 'Escape' && menu) {
       setMenu(false);
@@ -181,35 +321,8 @@ export function Shell({ label, groups, page, onNavigate, profile, link, theme, o
     }
   }}>
     <a className="skip-link" href="#main">跳到主要内容</a>
-    <aside className={`sidebar ${menu ? 'sidebar--open' : ''}`} id="workspace-navigation">
-      <Brand label={label} />
-      <button type="button" className="sidebar-collapse" aria-label={collapsed ? '展开侧边栏' : '折叠侧边栏'}
-        title={collapsed ? '展开侧边栏' : '折叠侧边栏'} onClick={toggleCollapsed}>
-        {collapsed ? <ChevronRight size={14} aria-hidden="true" /> : <ChevronLeft size={14} aria-hidden="true" />}
-      </button>
-      <nav aria-label={label}>
-        {groups.map((group, groupIndex) => <div className="nav-group" key={group.label ?? group.items[0].id}>
-          {group.label && <p>{group.label}</p>}
-          {group.items.map(({ id, label: text, icon: Icon }, index) => <button
-            ref={groupIndex === 0 && index === 0 ? firstLink : undefined}
-            type="button" key={id} title={collapsed ? text : undefined}
-            aria-current={id === page ? 'page' : undefined} onClick={() => select(id)}>
-            <Icon size={18} aria-hidden="true" /><span>{text}</span>
-          </button>)}
-        </div>)}
-        {link && <div className="nav-group nav-switch"><a href={link.href} title={collapsed ? link.label : undefined}>
-          <link.icon size={18} aria-hidden="true" /><span>{link.label}</span><ChevronRight className="nav-arrow" size={15} aria-hidden="true" />
-        </a></div>}
-      </nav>
-      <div className="sidebar-footer">
-        <span className="avatar" aria-hidden="true">{[...profile.username][0]?.toUpperCase() || 'P'}</span>
-        <div className="identity"><strong title={profile.username}>{profile.username}</strong><small>{profile.server}</small></div>
-      </div>
-    </aside>
-    {menu && <button type="button" className="menu-overlay" aria-label="关闭导航" tabIndex={-1} onClick={() => {
-      setMenu(false);
-      menuButton.current?.focus();
-    }} />}
+    {drawer}
+    {overlay}
     <div className="workspace">
       <header className="topbar">
         <Button ref={menuButton} className="icon-button menu-button" variant="ghost" icon={menu ? X : Menu}
@@ -220,7 +333,7 @@ export function Shell({ label, groups, page, onNavigate, profile, link, theme, o
           {tools}
           <ThemeButton {...theme} />
           <span className="topbar-divider" aria-hidden="true" />
-          <Button variant="ghost" icon={LogOut} onClick={onLogout}>退出</Button>
+          <AccountMenu profile={profile} link={link} onLogout={onLogout} />
         </div>
       </header>
       <main className="content" id="main" ref={main} tabIndex={-1}>{children}</main>
@@ -247,13 +360,14 @@ export function Panel({ title, actions, children, className = '', tone = '', sea
   </section>;
 }
 
-export function Metric({ label, value, icon: Icon, tone = 'sky' }) {
+export function Metric({ label, value, sub, icon: Icon, tone = 'sky' }) {
   return <div className={`metric metric--${tone}`}>
-    <div className="metric-copy">
-      <div className="metric-label">{label}</div>
-      <strong>{value}</strong>
+    <div className="metric-head">
+      <span className="metric-label">{label}</span>
+      {Icon && <Icon className="metric-glyph" size={15} aria-hidden="true" />}
     </div>
-    {Icon && <span className="metric-icon" aria-hidden="true"><Icon size={20} /></span>}
+    <strong className="tabular">{value}</strong>
+    {sub && <span className="metric-sub">{sub}</span>}
   </div>;
 }
 
@@ -268,8 +382,8 @@ export function Empty({ children, icon: Icon }) {
 }
 
 export function DashedEmpty({ icon: Icon, title, description }) {
-  return <div className="dashed-empty">
-    {Icon && <span className="dashed-empty-icon" aria-hidden="true"><Icon size={22} /></span>}
+  return <div className="empty-state">
+    {Icon && <Icon className="empty-state-icon" size={22} aria-hidden="true" />}
     <strong>{title}</strong>
     {description && <p>{description}</p>}
   </div>;

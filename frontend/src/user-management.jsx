@@ -43,7 +43,7 @@ export function UserManagement({ onServers, onSettings }) {
   const [tab, setTab] = useState('users');
 
   return <>
-    <PageHeading title="用户管理" actions={servers.length > 1 && <SelectMenu aria-label="媒体服务器"
+    <PageHeading eyebrow="ACCOUNTS" title="用户管理" actions={servers.length > 1 && <SelectMenu aria-label="媒体服务器"
       value={port} options={servers.map((server) => [server.port, server.name])} onChange={setSelected} />} />
     <ResourceState resource={sources} loading="正在读取媒体服务器…">{() => port == null
       ? <Empty icon={Users}>请先启用一台媒体服务器。</Empty>
@@ -75,10 +75,10 @@ function ServerAccounts({ port, tab, onTab, onServers, onSettings }) {
       <Metric label="正在观看的用户" value={active.data?.viewers ?? '—'} icon={Users} tone="emerald" />
       <Metric label="已绑定个人 115" value={bound_accounts ?? '—'} icon={Cloud} tone="violet" />
     </div>
-    <div className="toolbar-card account-admin-toolbar">
-      <nav aria-label="用户管理分类" className="actions">
-        {Object.entries(tabs).map(([key, label]) => <Button key={key}
-          aria-pressed={key === tab} variant={key === tab ? 'primary' : 'ghost'} onClick={() => onTab(key)}>{label}</Button>)}
+    <div className="tab-strip">
+      <nav aria-label="用户管理分类" className="tab-strip-nav">
+        {Object.entries(tabs).map(([key, label]) => <button type="button" key={key}
+          aria-pressed={key === tab} onClick={() => onTab(key)}>{label}</button>)}
       </nav>
       {!configured && <Button icon={KeyRound} onClick={onServers}>前往服务器配置</Button>}
     </div>
@@ -113,13 +113,16 @@ function AccountsTable({ path, users, templates }) {
     <ResourceState resource={users} loading="正在读取上游账号…">{() => <>
       <div className="panel-body account-admin-search">
         <label className="search-field"><ListFilter size={16} aria-hidden="true" />
-          <input type="search" aria-label="搜索用户名" placeholder="搜索用户名" value={filter}
+          <input type="search" aria-label="搜索用户名" placeholder="搜索用户名…" value={filter}
             onChange={(event) => { setFilter(event.target.value); setPage(1); }} />
         </label>
-        <SelectMenu aria-label="筛选个人 115" value={bindingFilter}
-          options={[['all', '全部 115 状态'], ['bound', '已绑定 115'], ['unbound', '未绑定 115']]}
-          onChange={(value) => { setBindingFilter(value); setPage(1); }} />
-        <small className="muted">共 {matches.length} 个账号</small>
+        <div className="segments" role="group" aria-label="筛选个人 115">
+          {[['all', '全部'], ['bound', '已绑定 115'], ['unbound', '未绑定']].map(([value, label]) => (
+            <button type="button" key={value} aria-pressed={bindingFilter === value}
+              onClick={() => { setBindingFilter(value); setPage(1); }}>{label}</button>
+          ))}
+        </div>
+        <small className="muted tabular">共 {matches.length} 个账号</small>
       </div>
       {matches.length ? <Table label="媒体账号" columns={['用户名', '状态', '到期时间', '媒体库', '个人 115', '最近活动', '操作']}>
         {matches.slice((current - 1) * 30, current * 30).map((user) => {
@@ -284,17 +287,26 @@ function Templates({ path, resource, libraries, users }) {
 
   return <Panel title="开户模板" actions={<Button icon={Plus} variant="primary" onClick={() => setEditing({})}>新建模板</Button>}>
     <ResourceState resource={resource} loading="正在读取模板…">{({ items }) => items.length
-      ? <Table label="开户模板" columns={['模板名', '有效期', '媒体库', '权限设置', '操作']}>
-        {items.map((item) => <tr key={item.id}>
-          <td><strong>{item.name}</strong>{item.note && <small>{item.note}</small>}</td>
-          <td>{item.valid_days == null ? '长期有效' : item.valid_days + ' 天'}</td>
-          <td>{item.all_libraries ? '全部媒体库' : item.library_ids.length + ' 个媒体库'}</td>
-          <td>{Object.values(item.permissions ?? {}).filter((value) => value != null).length || '—'}</td>
-          <td><div className="actions">
+      ? <div className="template-grid">{items.map((item) => {
+        const permCount = Object.values(item.permissions ?? {}).filter((value) => value != null).length;
+        return <article className="template-card" key={item.id}>
+          <header>
+            <div>
+              <h3>{item.name}</h3>
+              {item.note && <p className="muted">{item.note}</p>}
+            </div>
+            <Badge tone={item.valid_days == null ? 'info' : 'neutral'}>{item.valid_days == null ? '长期有效' : item.valid_days + ' 天'}</Badge>
+          </header>
+          <div className="template-meta">
+            <span>{item.all_libraries ? '全部媒体库' : item.library_ids.length + ' 个媒体库'}</span>
+            <span>{permCount ? permCount + ' 项权限覆盖' : '默认权限'}</span>
+          </div>
+          <footer className="actions">
             <Button aria-label={'编辑模板 ' + item.name} onClick={() => setEditing(item)}>编辑</Button>
             <Button variant="ghost" aria-label={'删除模板 ' + item.name} onClick={() => { setError(''); setRemoving(item); }}>删除</Button>
-          </div></td>
-        </tr>)}</Table> : <Empty>暂无模板，可保存常用的有效期和媒体库权限。</Empty>}
+          </footer>
+        </article>;
+      })}</div> : <Empty>暂无模板，可保存常用的有效期和媒体库权限。</Empty>}
     </ResourceState>
     {editing && <TemplateEditor path={path} item={editing} libraries={libraries} users={users} onClose={() => setEditing(null)} onSaved={() => saved('模板已保存')} />}
     {removing && <Confirm title="删除开户模板" message={<><p>删除「{removing.name}」？</p><Feedback>{error}</Feedback></>}
@@ -465,11 +477,13 @@ function AgentRuleList({ kind, rules, busy, onAdd, onRemove, children }) {
     <Button type="submit" className="agent-rule-add" icon={Plus} aria-label={'添加' + label + '规则'}
       disabled={busy || !value.trim()}>添加</Button>
     <Feedback>{error}</Feedback>
-    {rules.length > 0 && <ul className="agent-rule-rows" aria-label={label + '规则'}>
+    {rules.length > 0 && <ul className={`rule-chips rule-chips--${kind}`} aria-label={label + '规则'}>
       {rules.map((rule) => <li key={rule}>
         <code>{rule}</code>
-        <Button icon={X} variant="ghost" className="icon-button" disabled={busy}
-          aria-label={'移除' + label + '规则 ' + rule} onClick={() => onRemove(kind, rule)} />
+        <button type="button" className="rule-chip-remove" disabled={busy}
+          aria-label={'移除' + label + '规则 ' + rule} onClick={() => onRemove(kind, rule)}>
+          <X size={13} aria-hidden="true" />
+        </button>
       </li>)}
     </ul>}
   </form>;

@@ -19,14 +19,9 @@ fn config_path() -> PathBuf {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .with(pley302::logs::Capture)
-        .init();
+    let console_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    pley302::logs::subscriber(console_filter).init();
 
     let path = config_path();
     let config = match Config::load(&path) {
