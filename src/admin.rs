@@ -718,6 +718,18 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
             }),
         )
         .route(
+            "/assets/logo.svg",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "image/svg+xml"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    include_str!("../assets/logo.svg"),
+                )
+            }),
+        )
+        .route(
             "/assets/world-regions.json",
             get(|| async {
                 (

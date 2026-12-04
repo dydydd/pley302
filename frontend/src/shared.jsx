@@ -1,6 +1,6 @@
 import { cloneElement, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
-  CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Clapperboard, Info, LogOut, Menu, Moon, Sun, X,
+  CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Info, LogOut, Menu, Moon, Sun, X,
 } from 'lucide-react';
 
 const ToastContext = createContext(() => {});
@@ -129,8 +129,14 @@ export function Button({ children, icon: Icon, variant = 'default', className = 
 
 export function Brand({ label, minimal = false }) {
   return <div className="brand">
-    <span className="brand-mark" aria-hidden="true"><Clapperboard size={17} /></span>
-    <span className="brand-name"><strong>映渡 Yingdu</strong>{!minimal && label && <small>{label}</small>}</span>
+    <svg className="brand-logo" viewBox="0 0 226 112" role="img" aria-label="映渡 Yingdu">
+      <use href="/assets/logo.svg#symbol" />
+      <use href="/assets/logo.svg#wordmark" />
+    </svg>
+    <svg className="brand-mark" viewBox="8 8 96 96" role="img" aria-label="映渡 Yingdu">
+      <use href="/assets/logo.svg#symbol" />
+    </svg>
+    {!minimal && label && <small className="brand-label">{label}</small>}
   </div>;
 }
 

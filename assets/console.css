@@ -288,20 +288,25 @@ small { font-size: 12.5px; }
 }
 
 /* Brand */
-.brand { display: flex; gap: 9px; align-items: center; padding: 2px 6px; min-width: 0; }
-.brand-mark {
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  flex: 0 0 auto;
-  border-radius: 9px;
-  background: var(--primary);
-  color: var(--on-primary);
+.brand {
+  --yingdu-logo-ink: var(--ink);
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  padding: 2px 6px;
 }
-.brand-name, .identity { display: grid; min-width: 0; line-height: 1.25; }
-.brand-name strong { font-size: 16px; letter-spacing: -0.025em; font-weight: 620; color: var(--ink); }
-.brand-name small, .identity small { color: var(--muted); font-size: 11px; letter-spacing: 0.02em; }
+:root[data-theme="dark"] .brand { --yingdu-logo-accent: var(--accent); }
+.brand-logo, .brand-mark {
+  display: block;
+  flex: 0 0 auto;
+  height: 46px;
+}
+.brand-logo { width: 93px; }
+.brand-mark { display: none; width: 34px; height: 34px; }
+.identity { display: grid; min-width: 0; line-height: 1.25; }
+.brand-label, .identity small { color: var(--muted); font-size: 11px; letter-spacing: 0.02em; }
+.brand-label { white-space: nowrap; }
 
 /* Admin Sidebar Shell */
 .shell {
@@ -441,7 +446,9 @@ small { font-size: 12.5px; }
 .identity strong { font-size: 13px; font-weight: 580; color: var(--ink); }
 
 .shell--collapsed .brand { justify-content: center; padding: 2px 0; }
-.shell--collapsed .brand-name,
+.shell--collapsed .brand-mark { display: block; }
+.shell--collapsed .brand-logo,
+.shell--collapsed .brand-label,
 .shell--collapsed .nav-group > p,
 .shell--collapsed .nav-group span,
 .shell--collapsed .nav-arrow,
