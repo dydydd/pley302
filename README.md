@@ -1,9 +1,37 @@
 # 映渡 Yingdu
 
-面向 Emby 和 Jellyfin 的播放网关与用户面板。媒体源可通过路径映射连接 115，播放时由映渡把
-`/videos/{id}/stream` 换成 115 边缘节点的直链，播放器直接吃 CDN，不走服务器流量。
+映渡是面向 Emby 和 Jellyfin 的播放网关与用户面板。播放命中 115 路径映射时，映渡核验媒体访问权限，
+使用用户绑定的 115 账号生成直链，播放器随后直连 115。用户面板还提供观影历史、收藏、求片和追剧日历。
 
-用 Rust 写成，115 那一侧用 [`driver115`](https://github.com/dydydd/driver115)；可直接读取旧版 `config.yaml`。
+项目源码和镜像工作流维护在 `yingdu` 分支。后端使用 Rust，通过 `driver115` 接入 115，并兼容旧版配置和 SQLite 数据。
+
+## Docker 快速开始
+
+GHCR 镜像支持 `linux/amd64` 和 `linux/arm64`。`yingdu` 分支的构建通过检查后发布 `latest`，同时更新现有的
+`preview` 标签。固定版本可使用 `sha-<完整提交 ID>` 标签。[镜像版本](https://github.com/users/dydydd/packages/container/package/yingdu)
+
+从 `yingdu` 分支获取示例配置，并准备数据目录。
+
+```bash
+git clone --branch yingdu https://github.com/dydydd/pley302.git
+cd pley302
+mkdir -p data
+test -e data/config.yaml || cp config.example.yaml data/config.yaml
+```
+
+编辑 `data/config.yaml`，设置 `server.admin_token`，并把 `media_servers[].host` 改成容器可访问的 Emby 或 Jellyfin 地址。
+下面的命令开放管理端口 `15896` 和示例反代端口 `8096`。如果添加了其它反代端口，也要映射相应端口。
+
+```bash
+docker pull ghcr.io/dydydd/yingdu:latest
+docker run -d --name yingdu --restart unless-stopped \
+  -p 15896:15896 -p 8096:8096 \
+  -v "$PWD/data:/data" \
+  ghcr.io/dydydd/yingdu:latest
+```
+
+打开 `http://<部署主机>:15896/admin/login`，用 `server.admin_username`（默认 `admin`）和 `server.admin_token` 登录。
+保留 `/data` 对应的宿主机目录，其中存放配置和 SQLite 数据库。
 
 ## 它做什么
 
@@ -27,7 +55,7 @@ server:
   admin_port: 15896
   admin_token: "换成你的令牌"
   redirect_cache_ttl: 900      # 直链缓存多久
-  file_id_ttl: 3600            # 115 路径 -> 文件 id 缓存多久
+  file_id_ttl: 0               # 0 表示目录索引长期保留
   file_id_cache_file: /opt/yingdu/library.sqlite3
   url_reuse_seconds: 60        # 刚换到的直链在这段时间内复用
   url_share_limit: 2           # 115 对同一文件的并发开流很敏感
@@ -74,25 +102,14 @@ media_servers:
 从旧版升级时，已由用户扫码绑定的账号可继续使用。旧配置里的
 `p115.rapid_upload`、`user_115` 和 `user_115_by_name` 会被忽略，原先使用共用或管理员分配账号的用户需扫码绑定。
 
-## 运行
+## 从源码运行
 
 ```bash
-cargo build --release
+cargo build --locked --release
 ./target/release/yingdu /opt/yingdu/config.yaml   # 或者 YINGDU_CONFIG=...
 ```
 
-systemd 单元见 `deploy/yingdu.service`。
-
-### Docker 镜像
-
-GitHub Actions 在检查 Rust 和前端产物后，将 `linux/amd64` 和 `linux/arm64` 镜像发布到 GHCR。
-`main` 更新 `latest`，`codex/115-user-portal` 更新 `preview`。每次发布也提供 `sha-<完整提交 ID>` 标签。
-
-```bash
-docker pull ghcr.io/dydydd/yingdu:preview
-```
-
-运行镜像时将现有数据目录挂载到 `/data`，其中需包含 `config.yaml`。容器默认管理端口为 `15896`，示例配置的反代端口为 `8096`。
+systemd 单元见 [`deploy/yingdu.service`](deploy/yingdu.service)。
 
 ## 从 pley302 升级
 
@@ -112,7 +129,7 @@ pnpm --dir frontend run build
 ```
 
 - 媒体用户通过 `/` 或 `/portal` 用 Emby 或 Jellyfin 账号登录。只有一个启用的媒体服务器时，登录页直接使用该服务器。本地管理员通过 `/admin/login` 登录，用户名为 `server.admin_username`（默认 `admin`），密码为 `server.admin_token`。
-- 管理员在「服务器 → 编辑」的「面板管理员用户名」里按行授权媒体账号，也可以配置 `emby_servers[].portal_admins`。用户名需与该服务器上的账号大小写一致。管理权限按服务器配置，授权后进入 `/admin` 并可切换回用户面板。
+- 管理员在「服务器 → 编辑」的「面板管理员用户名」里按行授权媒体账号，也可以配置 `media_servers[].portal_admins`。用户名需与该服务器上的账号大小写一致。管理权限按服务器配置，授权后进入 `/admin` 并可切换回用户面板。
 - 「观影记录」汇总经此代理上报的播放事件。观看时长根据播放进度和经过时间累计，暂停和向前拖进度不会把整段跳跃计入。历史从启用后开始记录。
 - 「求片」提供 TMDB 趋势、电影、电视剧和搜索。管理员在「设置 → 访问与求片」填入 TMDB v3 API Key 或 API 读取令牌，也可以设置 `YINGDU_TMDB_TOKEN`。用户可以查看自己的求片状态，管理员在「求片管理」填写处理结果和说明。
 - 首页按登录账号的媒体库权限读取电影、剧集收录数和最近入库海报。点海报查看影片详情、TMDB 资料及在库状态。收藏保存在本地 SQLite，可在「我的收藏」按类型浏览。
@@ -208,15 +225,14 @@ cookie 不会回显：接口只给 `cookie_set` 和一段提示（`UID=…`、�
 `driver115` 负责列目录（路径 → 文件 id、pickcode）和获取下载直链：
 
 1. `GET https://webapi.115.com/files/download?pickcode=…`，能给出就用；
-2. 否则 `POST https://proapi.115.com/app/chrome/downurl`，body 是
-   表单参数为封包后的 `data`，封包由 `driver115` 处理。
+2. 否则用 `POST https://proapi.115.com/app/chrome/downurl`，由 `driver115` 处理表单参数 `data` 的封包。
 
-直链绑定 User-Agent，且 115 对同一文件的并发开流有限制，所以缓存按
-`(路径, UA, 设备)` 分开，突发请求共享次数由 `url_share_limit` 控制。
+115 直链缓存按媒体目标、User-Agent 和用户的 115 绑定分开。突发请求的直链共享次数由 `url_share_limit` 控制。
 
 ## 测试
 
 ```bash
-cargo test --all-targets
-cargo clippy --all-targets
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
 ```

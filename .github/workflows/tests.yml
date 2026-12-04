@@ -2,8 +2,9 @@ name: CI and Docker image
 
 on:
   push:
-    branches: [main, codex/115-user-portal]
+    branches: [yingdu]
   pull_request:
+    branches: [yingdu]
 
 permissions:
   contents: read
@@ -107,13 +108,9 @@ jobs:
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/yingdu"
           tag="sha-$GITHUB_SHA"
-          channel=preview
-          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            channel=latest
-          fi
 
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create --tag "$image:$tag" --tag "$image:$channel" \
+          docker buildx imagetools create --tag "$image:$tag" --tag "$image:latest" --tag "$image:preview" \
             "$image:$tag-amd64" "$image:$tag-arm64"
           docker buildx imagetools inspect --raw "$image:$tag" | jq -e \
             '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
