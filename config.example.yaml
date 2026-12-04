@@ -20,7 +20,7 @@ server:
   log_level: info
   # 可选，部署机器上 City/Country MMDB 文件路径，用来离线查看播放 IP 的地区。
   geoip_database: ""
-  # 只填写实际前置代理的对端 IP。仅信任这些地址送来的 X-Forwarded-For。
+  # 填写前置反代连接映渡的 IP，用于转发的客户端地址与公网接入信息。
   trusted_proxies: []
 
 p115:
@@ -41,8 +41,13 @@ media_servers:                      # 旧键 emby_servers 仍可读取
   - name: Emby
     kind: emby                      # emby 或 jellyfin
     host: http://127.0.0.1:7539     # Jellyfin 启用基础 URL 时保留子路径
-    proxy_port: 8096                # 客户端连这个端口
-    public_address: ""              # 反代后的公网地址，留空则用请求头推断
+    proxy_port: 8096                # 前置反代转发到这个端口
+    # 管理员手动发布的接入地址。可以给同一个端口配置多条线路。
+    playback_lines: []
+    # playback_lines:
+    #   - name: 主线路
+    #     address: https://media.example.com
+    #     enabled: true
     switch: true
     # 此服务器拥有控制台权限的媒体用户名，大小写与媒体账号一致
     portal_admins: []

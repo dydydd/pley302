@@ -2,9 +2,10 @@
 //! account, and the cache knobs.
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::fs;
+use std::io::{self, Write};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{self, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -54,6 +55,16 @@ impl Default for Server {
             rewrite_cors_js: true,
             verify_redirect: false,
             log_level: "info".into(),
+        }
+    }
+}
+
+impl Server {
+    pub fn bind_address(&self, port: u16) -> String {
+        if self.host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{}]:{port}", self.host)
+        } else {
+            format!("{}:{port}", self.host)
         }
     }
 }
@@ -151,6 +162,9 @@ pub struct MediaServer {
     pub kind: Option<MediaServerKind>,
     pub host: String,
     pub public_address: String,
+    /// Once set, this list replaces the single address published by older releases.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playback_lines: Option<Vec<PlaybackLine>>,
     pub proxy_port: u16,
     pub switch: bool,
     pub filepath_mapping: String,
@@ -171,6 +185,7 @@ impl Default for MediaServer {
             kind: None,
             host: "http://127.0.0.1:8096".into(),
             public_address: String::new(),
+            playback_lines: None,
             proxy_port: 8098,
             switch: true,
             filepath_mapping: String::new(),
@@ -181,6 +196,32 @@ impl Default for MediaServer {
             management_api_key: None,
         }
     }
+}
+
+/// An address published by an administrator for clients of one media server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackLine {
+    pub name: String,
+    pub address: String,
+    #[serde(default = "line_enabled")]
+    pub enabled: bool,
+}
+
+impl PlaybackLine {
+    pub(crate) fn url(address: &str) -> Option<Url> {
+        let url = Url::parse(address.trim()).ok()?;
+        (matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none())
+        .then_some(url)
+    }
+}
+
+fn line_enabled() -> bool {
+    true
 }
 
 /// MoviePilot v3 dispatch settings for approved media requests and missing episodes.
@@ -252,11 +293,25 @@ impl MediaServer {
         base_path(&self.host)
     }
 
-    pub(crate) fn public_base_path(&self) -> String {
-        if self.public_address.is_empty() {
-            self.upstream_base_path()
-        } else {
-            base_path(&self.public_address)
+    pub(crate) fn legacy_public_url(&self) -> Option<Url> {
+        self.playback_lines
+            .is_none()
+            .then(|| PlaybackLine::url(&self.public_address))
+            .flatten()
+    }
+
+    pub(crate) fn published_lines(&self) -> Vec<(&str, Url)> {
+        match &self.playback_lines {
+            Some(lines) => lines
+                .iter()
+                .filter(|line| line.enabled)
+                .filter_map(|line| Some((line.name.trim(), PlaybackLine::url(&line.address)?)))
+                .collect(),
+            None => self
+                .legacy_public_url()
+                .map(|url| (self.name.as_str(), url))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -284,32 +339,87 @@ impl MediaServer {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let text =
-            std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        Self::parse(path, &text)
+    }
+
+    fn parse(path: &Path, text: &str) -> Result<Self, String> {
         let config: Config =
-            serde_yaml::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))?;
+            serde_yaml::from_str(text).map_err(|err| format!("{}: {err}", path.display()))?;
         config.check()?;
         Ok(config)
     }
 
+    /// Create initial credentials only when the configuration file does not exist.
+    pub fn load_or_initialize(path: &Path) -> Result<(Self, bool), String> {
+        match fs::read_to_string(path) {
+            Ok(text) => return Self::parse(path, &text).map(|config| (config, false)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("{}: {err}", path.display())),
+        }
+        let mut random = [0; 24];
+        getrandom::fill(&mut random).map_err(|err| format!("无法生成管理员密码: {err}"))?;
+        let mut config = Self::default();
+        if let Some(port) = env_setting("ADMIN_PORT") {
+            config.server.admin_port = port
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or("YINGDU_ADMIN_PORT 须为 1 至 65535 的整数")?;
+        }
+        config.server.admin_token = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        config.server.file_id_cache_file = path::absolute(path.with_file_name("library.sqlite3"))
+            .map_err(|err| err.to_string())?
+            .to_string_lossy()
+            .into_owned();
+        let temporary = config.write_temporary(path)?;
+        let result = fs::hard_link(&temporary, path);
+        let _ = fs::remove_file(temporary);
+        match result {
+            Ok(()) => Ok((config, true)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Self::load(path).map(|config| (config, false))
+            }
+            Err(err) => Err(format!("{}: {err}", path.display())),
+        }
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        let temporary = self.write_temporary(path)?;
+        fs::rename(&temporary, path).map_err(|err| {
+            let _ = fs::remove_file(temporary);
+            err.to_string()
+        })
+    }
+
+    fn write_temporary(&self, path: &Path) -> Result<PathBuf, String> {
         let body = serde_yaml::to_string(self).map_err(|err| err.to_string())?;
         let text = format!("# written by the Yingdu admin panel\n{body}");
-        let directory = path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(directory).map_err(|err| err.to_string())?;
-        let temporary = directory.join(format!(".config-{}.yaml", std::process::id()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        let directory = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(directory).map_err(|err| err.to_string())?;
+        let suffix = getrandom::u64().map_err(|err| err.to_string())?;
+        let temporary = directory.join(format!(".config-{suffix:x}.yaml"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
         let mut file = options.open(&temporary).map_err(|err| err.to_string())?;
-        file.write_all(text.as_bytes())
-            .map_err(|err| err.to_string())?;
+        let result = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
         drop(file);
-        std::fs::rename(&temporary, path).map_err(|err| err.to_string())
+        result.map_err(|err| {
+            let _ = fs::remove_file(&temporary);
+            err.to_string()
+        })?;
+        Ok(temporary)
     }
 
     pub fn check(&self) -> Result<(), String> {
@@ -317,6 +427,10 @@ impl Config {
         if normalize_username(&self.server.admin_username).is_none() {
             return Err("本地管理员用户名无效".into());
         }
+        if self.server.host.trim().is_empty() || self.server.host.contains(['/', '@', '?', '#']) {
+            return Err("监听地址须填写主机名或 IP 地址".into());
+        }
+        let mut published = HashSet::new();
         for item in &self.emby_servers {
             if item.kind() == MediaServerKind::RetiredPley {
                 continue;
@@ -326,6 +440,26 @@ impl Config {
             }
             if item.proxy_port == 0 {
                 return Err(format!("{}: 端口不合法", item.name));
+            }
+            if let Some(lines) = &item.playback_lines {
+                for line in lines {
+                    let name = line.name.trim();
+                    if name.is_empty()
+                        || name.chars().count() > 80
+                        || name.chars().any(char::is_control)
+                    {
+                        return Err(format!("{}: 播放线路名称须为 1 至 80 个字符", item.name));
+                    }
+                    let url = PlaybackLine::url(&line.address).ok_or_else(|| {
+                        format!("{name}: 请填写无凭据、查询参数和片段的 HTTP(S) 接入地址")
+                    })?;
+                    if line.enabled
+                        && item.is_enabled()
+                        && !published.insert(url.as_str().trim_end_matches('/').to_owned())
+                    {
+                        return Err(format!("{name}: 已有启用的线路使用此接入地址"));
+                    }
+                }
             }
             let mut admins = HashSet::new();
             for name in &item.portal_admins {
@@ -393,6 +527,29 @@ pub fn mask_cookie(cookie: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initializes_missing_configuration_once_and_preserves_existing_files() {
+        let directory =
+            std::env::temp_dir().join(format!("yingdu-init-{:x}", getrandom::u64().unwrap()));
+        let path = directory.join("config.yaml");
+        let (fresh, initialized) = Config::load_or_initialize(&path).unwrap();
+        assert!(initialized);
+        assert_eq!(fresh.server.admin_username, "admin");
+        assert_eq!(fresh.server.admin_token.len(), 48);
+        assert_eq!(
+            Path::new(&fresh.server.file_id_cache_file),
+            directory.join("library.sqlite3")
+        );
+        assert!(fresh.emby_servers.is_empty());
+        let (existing, initialized) = Config::load_or_initialize(&path).unwrap();
+        assert!(!initialized);
+        assert!(existing.server.admin_token == fresh.server.admin_token);
+        fs::write(&path, "invalid: [").unwrap();
+        assert!(Config::load_or_initialize(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "invalid: [");
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn reads_legacy_servers_and_keeps_retired_pley_disabled() {

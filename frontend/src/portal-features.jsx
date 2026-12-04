@@ -203,14 +203,6 @@ const players = [
     href: 'https://apps.apple.com/cn/app/senplayer-media-player/id6443975850' },
 ];
 
-function lineAddress(line) {
-  if (line.public_address) return line.public_address;
-  const url = new URL(window.location.origin);
-  url.protocol = 'http:';
-  url.port = line.port;
-  return url.origin + (line.base_path ?? '');
-}
-
 async function copyAddress(address) {
   if (navigator.clipboard && window.isSecureContext) {
     await navigator.clipboard.writeText(address);
@@ -235,15 +227,13 @@ export function PlaybackLines({ load }) {
   const toast = useToast();
   const resource = useCachedPortalResource(load, '/lines', 30_000);
   const [copied, setCopied] = useState(null);
-  const items = resource.data?.items ?? [];
-  const onlineCount = items.filter((line) => line.online).length;
-  const offlineCount = items.length - onlineCount;
+  const lineKey = (line) => `${line.port}:${line.public_address}`;
 
   async function copy(line) {
     setCopied(null);
     try {
-      await copyAddress(lineAddress(line));
-      setCopied(line.port);
+      await copyAddress(line.public_address);
+      setCopied(lineKey(line));
       toast(`已复制「${line.name}」接入地址`, 'success');
     } catch {
       toast('复制失败，请手动选择地址复制', 'error');
@@ -252,36 +242,31 @@ export function PlaybackLines({ load }) {
 
   return <>
     <PageHeading eyebrow="PLAYBACK" title="播放线路" description="复制下方接入地址到你的 Emby / Jellyfin 客户端即可直连播放。"
-      actions={<>
-        {resource.data && <Badge tone={offlineCount === 0 && items.length ? 'success' : 'warning'}>
-          {onlineCount} / {items.length} 条在线
-        </Badge>}
-        <Button variant="primary" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新状态</Button>
-      </>} />
-    <ResourceState resource={resource} loading="正在检查线路…">{({ items }) => items.length
+      actions={<Button variant="primary" icon={RefreshCw} onClick={resource.refresh} disabled={resource.loading}>刷新状态</Button>} />
+    <ResourceState resource={resource} loading="正在检查上游…">{({ items }) => items.length
       ? <div className="line-list">{items.map((line) => {
-        const address = lineAddress(line);
-        return <article className="line-card" key={line.port}>
+        const address = line.public_address;
+        const key = lineKey(line);
+        return <article className="line-card" key={key}>
           <div className="line-card-head">
             <span className={`status-dot ${line.online ? 'status-dot--ok' : 'status-dot--warn'}`} aria-hidden="true" />
             <div>
               <h2>{line.name}</h2>
-              <small className="muted">{line.kind === 'jellyfin' ? 'Jellyfin' : 'Emby'}</small>
-              <small className="muted">{line.public_address ? '公网接入地址' : '代理端口接入地址'}</small>
+              <small className="muted">{line.kind === 'jellyfin' ? 'Jellyfin' : 'Emby'}{line.server_name !== line.name ? ` · ${line.server_name}` : ''}</small>
             </div>
-            <Badge tone={line.online ? 'success' : 'warning'}>{line.online ? '在线' : '暂不可达'}</Badge>
+            <Badge tone={line.online ? 'success' : 'warning'}>{line.online ? '上游在线' : '上游暂不可达'}</Badge>
           </div>
           <div className="line-card-controls">
             <input className="connection-address" value={address} readOnly aria-label={line.name + '接入地址'} onFocus={(event) => event.target.select()} />
             <div className="actions">
-              <Button variant="primary" icon={copied === line.port ? Check : Copy} onClick={() => copy(line)}>
-                {copied === line.port ? '已复制' : '复制地址'}
+              <Button variant="primary" icon={copied === key ? Check : Copy} onClick={() => copy(line)}>
+                {copied === key ? '已复制' : '复制地址'}
               </Button>
               <a className="button" href={address} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={15} aria-hidden="true" />打开</a>
             </div>
           </div>
         </article>;
-      })}</div> : <DashedEmpty icon={Server} title="暂无已启用的播放线路" />}</ResourceState>
+      })}</div> : <DashedEmpty icon={Server} title="管理员暂未发布播放线路" />}</ResourceState>
 
     <div className="section-head"><h2>推荐客户端接入</h2></div>
     <div className="player-guide-grid">

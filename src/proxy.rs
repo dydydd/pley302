@@ -24,7 +24,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::account_store::EXPIRED_MESSAGE;
 use crate::cache::{Redirects, Ttl};
-use crate::config::{MediaServer, MediaServerKind, normalize_user_id};
+use crate::config::{MediaServer, MediaServerKind, PlaybackLine, normalize_user_id};
 use crate::library::Library;
 use crate::mapping::{self, Kind, Mapping, StrmIndex, Target};
 use crate::playback;
@@ -91,6 +91,38 @@ enum DirectMode {
     Relay,
 }
 
+/// The public entry point used for this particular request.
+struct Endpoint {
+    base: String,
+    prefix: String,
+}
+
+struct ForwardPath<'a> {
+    path: &'a str,
+    query: Option<&'a str>,
+    prefix: &'a str,
+}
+
+fn prefixed_path<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        Some("/")
+    } else {
+        rest.starts_with('/').then_some(rest)
+    }
+}
+
+fn forwarded_value<'a>(headers: &'a HeaderMap, name: &str, trusted: bool) -> Option<&'a str> {
+    trusted
+        .then(|| headers.get(name))
+        .flatten()?
+        .to_str()
+        .ok()?
+        .split(',')
+        .next()
+        .map(str::trim)
+}
+
 impl Proxy {
     pub fn resolve(&self, path: &str) -> Target {
         mapping::resolve_media(&self.index, &self.mapping, path)
@@ -102,11 +134,13 @@ impl Proxy {
 
     async fn handle(&self, request: Request) -> Response {
         let (parts, body) = request.into_parts();
-        let path = self.server_path(parts.uri.path());
         let peer = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|info| info.0);
+        let trusted = peer.is_some_and(|peer| self.trusted_proxies.contains(&peer.ip()));
+        let endpoint = self.endpoint(&parts.uri, &parts.headers, trusted);
+        let path = self.server_path(parts.uri.path(), &endpoint.prefix);
         let ip = playback::client_ip(peer, &parts.headers, &self.trusted_proxies);
         let query: HashMap<String, String> = parts
             .uri
@@ -129,7 +163,6 @@ impl Proxy {
             .collect();
         if self.server.kind() == MediaServerKind::Jellyfin {
             Self::jellyfin_credentials(&query, &mut headers);
-            let trusted = peer.is_some_and(|peer| self.trusted_proxies.contains(&peer.ip()));
             if !trusted {
                 for name in [
                     "forwarded",
@@ -179,7 +212,7 @@ impl Proxy {
             })
         {
             return self
-                .websocket(Request::from_parts(parts, body), &headers)
+                .websocket(Request::from_parts(parts, body), &headers, &endpoint.prefix)
                 .await;
         }
 
@@ -219,7 +252,14 @@ impl Proxy {
                 .map(|m| m.as_str().to_string())
                 .unwrap_or_default();
             return self
-                .playback_info(&parts.method, &item, &query, &headers, body.as_deref())
+                .playback_info(
+                    &parts.method,
+                    &item,
+                    &query,
+                    &headers,
+                    body.as_deref(),
+                    &endpoint.base,
+                )
                 .await;
         }
         for (pattern, mode) in [
@@ -257,7 +297,11 @@ impl Proxy {
         let force_buffer = !jellyfin && self.rewrite_cors_js && BASEHTML.is_match(path);
         self.passthrough(
             &parts.method,
-            (path, parts.uri.query()),
+            ForwardPath {
+                path,
+                query: parts.uri.query(),
+                prefix: &endpoint.prefix,
+            },
             &headers,
             body.as_deref(),
             force_buffer,
@@ -314,24 +358,89 @@ impl Proxy {
         api_key_from(query, headers)
     }
 
-    fn server_path<'a>(&self, path: &'a str) -> &'a str {
-        if self.server.kind() != MediaServerKind::Jellyfin {
-            return path;
+    fn endpoint(&self, uri: &axum::http::Uri, headers: &HeaderMap, trusted: bool) -> Endpoint {
+        let jellyfin = self.server.kind() == MediaServerKind::Jellyfin;
+        if let Some(url) = self.server.legacy_public_url() {
+            return Endpoint {
+                base: url.as_str().trim_end_matches('/').to_owned(),
+                prefix: if jellyfin {
+                    url.path().trim_end_matches('/').to_owned()
+                } else {
+                    String::new()
+                },
+            };
         }
-        for prefix in [
-            self.server.public_base_path(),
-            self.server.upstream_base_path(),
-        ] {
-            if !prefix.is_empty()
-                && let Some(rest) = path.strip_prefix(&prefix)
-            {
-                if rest.is_empty() {
-                    return "/";
-                }
-                if rest.starts_with('/') {
-                    return rest;
-                }
+        let host = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .or_else(|| uri.authority().map(|authority| authority.as_str()));
+        let use_forwarded_origin = trusted || (!jellyfin && self.server.playback_lines.is_none());
+        let scheme = forwarded_value(headers, "x-forwarded-proto", use_forwarded_origin)
+            .filter(|scheme| matches!(*scheme, "http" | "https"))
+            .or_else(|| {
+                uri.scheme_str()
+                    .filter(|scheme| matches!(*scheme, "http" | "https"))
+            })
+            .unwrap_or("http");
+        let origin = |authority: &str| {
+            if authority.contains(['/', '\\', '@', '?', '#']) {
+                return None;
             }
+            PlaybackLine::url(&format!("{scheme}://{authority}"))
+        };
+        let origin = forwarded_value(headers, "x-forwarded-host", use_forwarded_origin)
+            .and_then(origin)
+            .or_else(|| host.and_then(origin));
+        if let Some(origin) = &origin {
+            let hinted_prefix = forwarded_value(headers, "x-forwarded-prefix", trusted)
+                .map(|prefix| prefix.trim_end_matches('/'));
+            let candidates: Vec<_> = self
+                .server
+                .published_lines()
+                .into_iter()
+                .map(|(_, url)| url)
+                .filter(|url| url.authority() == origin.authority())
+                .collect();
+            // Different domains may share a listener. A forwarded prefix also distinguishes
+            // paths on the same domain when the front proxy strips the prefix.
+            let selected = candidates
+                .iter()
+                .filter_map(|url| {
+                    let prefix = url.path().trim_end_matches('/');
+                    let hint_matches = hinted_prefix == Some(prefix);
+                    (hint_matches || prefixed_path(uri.path(), prefix).is_some())
+                        .then_some(((hint_matches, prefix.len(), url.scheme() == scheme), url))
+                })
+                .max_by_key(|(priority, _)| *priority)
+                .map(|(_, url)| url)
+                .or_else(|| (candidates.len() == 1).then(|| &candidates[0]));
+            if let Some(url) = selected {
+                return Endpoint {
+                    base: url.as_str().trim_end_matches('/').to_owned(),
+                    prefix: url.path().trim_end_matches('/').to_owned(),
+                };
+            }
+        }
+        Endpoint {
+            base: origin
+                .map(|url| url.origin().ascii_serialization())
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}", self.server.proxy_port)),
+            prefix: if jellyfin {
+                self.server.upstream_base_path()
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    fn server_path<'a>(&self, path: &'a str, prefix: &str) -> &'a str {
+        if !prefix.is_empty()
+            && let Some(rest) = prefixed_path(path, prefix)
+        {
+            return rest;
+        }
+        if self.server.kind() == MediaServerKind::Jellyfin {
+            return prefixed_path(path, &self.server.upstream_base_path()).unwrap_or(path);
         }
         path
     }
@@ -357,8 +466,13 @@ impl Proxy {
         request
     }
 
-    async fn websocket(&self, mut request: Request, headers: &HashMap<String, String>) -> Response {
-        let path = self.server_path(request.uri().path());
+    async fn websocket(
+        &self,
+        mut request: Request,
+        headers: &HashMap<String, String>,
+        prefix: &str,
+    ) -> Response {
+        let path = self.server_path(request.uri().path(), prefix);
         let forward = self
             .forward(Method::GET, path, request.uri().query(), headers)
             .header(header::CONNECTION, "Upgrade")
@@ -454,6 +568,7 @@ impl Proxy {
         query: &HashMap<String, String>,
         headers: &HashMap<String, String>,
         body: Option<&[u8]>,
+        base: &str,
     ) -> Response {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -480,7 +595,6 @@ impl Proxy {
         pairs.sort();
         let token = self.request_token(query, headers);
         let device = device_id_from(query, headers);
-        let base = self.base_url(headers);
         item.hash(&mut hasher);
         method.as_str().hash(&mut hasher);
         pairs.hash(&mut hasher);
@@ -512,26 +626,9 @@ impl Proxy {
             }
         };
 
-        let rewritten = upstream::rewrite_playback_info(&answer, item, &base, &token, &device);
+        let rewritten = upstream::rewrite_playback_info(&answer, item, base, &token, &device);
         self.playback.put(&key, rewritten.clone());
         axum::Json(rewritten).into_response()
-    }
-
-    fn base_url(&self, headers: &HashMap<String, String>) -> String {
-        if !self.server.public_address.is_empty() {
-            return self.server.public_address.clone();
-        }
-        if let Some(host) = headers
-            .get("x-forwarded-host")
-            .or_else(|| headers.get("host"))
-        {
-            let scheme = headers
-                .get("x-forwarded-proto")
-                .cloned()
-                .unwrap_or_else(|| "http".to_string());
-            return format!("{scheme}://{host}");
-        }
-        format!("http://127.0.0.1:{}", self.server.proxy_port)
     }
 
     /// Redirect eligible media. Jellyfin also serves files and remuxes upstream.
@@ -787,7 +884,11 @@ impl Proxy {
     async fn passthrough(
         &self,
         method: &Method,
-        (path, raw_query): (&str, Option<&str>),
+        ForwardPath {
+            path,
+            query: raw_query,
+            prefix,
+        }: ForwardPath<'_>,
         headers: &HashMap<String, String>,
         body: Option<&[u8]>,
         force_buffer: bool,
@@ -809,7 +910,7 @@ impl Proxy {
         };
         if upstream.status().is_redirection() {
             // The browser needs the new document URL to resolve relative assets.
-            let location = self.local_redirect(&upstream);
+            let location = self.local_redirect(&upstream, prefix);
             let mut response = stream_upstream(upstream, false).await;
             if let Some(location) = location {
                 response.headers_mut().insert(header::LOCATION, location);
@@ -882,7 +983,11 @@ impl Proxy {
         stream_upstream(upstream, force_buffer).await
     }
 
-    fn local_redirect(&self, upstream: &reqwest::Response) -> Option<HeaderValue> {
+    fn local_redirect(
+        &self,
+        upstream: &reqwest::Response,
+        public_prefix: &str,
+    ) -> Option<HeaderValue> {
         let location = upstream.headers().get(header::LOCATION)?.to_str().ok()?;
         let target = upstream.url().join(location).ok()?;
         if target.origin() != upstream.url().origin() {
@@ -890,16 +995,11 @@ impl Proxy {
         }
         let base = url::Url::parse(&self.server.host).ok()?;
         let prefix = base.path().trim_end_matches('/');
-        let path = target.path().strip_prefix(prefix)?;
-        let path = if path.is_empty() { "/" } else { path };
-        if !path.starts_with('/') || path.starts_with("//") {
+        let path = prefixed_path(target.path(), prefix)?;
+        if path.starts_with("//") {
             return None;
         }
-        let mut local = if self.server.kind() == MediaServerKind::Jellyfin {
-            format!("{}{path}", self.server.public_base_path())
-        } else {
-            path.to_owned()
-        };
+        let mut local = format!("{public_prefix}{path}");
         if let Some(query) = target.query() {
             local.push('?');
             local.push_str(query);

@@ -8,8 +8,6 @@
 
 ## Rust 编码规则
 
-本节根据 [tsukinaha/skills 的 Rust 规则](https://github.com/tsukinaha/skills/blob/main/rust.md) 整理。
-
 - **模块边界。** 跨模块通过 trait 约定操作，或用纯数据 DTO 交换结果。划清职责和错误边界。优先用数据模型、trait 和消息类型表达不变量。
 - **语言与质量。** 使用 Edition 2024 的写法。让状态、控制流和错误处理可以直接读懂。避免依赖隐含约定。谨慎使用 `#[must_use]`。不要新增 `#[allow(dead_code)]`。项目自身不得产生新的 Clippy 警告，依赖自身产生的警告除外。
 - **依赖版本。** 在 `Cargo.toml` 新增或改动有版本号的依赖时，写出主版本、次版本和补丁版本，例如 `0.14.4`。

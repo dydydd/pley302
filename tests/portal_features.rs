@@ -181,6 +181,62 @@ async fn login(app: &Router, port: &str, name: &str) -> String {
 }
 
 #[tokio::test]
+async fn publishes_only_admin_configured_lines_and_keeps_legacy_address_compatible() {
+    let dir = TempDir::create();
+    let (app, port) = setup(&dir).await;
+    let cookie = login(&app, &port, "alice").await;
+    let (_, _, legacy) =
+        request(&app, "GET", "/api/portal/lines", Some(&cookie), Value::Null).await;
+    assert_eq!(
+        legacy["items"][0]["public_address"],
+        "https://media.example/"
+    );
+    let (_, _, settings) = request(&app, "GET", "/api/v1/settings", Some(ADMIN), Value::Null).await;
+    let mut servers = settings["data"]["emby_servers"].clone();
+    servers[0]["playback_lines"] = json!([
+        {"name":"主线路", "address":"https://main.example/emby"},
+        {"name":"备用线路", "address":"https://backup.example/"},
+        {"name":"内部", "address":"http://127.0.0.1:8096", "enabled":false}
+    ]);
+    let (status, _, saved) = request(
+        &app,
+        "POST",
+        "/api/v1/settings",
+        Some(ADMIN),
+        json!({"emby_servers":servers}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (_, _, published) =
+        request(&app, "GET", "/api/portal/lines", Some(&cookie), Value::Null).await;
+    let published = published["items"].as_array().unwrap();
+    assert_eq!(published.len(), 2);
+    assert_eq!(published[0]["name"], "主线路");
+    assert_eq!(published[0]["public_address"], "https://main.example/emby");
+    assert_eq!(published[1]["public_address"], "https://backup.example/");
+    assert_eq!(published[0]["port"], published[1]["port"]);
+    assert_eq!(published[0]["online"], true);
+    let saved = Config::load(&dir.0.join("config.yaml")).unwrap();
+    assert_eq!(
+        saved.emby_servers[0].playback_lines.as_ref().unwrap().len(),
+        3
+    );
+
+    servers[0]["playback_lines"] = json!([]);
+    let (status, _, _) = request(
+        &app,
+        "POST",
+        "/api/v1/settings",
+        Some(ADMIN),
+        json!({"emby_servers":servers}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, empty) = request(&app, "GET", "/api/portal/lines", Some(&cookie), Value::Null).await;
+    assert_eq!(empty["items"], json!([]));
+}
+
+#[tokio::test]
 async fn local_admin_login_has_a_separate_entry_point() {
     let dir = TempDir::create();
     let (app, port) = setup(&dir).await;

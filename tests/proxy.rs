@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::any;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 use yingdu::cache::{Redirects, Ttl};
-use yingdu::config::{MediaServer, MediaServerKind};
+use yingdu::config::{MediaServer, MediaServerKind, PlaybackLine};
 use yingdu::mapping::{Mapping, StrmIndex, Target};
 use yingdu::proxy::{self, Proxy};
 use yingdu::resolver::Resolver;
@@ -531,6 +532,83 @@ async fn other_requests_are_passed_through() {
     let (status, _, body) = call(proxy, "GET", "/System/Info").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("stub"));
+}
+
+#[tokio::test]
+async fn playback_metadata_uses_the_public_line_that_received_the_request() {
+    use std::net::SocketAddr;
+
+    let host = upstream().await;
+    let (mut proxy, _) = make_proxy(&host, "", "");
+    let settings = Arc::get_mut(&mut proxy).unwrap();
+    settings.trusted_proxies = vec!["127.0.0.1".parse().unwrap()];
+    settings.server.public_address = "https://legacy.example".into();
+    settings.server.playback_lines = Some(
+        [
+            ("Main", "https://main.example/media"),
+            ("Backup", "https://backup.example/alt"),
+            ("Second path", "https://backup.example/second"),
+        ]
+        .into_iter()
+        .map(|(name, address)| PlaybackLine {
+            name: name.into(),
+            address: address.into(),
+            enabled: true,
+        })
+        .collect(),
+    );
+    for (path, authority, forwarded, expected) in [
+        (
+            "/media/Items/42/PlaybackInfo",
+            "main.example",
+            None,
+            "https://main.example/media",
+        ),
+        (
+            "/alt/Items/42/PlaybackInfo",
+            "backup.example",
+            None,
+            "https://backup.example/alt",
+        ),
+        (
+            "/Items/42/PlaybackInfo",
+            "127.0.0.1:8096",
+            Some(("backup.example", "/second")),
+            "https://backup.example/second",
+        ),
+        (
+            "/Items/42/PlaybackInfo",
+            "unlisted.example",
+            None,
+            "http://unlisted.example",
+        ),
+    ] {
+        let mut request = Request::get(path).header("host", authority);
+        if let Some((public_host, prefix)) = forwarded {
+            request = request
+                .header("x-forwarded-host", public_host)
+                .header("x-forwarded-proto", "https")
+                .header("x-forwarded-prefix", prefix)
+                .extension(ConnectInfo(
+                    "127.0.0.1:31000".parse::<SocketAddr>().unwrap(),
+                ));
+        } else {
+            request = request.header("x-forwarded-host", "untrusted.example");
+        }
+        let response = proxy::app(proxy.clone())
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            info["MediaSources"][0]["Path"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{expected}/videos/42/stream?"))
+        );
+    }
 }
 
 #[tokio::test]

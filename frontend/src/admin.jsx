@@ -16,7 +16,7 @@ import { UserManagement } from './user-management.jsx';
 const settingsPath = '/api/v1/settings';
 const healthPath = '/api/v1/health';
 const cachePath = '/api/v1/reverse/cache/url_cache';
-const editable = new Set(['servers', 'p115', 'settings']);
+const editable = new Set(['servers', 'playback-lines', 'p115', 'settings']);
 
 const groups = [
   { label: '监控', items: [
@@ -32,6 +32,7 @@ const groups = [
   ] },
   { label: '配置', items: [
     { id: 'servers', label: '服务器', icon: Server },
+    { id: 'playback-lines', label: '播放线路', icon: Link2 },
     { id: 'cache', label: '直链缓存', icon: Link2 },
     { id: 'settings', label: '设置', icon: Settings2 },
   ] },
@@ -237,7 +238,7 @@ function AdminWorkspace({ user, theme }) {
       setDraft(null);
       config.refresh();
       health.refresh();
-      inform('已保存并应用 · 监听端口 ' + (data.ports.join(' / ') || '—') + (data.admin_port_changed ? '（管理端口改动需重启）' : ''));
+      inform('已保存并应用 · 监听端口 ' + (data.ports.join(' / ') || '—') + (data.restart_required ? '（部分设置将在重启后生效）' : ''));
     } catch (error) {
       inform('保存失败：' + error.message, 'error');
     } finally {
@@ -276,7 +277,7 @@ function AdminWorkspace({ user, theme }) {
     {page === 'announcements' && <Announcements />}
     <Logs active={page === 'logs'} />
     {page === 'cache' && <Cache resource={cache} />}
-    {canEdit && <Configuration page={page} settings={settings} resource={config} onEdit={edit}
+    {canEdit && <Configuration page={page} settings={settings} resource={config} onEdit={edit} onNavigate={navigate}
       saving={saving || (!draft && config.loading)} canManageCredentials={!user.media}>
       {settings && <div className="configuration-actions">
         {notice}

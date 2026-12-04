@@ -13,6 +13,7 @@ const numericFields = [
   { key: 'file_id_ttl', label: '索引过期（秒）', hint: '填 0 表示索引永不过期。' },
   { key: 'relist_guard_seconds', label: '坏路径重列的最短间隔（秒）', hint: '避免反复查询刚读取过的目录。' },
   { key: 'redirect_cache_ttl', label: '直链缓存（秒）', hint: '直链记录在缓存列表中的保留时间。' },
+  { key: 'max_cache_entries', label: '直链缓存容量', hint: '限制每台媒体服务器保留的直链条目数。', min: 1 },
   { key: 'mediasources_cache_ttl', label: '播放信息缓存（秒）', hint: '缓存 PlaybackInfo，减少对上游的请求。' },
 ];
 const toggles = {
@@ -33,7 +34,15 @@ export function savePayload(settings, canManageCredentials) {
       admin_token: server.admin_token?.trim() ?? '',
       admin_username: server.admin_username?.trim() ?? '',
       file_id_cache_file: server.file_id_cache_file?.trim() ?? '',
-      ...(canManageCredentials && { geoip_database: server.geoip_database?.trim() ?? '' }),
+      ...(canManageCredentials && {
+        geoip_database: server.geoip_database?.trim() ?? '',
+        host: server.host.trim(),
+        admin_port: Number(server.admin_port),
+        trusted_proxies: Array.isArray(server.trusted_proxies)
+          ? server.trusted_proxies
+          : (server.trusted_proxies ?? '').split(/[\s,]+/).filter(Boolean),
+        log_level: server.log_level.trim(),
+      }),
       ...numbers,
       verify_redirect: Boolean(server.verify_redirect),
       rewrite_cors_js: Boolean(server.rewrite_cors_js),
@@ -49,16 +58,18 @@ export function savePayload(settings, canManageCredentials) {
 
 const pages = {
   servers: ['SERVERS', '服务器', '管理媒体服务器地址、管理 API Key、反代端口和路径规则。'],
+  'playback-lines': [null, '播放线路', '发布播放器使用的接入地址。同一台媒体服务器可以添加多个地址。'],
   p115: ['CLOUD DRIVE', '115 网盘', '配置提供影片文件的 115 主号。用户在「我的」扫码绑定个人播放账号。'],
   settings: ['SETTINGS', '设置', '管理控制台访问、媒体订阅与缓存参数。'],
 };
 
-export function Configuration({ page, settings, resource, onEdit, saving, canManageCredentials, children }) {
+export function Configuration({ page, settings, resource, onEdit, onNavigate, saving, canManageCredentials, children }) {
   const [eyebrow, title, description] = pages[page];
   return <>
     <PageHeading eyebrow={eyebrow} title={title} description={description} />
     {!settings ? <ResourceState resource={resource} loading="正在读取配置…" /> : <fieldset className="configuration" disabled={saving}>
       {page === 'servers' && <Servers servers={settings.emby_servers} onEdit={onEdit} canManageCredentials={canManageCredentials} />}
+      {page === 'playback-lines' && <Lines servers={settings.emby_servers} onEdit={onEdit} onServers={() => onNavigate('servers')} />}
       {page === 'p115' && <Drive settings={settings} onEdit={onEdit} />}
       {page === 'settings' && <Settings settings={settings} onEdit={onEdit} canManageCredentials={canManageCredentials} />}
     </fieldset>}
@@ -67,11 +78,20 @@ export function Configuration({ page, settings, resource, onEdit, saving, canMan
 }
 
 const serverTypes = [['emby', 'Emby'], ['jellyfin', 'Jellyfin']];
-const defaultServer = { name: '', kind: 'emby', host: 'http://127.0.0.1:8096', proxy_port: 8098, switch: true };
+const defaultServer = { name: '', kind: 'emby', host: '', switch: true };
+
+function serverLines(server) {
+  return server.playback_lines ?? (server.legacy_line
+    ? [{ name: server.name, address: server.legacy_line, enabled: true }]
+    : []);
+}
 
 function Servers({ servers, onEdit, canManageCredentials }) {
   const [editing, setEditing] = useState(null);
   const [removing, setRemoving] = useState(null);
+  const usedPorts = new Set(servers.filter((server) => server.switch).map((server) => server.proxy_port));
+  let nextPort = 8096;
+  while (usedPorts.has(nextPort)) nextPort += 1;
 
   return <Panel title="媒体服务器"
     actions={<Button icon={Plus} onClick={() => setEditing(-1)}>添加服务器</Button>}>
@@ -96,7 +116,7 @@ function Servers({ servers, onEdit, canManageCredentials }) {
           <div><span className="muted">类型</span><strong>{kind}</strong></div>
           <div><span className="muted">路径替换</span><strong>{mappingCount} 条</strong></div>
           <div><span className="muted">strm 目录</span><strong title={strmRoot}>{strmRoot || '—'}</strong></div>
-          <div><span className="muted">公网地址</span><strong title={server.public_address}>{server.public_address || '—'}</strong></div>
+          {!retired && <div><span className="muted">发布线路</span><strong>{serverLines(server).filter((line) => line.enabled).length} 条</strong></div>}
           {canManageCredentials && <div><span className="muted">管理 Key</span><strong>{keyState}</strong></div>}
         </div>
         <footer className="actions">
@@ -108,7 +128,7 @@ function Servers({ servers, onEdit, canManageCredentials }) {
         </footer>
       </article>;
     })}</div> : <Empty icon={Server}>还没有服务器。点击「添加服务器」创建配置。</Empty>}
-    {editing != null && <ServerEditor server={servers[editing] ?? defaultServer} isNew={editing === -1} canManageCredentials={canManageCredentials} onClose={() => setEditing(null)}
+    {editing != null && <ServerEditor server={servers[editing] ?? { ...defaultServer, proxy_port: nextPort }} isNew={editing === -1} canManageCredentials={canManageCredentials} onClose={() => setEditing(null)}
       onSave={(server) => {
         onEdit((next) => {
           if (editing === -1) next.emby_servers.push(server);
@@ -143,7 +163,6 @@ function ServerEditor({ server, isNew, canManageCredentials, onClose, onSave }) 
       kind,
       host,
       proxy_port: Number(fields.get('proxy_port')),
-      public_address: fields.get('public_address').trim(),
       filepath_mapping: fields.get('filepath_mapping'),
       local_filepath: fields.get('local_filepath'),
       direct_path: fields.get('direct_path'),
@@ -163,10 +182,9 @@ function ServerEditor({ server, isNew, canManageCredentials, onClose, onSave }) 
           <Field label="上游地址" hint="Jellyfin 配置了基础 URL 时，请保留子路径。">
             <input name="host" required defaultValue={retired ? '' : server.host} placeholder="http://127.0.0.1:8096" />
           </Field>
-          <Field label="反代端口" hint="客户端通过此端口连接。">
+          <Field label="反代端口" hint="前置反代转发到此端口。客户端地址在「播放线路」添加。">
             <input name="proxy_port" type="number" required min={1} max={65535} defaultValue={server.proxy_port} />
           </Field>
-          <Field label="公网地址（可选）"><input name="public_address" defaultValue={server.public_address} placeholder="https://media.example.com" /></Field>
         </div>
         {canManageCredentials && <div className="form-stack server-management-key">
           <Field label="上游管理 API Key" hint={server.management_key_set || server.management_api_key
@@ -193,6 +211,109 @@ function ServerEditor({ server, isNew, canManageCredentials, onClose, onSave }) 
           <textarea name="portal_admins" rows={2} spellCheck={false} defaultValue={server.portal_admins?.join('\n')} />
         </Field>
         <Check name="switch" defaultChecked={server.switch}>启用服务器</Check>
+      </div>
+      <footer><Button onClick={onClose}>取消</Button><Button type="submit" variant="primary">确定</Button></footer>
+    </form>
+  </Modal>;
+}
+
+function Lines({ servers, onEdit, onServers }) {
+  const [editing, setEditing] = useState(null);
+  const [removing, setRemoving] = useState(null);
+  const targets = servers.map((server, index) => ({ server, index })).filter(({ server }) => server.kind !== 'pley');
+  const entries = targets.flatMap(({ server, index }) => serverLines(server).map((line, position) => ({
+    server, index, line, position,
+  })));
+
+  function updateLines(index, change) {
+    onEdit((next) => {
+      const server = next.emby_servers[index];
+      server.playback_lines = serverLines(server).slice();
+      change(server.playback_lines);
+    });
+  }
+
+  return <Panel title="接入地址" actions={<Button icon={Plus} variant="primary" disabled={!targets.length}
+    onClick={() => setEditing({ index: targets.find(({ server }) => server.switch)?.index ?? targets[0].index })}>添加线路</Button>}>
+    {!targets.length ? <Empty icon={Server}>
+      <p>先添加 Emby 或 Jellyfin 服务器，再为它发布接入地址。</p>
+      <Button onClick={onServers}>前往服务器</Button>
+    </Empty> : !entries.length ? <Empty icon={Server}>暂无播放线路。添加前置反代分配的地址后，用户即可在播放线路页看到它。</Empty>
+      : <div className="line-list">{entries.map(({ server, index, line, position }) => <article className="line-card" key={`${index}:${position}`}>
+        <div className="line-card-head">
+          <div>
+            <h2>{line.name}</h2>
+            <small className="muted">{server.name} · :{server.proxy_port}</small>
+          </div>
+          <Badge tone={line.enabled && server.switch ? 'success' : 'neutral'}>
+            {!server.switch ? '服务器已停用' : line.enabled ? '公开' : '已隐藏'}
+          </Badge>
+        </div>
+        <div className="line-card-controls">
+          <input className="connection-address" value={line.address} readOnly aria-label={`${line.name}接入地址`} />
+          <div className="actions">
+            <Button onClick={() => setEditing({ index, position, line })}>编辑</Button>
+            <Button variant="ghost" onClick={() => updateLines(index, (lines) => {
+              lines[position] = { ...line, enabled: !line.enabled };
+            })}>{line.enabled ? '隐藏' : '公开'}</Button>
+            <Button variant="ghost" onClick={() => setRemoving({ index, position, line })}>删除</Button>
+          </div>
+        </div>
+      </article>)}</div>}
+    {editing && <LineEditor entry={editing} targets={targets} onClose={() => setEditing(null)} onSave={(index, line) => {
+      onEdit((next) => {
+        const server = next.emby_servers[index];
+        const lines = serverLines(server).slice();
+        if (editing.line && editing.index === index) {
+          lines[editing.position] = line;
+        } else {
+          lines.push(line);
+          if (editing.line) {
+            const previous = next.emby_servers[editing.index];
+            previous.playback_lines = serverLines(previous).filter((_, position) => position !== editing.position);
+          }
+        }
+        server.playback_lines = lines;
+      });
+      setEditing(null);
+    }} />}
+    {removing && <Confirm title="删除播放线路" action="删除" message={`保存并应用后，用户将看不到「${removing.line.name}」。`}
+      onClose={() => setRemoving(null)} onConfirm={() => {
+        updateLines(removing.index, (lines) => { lines.splice(removing.position, 1); });
+        setRemoving(null);
+      }} />}
+  </Panel>;
+}
+
+function LineEditor({ entry, targets, onClose, onSave }) {
+  const [error, setError] = useState('');
+  function submit(event) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const name = fields.get('name').trim();
+    try {
+      const url = new URL(fields.get('address').trim());
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || !name) {
+        throw new Error();
+      }
+      onSave(Number(fields.get('server')), { name, address: url.href, enabled: fields.has('enabled') });
+    } catch {
+      setError('请填写线路名称和无凭据、查询参数或片段的 HTTP(S) 接入地址。');
+    }
+  }
+
+  return <Modal title={entry.line ? '编辑线路' : '添加线路'} onClose={onClose}>
+    <form onSubmit={submit}>
+      <div className="modal-body form-stack">
+        <Field label="媒体服务器"><SelectMenu name="server" aria-label="媒体服务器"
+          defaultValue={String(entry.index)} options={targets.map(({ index, server }) =>
+            [String(index), `${server.name} · :${server.proxy_port}${server.switch ? '' : '（已停用）'}`])} /></Field>
+        <Field label="线路名称"><input name="name" required maxLength={80} defaultValue={entry.line?.name} data-initial-focus /></Field>
+        <Field label="接入地址" hint="填播放器使用的完整地址。前置反代需要转发到上面选中的端口。">
+          <input name="address" type="url" required defaultValue={entry.line?.address} placeholder="https://media.example.com/jellyfin" />
+        </Field>
+        <Check name="enabled" defaultChecked={entry.line?.enabled ?? true}>向用户公开</Check>
+        <Feedback tone="error">{error}</Feedback>
       </div>
       <footer><Button onClick={onClose}>取消</Button><Button type="submit" variant="primary">确定</Button></footer>
     </form>
@@ -229,6 +350,23 @@ function Settings({ settings, onEdit, canManageCredentials }) {
         </Field>
       </div></div>
     </section>
+
+    {canManageCredentials && <section className="settings-row">
+      <div className="settings-row-info">
+        <h2>监听与反代</h2>
+        <p className="muted">管理后台的监听地址、端口和终端日志级别在服务重启后生效。</p>
+      </div>
+      <div className="panel"><div className="panel-body form-grid">
+        <Field label="监听地址"><input {...field('host')} spellCheck={false} placeholder="0.0.0.0" /></Field>
+        <Field label="管理端口"><input {...field('admin_port')} type="number" min={1} max={65535} /></Field>
+        <Field label="可信前置反代 IP" className="field--full" hint="每行填写一个反代连接映渡所用的 IP。用于识别公网域名、子路径和客户端 IP。">
+          <textarea {...field('trusted_proxies')} rows={3}
+            value={Array.isArray(server.trusted_proxies) ? server.trusted_proxies.join('\n') : server.trusted_proxies ?? ''}
+            spellCheck={false} />
+        </Field>
+        <Field label="终端日志级别" hint="已设置 RUST_LOG 时，以环境变量为准。"><input {...field('log_level')} spellCheck={false} placeholder="info" /></Field>
+      </div></div>
+    </section>}
 
     {canManageCredentials && <section className="settings-row">
       <div className="settings-row-info">

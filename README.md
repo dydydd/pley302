@@ -10,28 +10,32 @@
 GHCR 镜像支持 `linux/amd64` 和 `linux/arm64`。`yingdu` 分支的构建通过检查后发布 `latest`，同时更新现有的
 `preview` 标签。固定版本可使用 `sha-<完整提交 ID>` 标签。[镜像版本](https://github.com/users/dydydd/packages/container/package/yingdu)
 
-从 `yingdu` 分支获取示例配置，并准备数据目录。
+准备数据目录并启动容器。下面的命令映射管理端口 `15896` 和首台媒体服务器默认使用的反代端口 `8096`。
 
 ```bash
-git clone --branch yingdu https://github.com/dydydd/pley302.git
-cd pley302
 mkdir -p data
-test -e data/config.yaml || cp config.example.yaml data/config.yaml
-```
-
-编辑 `data/config.yaml`，设置 `server.admin_token`，并把 `media_servers[].host` 改成容器可访问的 Emby 或 Jellyfin 地址。
-下面的命令开放管理端口 `15896` 和示例反代端口 `8096`。如果添加了其它反代端口，也要映射相应端口。
-
-```bash
 docker pull ghcr.io/dydydd/yingdu:latest
 docker run -d --name yingdu --restart unless-stopped \
   -p 15896:15896 -p 8096:8096 \
   -v "$PWD/data:/data" \
   ghcr.io/dydydd/yingdu:latest
+docker logs yingdu
 ```
 
-打开 `http://<部署主机>:15896/admin/login`，用 `server.admin_username`（默认 `admin`）和 `server.admin_token` 登录。
-保留 `/data` 对应的宿主机目录，其中存放配置和 SQLite 数据库。
+首次启动会在 `data/` 生成 `config.yaml` 和 `library.sqlite3`，并在启动日志输出初始管理员账号和随机密码。
+打开 `http://<部署主机>:15896/admin/login` 登录，在「服务器」添加容器可访问的 Emby 或 Jellyfin，然后保存并应用。
+管理密码、115 主号、TMDB 和 MoviePilot 等配置都可以在后台填写，保存后自动写回配置文件。
+
+Compose 启动、同机访问上游、端口映射和升级步骤见 [Docker 部署指南](docs/docker.md)。
+
+## 发布播放线路
+
+在后台「播放线路 → 添加线路」填写线路名称、播放器使用的完整地址，以及对应的 Emby 或 Jellyfin 服务器。
+同一台服务器可以发布多个域名或子路径，这些入口可以转发到同一个映渡代理端口。用户面板只显示管理员公开的地址，
+卡片状态表示对应媒体上游的连通情况。
+
+旧配置中显式填写的 `public_address` 会作为一条线路显示。第一次在后台编辑该服务器的线路时，会写入新的
+`playback_lines` 列表。前置反代的域名、转发头和子路径设置见 [Docker 部署指南的播放线路一节](docs/docker.md#发布多个播放入口)。
 
 ## 它做什么
 
@@ -47,7 +51,10 @@ docker run -d --name yingdu --restart unless-stopped \
 
 映渡还提供 `/d/<path>` 直链和 `/r/<path>` 字节中转。用于 115 的播放需要通过媒体条目校验个人账号。
 
-## 配置
+## 配置文件示例
+
+日常配置直接在后台保存。已有的配置文件仍可用于启动，也可以用文件进行自动化部署。下面的路径以直接运行映渡为例，
+容器内的路径和上游地址见 [Docker 部署指南](docs/docker.md)。
 
 ```yaml
 server:
@@ -73,6 +80,11 @@ media_servers:
     host: http://127.0.0.1:7539
     proxy_port: 8096
     switch: true
+    playback_lines:
+      - name: 主线路
+        address: https://media.example.com
+      - name: 备用线路
+        address: https://backup.example.com
     filepath_mapping: /CloudNAS/CloudDrive/115open/emby => /emby
     local_filepath: ""
     direct_path: ""
@@ -110,6 +122,8 @@ cargo build --locked --release
 ```
 
 systemd 单元见 [`deploy/yingdu.service`](deploy/yingdu.service)。
+配置文件不存在时，源码运行方式也会生成初始密码，并在启动终端输出。systemd 可用 `journalctl -u yingdu` 查看首次启动的日志。
+若首次启动时默认管理端口已被占用，可通过 `YINGDU_ADMIN_PORT` 指定初始化端口。后续从后台「设置」修改。
 
 ## 从 pley302 升级
 
@@ -134,7 +148,6 @@ pnpm --dir frontend run build
 - 「求片」提供 TMDB 趋势、电影、电视剧和搜索。管理员在「设置 → 访问与求片」填入 TMDB v3 API Key 或 API 读取令牌，也可以设置 `YINGDU_TMDB_TOKEN`。用户可以查看自己的求片状态，管理员在「求片管理」填写处理结果和说明。
 - 首页按登录账号的媒体库权限读取电影、剧集收录数和最近入库海报。点海报查看影片详情、TMDB 资料及在库状态。收藏保存在本地 SQLite，可在「我的收藏」按类型浏览。
 - 媒体库、发现片单、播放线路和观影统计在当前登录页面内缓存，返回页面或切回浏览器标签时会后台刷新过期数据。
-- 「播放线路」列出已启用代理及状态。配置了 `public_address` 时优先展示该地址，否则显示面板主机的代理端口。
 - 全站求片列表可加入进行中的工单。同片提交会加入现有工单，管理端可按支持人数排序。审核、入库及驳回通知会送达发起人与支持者。管理员可在「全站公告」发布站内公告。
 - 「观影统计」展示全站数据，「实时日志」通过 SSE 推送最近 1,000 条服务日志，默认显示全部级别，并提供级别标签及详细视图。日志明细包含时间、来源、代码位置和脱敏字段。`RUST_LOG` 控制终端输出级别。反代管理端口时保留 SSE 流式响应并关闭响应缓冲。
 
@@ -199,9 +212,8 @@ pnpm --dir frontend run build
 
 ## 管理面板
 
-`admin_port` 上的页面就是控制台：服务器增删改、115 cookie（带连通测试）、缓存参数、
-直链缓存列表。保存写回同一份 YAML，然后按端口重建监听器——端口没变的也只是换了一份
-配置，进程不退出。
+管理后台支持服务器、播放线路、115 主号、媒体账号和缓存等配置。点击「保存并应用」会写回 YAML，
+并重新加载媒体代理监听。后台监听地址、管理端口和终端日志级别的变更在服务重启后生效。
 
 ```text
 GET  /                                     媒体用户登录
@@ -217,8 +229,8 @@ POST /api/v1/reverse/cache/clear_all_url_cache
 POST /api/v1/reverse/cache/clear_index       忘掉索引，下次重新列目录
 ```
 
-cookie 不会回显：接口只给 `cookie_set` 和一段提示（`UID=…`、长度），只有你输入新的才会
-替换。首次使用本地管理员时，在配置文件中设置 `server.admin_token`。脚本调用管理 API 时仍可使用 `Authorization: Bearer <admin_token>`。
+115 Cookie 在接口中以 `cookie_set` 和脱敏提示展示。填入新 Cookie 并保存即可更新。
+脚本调用管理 API 时可使用 `Authorization: Bearer <admin_token>`。
 
 ## 115 直链怎么来的
 

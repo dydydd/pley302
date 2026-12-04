@@ -613,18 +613,34 @@ async fn lines(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiRe
     require_session(&runtime, &headers)?;
     let config = runtime.config();
     let ports = runtime.ports();
-    let lines = futures_util::future::join_all(config.enabled().map(|server| {
-        let listening = ports.contains(&server.proxy_port);
-        async move {
-            let online = listening && MEDIA_HTTP.get(format!("{}/System/Info/Public", server.host.trim_end_matches('/')))
-                .timeout(Duration::from_secs(5)).send().await.is_ok_and(|response| response.status().is_success());
-            let public = url::Url::parse(&server.public_address).ok()
-                .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
-                    && url.username().is_empty() && url.password().is_none());
-            json!({"name": server.name, "port": server.proxy_port, "kind": server.kind(),
-                "base_path": if server.kind() == MediaServerKind::Jellyfin { server.public_base_path() } else { String::new() },
-                "public_address": public.map(|url| url.to_string()), "online": online})
+    let groups = futures_util::future::join_all(config.enabled().filter_map(|server| {
+        let published = server.published_lines();
+        if published.is_empty() {
+            return None;
         }
-    })).await;
+        let listening = ports.contains(&server.proxy_port);
+        Some(async move {
+            let online = listening
+                && MEDIA_HTTP
+                    .get(server.upstream_url("/System/Info/Public"))
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status().is_success());
+            published.into_iter().map(move |(name, address)| {
+                json!({
+                    "name": name,
+                    "server_name": server.name,
+                    "port": server.proxy_port,
+                    "kind": server.kind(),
+                    "base_path": address.path().trim_end_matches('/'),
+                    "public_address": address.as_str(),
+                    "online": online,
+                })
+            })
+        })
+    }))
+    .await;
+    let lines: Vec<_> = groups.into_iter().flatten().collect();
     Ok(Json(json!({"items": lines})))
 }

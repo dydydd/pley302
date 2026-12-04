@@ -63,6 +63,7 @@ pub struct Saved {
     pub ports: Vec<u16>,
     pub removed: Vec<u16>,
     pub admin_port_changed: bool,
+    pub restart_required: bool,
 }
 
 impl Runtime {
@@ -209,7 +210,7 @@ impl Runtime {
     ) -> Result<(), String> {
         let proxy = Arc::new(self.build_proxy(config, server, v115));
         let app = proxy::app(proxy.clone());
-        let address = format!("{}:{}", config.server.host, server.proxy_port);
+        let address = config.server.bind_address(server.proxy_port);
         let socket: SocketAddr = address.parse().map_err(|err| format!("{address}: {err}"))?;
         // A save rebuilds the listeners, so the previous one on this port may
         // still be closing: give it a moment rather than losing the port.
@@ -353,6 +354,9 @@ impl Runtime {
             ports: after,
             removed,
             admin_port_changed: previous.server.admin_port != new_config.server.admin_port,
+            restart_required: previous.server.admin_port != new_config.server.admin_port
+                || previous.server.host != new_config.server.host
+                || previous.server.log_level != new_config.server.log_level,
         })
     }
 
@@ -448,6 +452,8 @@ pub fn settings_view(config: &Config) -> Value {
                 "name": item.name,
                 "host": item.host,
                 "public_address": item.public_address,
+                "playback_lines": item.playback_lines,
+                "legacy_line": item.legacy_public_url().map(|url| url.to_string()),
                 "proxy_port": item.proxy_port,
                 "switch": item.is_enabled(),
                 "kind": item.kind(),
@@ -461,6 +467,7 @@ pub fn settings_view(config: &Config) -> Value {
         .collect();
     json!({
         "server": {
+            "host": config.server.host,
             "admin_port": config.server.admin_port,
             "admin_username": config.server.admin_username,
             "admin_token_set": !config.server.admin_token.is_empty(),
@@ -469,9 +476,12 @@ pub fn settings_view(config: &Config) -> Value {
             "relist_guard_seconds": config.server.relist_guard_seconds,
             "file_id_cache_file": config.server.file_id_cache_file,
             "geoip_database": config.server.geoip_database,
+            "trusted_proxies": config.server.trusted_proxies,
+            "log_level": config.server.log_level,
             "url_reuse_seconds": config.server.url_reuse_seconds,
             "url_share_limit": config.server.url_share_limit,
             "mediasources_cache_ttl": config.server.mediasources_cache_ttl,
+            "max_cache_entries": config.server.max_cache_entries,
             "rewrite_cors_js": config.server.rewrite_cors_js,
             "verify_redirect": config.server.verify_redirect,
         },
@@ -525,16 +535,31 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
         }
     }
     if let Some(server) = payload.get("server").and_then(Value::as_object) {
+        if let Some(host) = server.get("host").and_then(Value::as_str) {
+            next.server.host = host.trim().into();
+        }
+        if let Some(proxies) = server.get("trusted_proxies") {
+            next.server.trusted_proxies = serde_json::from_value(proxies.clone())
+                .map_err(|_| "可信前置反代须填写 IP 地址")?;
+        }
+        if let Some(level) = server.get("log_level").and_then(Value::as_str) {
+            if tracing_subscriber::EnvFilter::try_new(level).is_err() || level.trim().is_empty() {
+                return Err("终端日志级别无效".into());
+            }
+            next.server.log_level = level.trim().into();
+        }
         if let Some(path) = server.get("geoip_database").and_then(Value::as_str) {
             next.server.geoip_database = path.trim().into();
         }
         let pick_u64 =
             |key: &str, fallback: u64| server.get(key).and_then(Value::as_u64).unwrap_or(fallback);
-        next.server.admin_port = server
-            .get("admin_port")
-            .and_then(Value::as_u64)
-            .map(|value| value as u16)
-            .unwrap_or(current.server.admin_port);
+        if let Some(value) = server.get("admin_port") {
+            next.server.admin_port = value
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port != 0)
+                .ok_or("管理端口须为 1 至 65535 的整数")?;
+        }
         if let Some(username) = server.get("admin_username").and_then(Value::as_str) {
             next.server.admin_username = username.trim().to_string();
         }
@@ -562,6 +587,13 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
             "mediasources_cache_ttl",
             current.server.mediasources_cache_ttl,
         );
+        if let Some(value) = server.get("max_cache_entries") {
+            next.server.max_cache_entries = value
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .filter(|count| *count != 0)
+                .ok_or("直链缓存容量须为正整数")?;
+        }
         for (key, target) in [
             ("rewrite_cors_js", &mut next.server.rewrite_cors_js),
             ("verify_redirect", &mut next.server.verify_redirect),
@@ -599,10 +631,13 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
             if host.is_empty() {
                 return Err(format!("{name}: 地址不能为空"));
             }
-            let proxy_port = entry
-                .get("proxy_port")
-                .and_then(Value::as_u64)
-                .unwrap_or(8098) as u16;
+            let proxy_port = entry.get("proxy_port").map_or(Ok(8098), |value| {
+                value
+                    .as_u64()
+                    .and_then(|port| u16::try_from(port).ok())
+                    .filter(|port| *port != 0)
+                    .ok_or("反代端口须为 1 至 65535 的整数")
+            })?;
             let mut matching = current
                 .emby_servers
                 .iter()
@@ -655,6 +690,18 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                         })
                     })
             };
+            let playback_lines = match entry.get("playback_lines") {
+                Some(value) => {
+                    serde_json::from_value(value.clone()).map_err(|_| "播放线路格式无效")?
+                }
+                None => previous.and_then(|server| server.playback_lines.clone()),
+            };
+            let public_address = entry
+                .get("public_address")
+                .and_then(Value::as_str)
+                .map(|address| address.trim().trim_end_matches('/').to_owned())
+                .or_else(|| previous.map(|server| server.public_address.clone()))
+                .unwrap_or_default();
             parsed.push(MediaServer {
                 name: if name.is_empty() {
                     kind.name().into()
@@ -663,7 +710,8 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                 },
                 kind: Some(kind),
                 host,
-                public_address: text("public_address").trim_end_matches('/').to_string(),
+                public_address,
+                playback_lines,
                 proxy_port,
                 switch: kind != MediaServerKind::RetiredPley
                     && entry.get("switch").and_then(Value::as_bool).unwrap_or(true),
@@ -869,12 +917,16 @@ async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> 
             || next.server.admin_username != current.server.admin_username
             || next.server.file_id_cache_file != current.server.file_id_cache_file
             || next.server.geoip_database != current.server.geoip_database
+            || next.server.host != current.server.host
+            || next.server.admin_port != current.server.admin_port
+            || next.server.trusted_proxies != current.server.trusted_proxies
+            || next.server.log_level != current.server.log_level
             || edited_keys.clone().next().is_some()
             || payload["media_automation"].is_object())
     {
         return ApiError::new(
             StatusCode::FORBIDDEN,
-            "请使用本地管理员入口修改管理凭据或数据库路径",
+            "请使用本地管理员入口修改管理凭据、监听设置或数据库路径",
         )
         .into_response();
     }
@@ -897,6 +949,7 @@ async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> 
                     "ports": saved.ports,
                     "removed": saved.removed,
                     "admin_port_changed": saved.admin_port_changed,
+                    "restart_required": saved.restart_required,
                 }
             }))
             .into_response()

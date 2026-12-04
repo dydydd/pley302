@@ -19,25 +19,32 @@ fn config_path() -> PathBuf {
 
 #[tokio::main]
 async fn main() {
-    let console_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    yingdu::logs::subscriber(console_filter).init();
-
     let path = config_path();
-    let config = match Config::load(&path) {
-        Ok(config) => config,
+    let (config, initialized) = match Config::load_or_initialize(&path) {
+        Ok(result) => result,
         Err(err) => {
             eprintln!("读取配置失败: {err}");
             std::process::exit(1);
         }
     };
+    let console_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&config.server.log_level));
+    yingdu::logs::subscriber(console_filter).init();
+    if initialized {
+        // The initial password belongs to the operator's terminal, outside the panel log stream.
+        eprintln!(
+            "首次启动，请打开 /admin/login（默认端口 {}）。",
+            config.server.admin_port
+        );
+        eprintln!("初始管理员：{}", config.server.admin_username);
+        eprintln!("初始管理员密码：{}", config.server.admin_token);
+    }
     for server in &config.emby_servers {
         if server.kind() == MediaServerKind::RetiredPley {
             tracing::warn!(server = %server.name, port = server.proxy_port, "Pley 线路已停用，请在管理控制台替换上游");
         }
     }
-    let host = config.server.host.clone();
-    let admin_port = config.server.admin_port;
+    let address = config.server.bind_address(config.server.admin_port);
 
     let runtime: Arc<admin::Runtime> = match admin::Runtime::new(path, config) {
         Ok(runtime) => runtime,
@@ -51,7 +58,6 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let address = format!("{host}:{admin_port}");
     let listener = match tokio::net::TcpListener::bind(&address).await {
         Ok(listener) => listener,
         Err(err) => {
