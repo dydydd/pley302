@@ -1,7 +1,7 @@
 services:
-  pley302:
+  yingdu:
     build: .
-    image: pley302:latest
+    image: yingdu:latest
     restart: unless-stopped
     ports:
       - "8096:8096"

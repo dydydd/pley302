@@ -1,7 +1,7 @@
 //! List what 115 holds at a path: `cargo run --example ls115 -- config.yaml "/媒体库/电影"`
 
 use driver115::{Client, driver};
-use pley302::config::Config;
+use yingdu::config::Config;
 
 #[tokio::main]
 async fn main() {

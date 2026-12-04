@@ -13,8 +13,9 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use hyper_util::rt::TokioIo;
 use regex::Regex;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
@@ -23,15 +24,15 @@ use tokio_util::io::ReaderStream;
 
 use crate::account_store::EXPIRED_MESSAGE;
 use crate::cache::{Redirects, Ttl};
-use crate::config::{EmbyServer, normalize_user_id};
-use crate::emby::{
-    self, PlaybackLogins, PlaybackUser, UpstreamError, api_key_from, device_id_from,
-    media_source_path, pick_source,
-};
+use crate::config::{MediaServer, MediaServerKind, normalize_user_id};
 use crate::library::Library;
 use crate::mapping::{self, Kind, Mapping, StrmIndex, Target};
 use crate::playback;
 use crate::resolver::Resolver;
+use crate::upstream::{
+    self, PlaybackLogins, PlaybackRequest, PlaybackUser, UpstreamError, api_key_from,
+    device_id_from, media_source_path, pick_source,
+};
 use crate::watch::{self, Observation, Report};
 
 static PLAYBACKINFO: LazyLock<Regex> =
@@ -43,7 +44,7 @@ static STREAM: LazyLock<Regex> = LazyLock::new(|| {
 static DOWNLOAD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^/(?:emby/)?items/(?P<item>[^/]+)/download$").unwrap());
 static PLAYBACK_SEGMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^/(?:emby/)?(?:(?:videos|audio)/[^/]+/(?:hls[^/]*(?:/|$)|[^/]+\.(?:m3u8|mpd|ts|m4s)$)|livetv/livestreamfiles/)").unwrap()
+    Regex::new(r"(?i)^/(?:emby/)?(?:(?:videos|audio)/[^/]+/(?:hls[^/]*(?:/|$)|universal(?:/|$)|[^/]+\.(?:m3u8|mpd|ts|m4s)$)|livetv/livestreamfiles/)").unwrap()
 });
 static DIRECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/d/(?P<path>.+)$").unwrap());
 static RELAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/r/(?P<path>.+)$").unwrap());
@@ -72,7 +73,7 @@ const HOP_HEADERS: [&str; 8] = [
 
 /// The upstream server, playback resolver and caches for one listening port.
 pub struct Proxy {
-    pub server: EmbyServer,
+    pub server: MediaServer,
     pub mapping: Mapping,
     pub index: Mutex<StrmIndex>,
     pub redirects: Redirects,
@@ -101,7 +102,12 @@ impl Proxy {
 
     async fn handle(&self, request: Request) -> Response {
         let (parts, body) = request.into_parts();
-        let path = parts.uri.path().to_string();
+        let path = self.server_path(parts.uri.path());
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0);
+        let ip = playback::client_ip(peer, &parts.headers, &self.trusted_proxies);
         let query: HashMap<String, String> = parts
             .uri
             .query()
@@ -111,7 +117,7 @@ impl Proxy {
                     .collect()
             })
             .unwrap_or_default();
-        let headers: HashMap<String, String> = parts
+        let mut headers: HashMap<String, String> = parts
             .headers
             .iter()
             .filter_map(|(name, value)| {
@@ -121,12 +127,40 @@ impl Proxy {
                     .map(|text| (name.as_str().to_string(), text.to_string()))
             })
             .collect();
+        if self.server.kind() == MediaServerKind::Jellyfin {
+            Self::jellyfin_credentials(&query, &mut headers);
+            let trusted = peer.is_some_and(|peer| self.trusted_proxies.contains(&peer.ip()));
+            if !trusted {
+                for name in [
+                    "forwarded",
+                    "x-forwarded-host",
+                    "x-forwarded-proto",
+                    "x-forwarded-port",
+                    "x-forwarded-prefix",
+                ] {
+                    headers.remove(name);
+                }
+            }
+            headers.remove("x-forwarded-for");
+            if let Some(ip) = ip {
+                headers.insert("x-forwarded-for".into(), ip.to_string());
+            }
+            if let Some(host) = headers.get("host").cloned() {
+                headers.entry("x-forwarded-host".into()).or_insert(host);
+            }
+            headers
+                .entry("x-forwarded-proto".into())
+                .or_insert_with(|| "http".into());
+        }
+        if upstream::is_retired_token(&self.request_token(&query, &headers)) {
+            return error(StatusCode::UNAUTHORIZED, "Pley 线路已停用");
+        }
         let agent = headers.get("user-agent").cloned().unwrap_or_default();
         // Logged at debug: the server's own web app polls several times a second.
         tracing::debug!(
             "{} {} ua={:?}",
             parts.method,
-            truncate(&path, 120),
+            truncate(path, 120),
             truncate(&agent, 40)
         );
 
@@ -134,7 +168,22 @@ impl Proxy {
             return cors_no_content();
         }
 
-        let policy_path = urlencoding::decode(&path).unwrap_or_else(|_| path.as_str().into());
+        if parts.method == Method::GET
+            && headers
+                .get("upgrade")
+                .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+            && headers.get("connection").is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        {
+            return self
+                .websocket(Request::from_parts(parts, body), &headers)
+                .await;
+        }
+
+        let policy_path = urlencoding::decode(path).unwrap_or_else(|_| path.into());
         let account_playback = PLAYBACKINFO.is_match(&policy_path)
             || STREAM.is_match(&policy_path)
             || DOWNLOAD.is_match(&policy_path)
@@ -164,7 +213,7 @@ impl Proxy {
             None
         };
 
-        if let Some(captures) = PLAYBACKINFO.captures(&path) {
+        if let Some(captures) = PLAYBACKINFO.captures(path) {
             let item = captures
                 .name("item")
                 .map(|m| m.as_str().to_string())
@@ -178,7 +227,7 @@ impl Proxy {
             (&*RELAY, DirectMode::Relay),
         ] {
             if let Some(inner) = pattern
-                .captures(&path)
+                .captures(path)
                 .and_then(|captures| captures.name("path"))
             {
                 let decoded =
@@ -186,35 +235,158 @@ impl Proxy {
                 return self.direct(&headers, &decoded, mode).await;
             }
         }
-        if STREAM.is_match(&path) || DOWNLOAD.is_match(&path) {
-            let item = STREAM
-                .captures(&path)
-                .or_else(|| DOWNLOAD.captures(&path))
-                .and_then(|c| c.name("item").map(|m| m.as_str().to_string()))
-                .unwrap_or_default();
-            return self
-                .play(&item, &query, &headers, verified, DOWNLOAD.is_match(&path))
-                .await;
+        let download = DOWNLOAD.is_match(path);
+        let jellyfin = self.server.kind() == MediaServerKind::Jellyfin;
+        let direct_play = !jellyfin
+            || download
+            || query.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("static") && value.eq_ignore_ascii_case("true")
+            });
+        if direct_play
+            && matches!(parts.method, Method::GET | Method::HEAD)
+            && let Some(item) = STREAM
+                .captures(path)
+                .or_else(|| DOWNLOAD.captures(path))
+                .and_then(|capture| capture.name("item"))
+            && let Some(response) = self
+                .play(item.as_str(), &query, &headers, verified, download)
+                .await
+        {
+            return response;
         }
-        let force_buffer = self.rewrite_cors_js && BASEHTML.is_match(&path);
-        let peer = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|info| info.0);
-        let ip = if parts.method == Method::POST && Report::parse(&path).is_some() {
-            playback::client_ip(peer, &parts.headers, &self.trusted_proxies)
-        } else {
-            None
-        };
+        let force_buffer = !jellyfin && self.rewrite_cors_js && BASEHTML.is_match(path);
         self.passthrough(
             &parts.method,
-            &parts.uri,
+            (path, parts.uri.query()),
             &headers,
             body.as_deref(),
             force_buffer,
             ip,
         )
         .await
+    }
+
+    fn jellyfin_credentials(
+        query: &HashMap<String, String>,
+        headers: &mut HashMap<String, String>,
+    ) {
+        // Older clients and browser WebSockets send api_key in the URL. Recent Jellyfin
+        // versions can reject query-string and legacy header authentication.
+        let authorization = headers.get("authorization").cloned().unwrap_or_default();
+        if upstream::authorization_token(&authorization).is_some() {
+            return;
+        }
+        let token = api_key_from(&HashMap::new(), headers);
+        let token = if token.is_empty() {
+            api_key_from(query, headers)
+        } else {
+            token
+        };
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte))
+        {
+            return;
+        }
+        let fields = authorization.split_once(' ').filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("mediabrowser") || scheme.eq_ignore_ascii_case("emby")
+        });
+        let value = match fields {
+            Some((_, fields)) => format!(r#"MediaBrowser {fields}, Token="{token}""#),
+            None => format!(r#"MediaBrowser Token="{token}""#),
+        };
+        headers.insert("authorization".into(), value);
+    }
+
+    fn request_token(
+        &self,
+        query: &HashMap<String, String>,
+        headers: &HashMap<String, String>,
+    ) -> String {
+        if self.server.kind() == MediaServerKind::Jellyfin
+            && let Some(token) = headers
+                .get("authorization")
+                .and_then(|value| upstream::authorization_token(value))
+        {
+            return token.to_owned();
+        }
+        api_key_from(query, headers)
+    }
+
+    fn server_path<'a>(&self, path: &'a str) -> &'a str {
+        if self.server.kind() != MediaServerKind::Jellyfin {
+            return path;
+        }
+        for prefix in [
+            self.server.public_base_path(),
+            self.server.upstream_base_path(),
+        ] {
+            if !prefix.is_empty()
+                && let Some(rest) = path.strip_prefix(&prefix)
+            {
+                if rest.is_empty() {
+                    return "/";
+                }
+                if rest.starts_with('/') {
+                    return rest;
+                }
+            }
+        }
+        path
+    }
+
+    fn forward(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HashMap<String, String>,
+    ) -> reqwest::RequestBuilder {
+        let mut target = self.server.upstream_url(path);
+        if let Some(query) = query {
+            target.push('?');
+            target.push_str(query);
+        }
+        let mut request = PASSTHROUGH_HTTP.request(method, target);
+        for (name, value) in headers {
+            if name != "host" && name != "content-length" && !HOP_HEADERS.contains(&name.as_str()) {
+                request = request.header(name, value);
+            }
+        }
+        request
+    }
+
+    async fn websocket(&self, mut request: Request, headers: &HashMap<String, String>) -> Response {
+        let path = self.server_path(request.uri().path());
+        let forward = self
+            .forward(Method::GET, path, request.uri().query(), headers)
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket");
+        let upstream = match forward.send().await {
+            Ok(response) if response.status() == StatusCode::SWITCHING_PROTOCOLS => response,
+            Ok(response) => return stream_upstream(response, false).await,
+            Err(err) => {
+                tracing::debug!(err = %err.without_url(), "WebSocket handshake failed");
+                return error(StatusCode::BAD_GATEWAY, "WebSocket 上游连接失败");
+            }
+        };
+        let upgrade = hyper::upgrade::on(&mut request);
+        let mut response =
+            upstream_response(upstream.status(), upstream.headers().clone(), Body::empty());
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        response
+            .headers_mut()
+            .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        tokio::spawn(async move {
+            if let (Ok(client), Ok(mut upstream)) = tokio::join!(upgrade, upstream.upgrade()) {
+                let _ =
+                    tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut upstream).await;
+            }
+        });
+        response
     }
 
     /// Check player preferences before returning playback metadata or any direct URL.
@@ -246,7 +418,7 @@ impl Proxy {
             return Ok(None);
         }
         // Resolve the identity from the token instead of accepting a user ID supplied by a player.
-        let token = api_key_from(query, headers);
+        let token = self.request_token(query, headers);
         let user = self.playback_user(&token).await.map_err(|err| {
             (
                 StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -263,12 +435,12 @@ impl Proxy {
     }
 
     async fn playback_user(&self, token: &str) -> Result<PlaybackUser, UpstreamError> {
-        emby::current_user(
+        upstream::current_user(
             &self.http,
             self.login_names
                 .as_deref()
                 .map(|store| store as &dyn PlaybackLogins),
-            &self.server.host,
+            &self.server,
             token,
         )
         .await
@@ -286,10 +458,27 @@ impl Proxy {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
+        if self.server.kind() == MediaServerKind::Jellyfin {
+            // Preserve the device profile, per-play session ID and upstream transcode decisions.
+            let result = PlaybackRequest {
+                method,
+                item,
+                query,
+                headers,
+                body,
+            }
+            .send(&self.http, &self.server)
+            .await;
+            return match result {
+                Ok(answer) => axum::Json(answer).into_response(),
+                Err(err) => playback_error(&err),
+            };
+        }
+
         let mut hasher = DefaultHasher::new();
         let mut pairs: Vec<(&String, &String)> = query.iter().collect();
         pairs.sort();
-        let token = api_key_from(query, headers);
+        let token = self.request_token(query, headers);
         let device = device_id_from(query, headers);
         let base = self.base_url(headers);
         item.hash(&mut hasher);
@@ -304,28 +493,26 @@ impl Proxy {
             return axum::Json(cached).into_response();
         }
 
-        let payload: Option<Value> = body.and_then(|bytes| serde_json::from_slice(bytes).ok());
-        let answer = match emby::playback_info(
-            &self.http,
-            &self.server.host,
+        let body = body.filter(|bytes| serde_json::from_slice::<Value>(bytes).is_ok());
+        let upstream_method = if body.is_some() { method } else { &Method::GET };
+        let answer = match (PlaybackRequest {
+            method: upstream_method,
             item,
             query,
             headers,
-            payload.as_ref(),
-        )
+            body,
+        })
+        .send(&self.http, &self.server)
         .await
         {
             Ok(value) => value,
-            Err(UpstreamError { status, message }) => {
-                tracing::warn!("PlaybackInfo for {item} failed: {message}");
-                return error(
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                    &message,
-                );
+            Err(err) => {
+                tracing::warn!(%item, %err, "PlaybackInfo failed");
+                return playback_error(&err);
             }
         };
 
-        let rewritten = emby::rewrite_playback_info(&answer, item, &base, &token, &device);
+        let rewritten = upstream::rewrite_playback_info(&answer, item, &base, &token, &device);
         self.playback.put(&key, rewritten.clone());
         axum::Json(rewritten).into_response()
     }
@@ -347,7 +534,7 @@ impl Proxy {
         format!("http://127.0.0.1:{}", self.server.proxy_port)
     }
 
-    /// The play request: a 302 to the edge, or a 404 when nothing maps.
+    /// Redirect eligible media. Jellyfin also serves files and remuxes upstream.
     async fn play(
         &self,
         item: &str,
@@ -355,16 +542,26 @@ impl Proxy {
         headers: &HashMap<String, String>,
         verified: Option<PlaybackUser>,
         download: bool,
-    ) -> Response {
+    ) -> Option<Response> {
+        let jellyfin = self.server.kind() == MediaServerKind::Jellyfin;
         let agent = headers.get("user-agent").cloned().unwrap_or_default();
         let device = device_id_from(query, headers);
-        let wanted = query.get("MediaSourceId").cloned().unwrap_or_default();
-        let token = api_key_from(query, headers);
+        let wanted = query
+            .iter()
+            .find_map(|(key, value)| {
+                key.eq_ignore_ascii_case("MediaSourceId")
+                    .then_some(value.as_str())
+            })
+            .unwrap_or_default();
+        let token = self.request_token(query, headers);
         let user = match verified {
             Some(user) => Ok(user),
             None => self.playback_user(&token).await,
         };
 
+        if jellyfin && let Err(err) = &user {
+            return Some(playback_error(err));
+        }
         if let Ok(user) = &user
             && !(if download {
                 user.can_download
@@ -372,7 +569,7 @@ impl Proxy {
                 user.can_play
             })
         {
-            return error(StatusCode::FORBIDDEN, "当前账号的上游权限禁止此操作");
+            return Some(error(StatusCode::FORBIDDEN, "当前账号的上游权限禁止此操作"));
         }
 
         // For a verified user, check item access with the same identity and token.
@@ -397,62 +594,106 @@ impl Proxy {
                         | "cookie"
                 )
             });
-            authorized_headers.insert("x-emby-token".into(), token.clone());
+            if jellyfin {
+                authorized_headers.insert(
+                    "authorization".into(),
+                    format!(r#"MediaBrowser Token="{token}""#),
+                );
+            } else {
+                authorized_headers.insert("x-emby-token".into(), token.clone());
+            }
             (&authorized_query, &authorized_headers)
         } else {
             (query, headers)
         };
-        let answer = match emby::playback_info(
-            &self.http,
-            &self.server.host,
+        let answer = match (PlaybackRequest {
+            method: &Method::GET,
             item,
-            upstream_query,
-            upstream_headers,
-            None,
-        )
+            query: upstream_query,
+            headers: upstream_headers,
+            body: None,
+        })
+        .send(&self.http, &self.server)
         .await
         {
             Ok(value) => value,
-            Err(UpstreamError { status, message }) => {
-                tracing::warn!("play {item} could not ask for PlaybackInfo: {message}");
-                return error(
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                    &message,
-                );
+            Err(err) => {
+                tracing::warn!(%item, %err, "could not ask for PlaybackInfo");
+                return Some(playback_error(&err));
             }
         };
-        let Some(source) = pick_source(&answer, &wanted) else {
-            return error(
-                StatusCode::NOT_FOUND,
-                "the server listed no source for this item",
-            );
+        let Some(source) = pick_source(&answer, wanted) else {
+            return if jellyfin {
+                None
+            } else {
+                Some(error(
+                    StatusCode::NOT_FOUND,
+                    "the server listed no source for this item",
+                ))
+            };
         };
         let path = media_source_path(&source);
-        if path.is_empty() {
-            return error(StatusCode::NOT_FOUND, "the source has no path");
+        let target = if jellyfin {
+            if path.is_empty()
+                || source["RequiresOpening"] == true
+                || source["RequiredHttpHeaders"]
+                    .as_object()
+                    .is_some_and(|headers| !headers.is_empty())
+            {
+                return None;
+            }
+            mapping::resolve_configured_media(&self.index, &self.mapping, &path)?
+        } else {
+            if path.is_empty() {
+                return Some(error(StatusCode::NOT_FOUND, "the source has no path"));
+            }
+            if self.mapping.is_ignored(&path) {
+                return Some(error(
+                    StatusCode::NOT_FOUND,
+                    "this path is left to the server",
+                ));
+            }
+            self.resolve(&path)
+        };
+        if jellyfin && let Ok(user) = &user {
+            // Handing out a CDN URL bypasses Jellyfin's stream endpoint, so verify item access here.
+            let path = self.server.upstream_url(&format!("/Items/{item}"));
+            let check = upstream::with_token(self.http.get(path), self.server.kind(), &token)
+                .query(&[("userId", &user.id)])
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await;
+            match check {
+                Ok(response) if response.status().is_success() => {}
+                Ok(response) => {
+                    let status = response.status();
+                    return Some(error(
+                        if status.is_client_error() {
+                            status
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        },
+                        "无法访问该媒体条目",
+                    ));
+                }
+                Err(_) => return Some(error(StatusCode::BAD_GATEWAY, "无法核验媒体条目权限")),
+            }
         }
-        if self.mapping.is_ignored(&path) {
-            // The owner said this prefix is not ours to answer: hand it upstream.
-            return error(StatusCode::NOT_FOUND, "this path is left to the server");
-        }
-        let target = self.resolve(&path);
         match target.kind {
-            Kind::Http => return redirect_response(&target.value),
+            Kind::Http => return Some(redirect_response(&target.value)),
+            Kind::Local if jellyfin => return Some(local_file(&target.value, headers).await),
             Kind::Local => {
-                return error(
+                return Some(error(
                     StatusCode::BAD_GATEWAY,
                     "local paths are served by the proxy",
-                );
+                ));
             }
             Kind::Path | Kind::Pickcode => {}
         }
         let user = match user {
             Ok(user) => user,
             Err(err) => {
-                return error(
-                    StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY),
-                    &err.message,
-                );
+                return Some(playback_error(&err));
             }
         };
         let resolve = |fresh| self.v115.resolve_for_user(&target, &agent, fresh, &user.id);
@@ -465,16 +706,16 @@ impl Proxy {
         };
         let url = match result {
             Ok(Some(url)) if url.starts_with("http") => url,
-            Ok(Some(_)) => return error(StatusCode::BAD_GATEWAY, "115 gave no URL"),
+            Ok(Some(_)) => return Some(error(StatusCode::BAD_GATEWAY, "115 gave no URL")),
             Ok(None) => {
-                return error(
+                return Some(error(
                     StatusCode::FORBIDDEN,
                     "请先在用户面板「我的」扫码绑定自己的 115 账号",
-                );
+                ));
             }
             Err(err) => {
                 tracing::warn!(%item, %err, "playback failed");
-                return error(StatusCode::BAD_GATEWAY, &err);
+                return Some(error(StatusCode::BAD_GATEWAY, &err));
             }
         };
         let token_hash = Sha1::digest(&token);
@@ -484,7 +725,7 @@ impl Proxy {
         );
         tracing::info!("302 for {item}");
         self.redirects.put(&cache_key, &agent, &device, &url);
-        redirect_response(&url)
+        Some(redirect_response(&url))
     }
 
     /// A HEAD to the edge: a link 115 already dropped should not be handed on.
@@ -524,7 +765,7 @@ impl Proxy {
             Kind::Local => local_file(&target.value, headers).await,
             Kind::Path | Kind::Pickcode => error(
                 StatusCode::FORBIDDEN,
-                "请登录 Emby/Pley 后通过媒体条目播放 115 文件",
+                "请使用媒体账号登录后通过媒体条目播放 115 文件",
             ),
         }
     }
@@ -546,35 +787,25 @@ impl Proxy {
     async fn passthrough(
         &self,
         method: &Method,
-        uri: &Uri,
+        (path, raw_query): (&str, Option<&str>),
         headers: &HashMap<String, String>,
         body: Option<&[u8]>,
         force_buffer: bool,
         ip: Option<IpAddr>,
     ) -> Response {
         let observed_at = watch::now_ms();
-        let mut target = format!("{}{}", self.server.host.trim_end_matches('/'), uri.path());
-        if let Some(query) = uri.query() {
-            target.push('?');
-            target.push_str(query);
-        }
-        let mut request = PASSTHROUGH_HTTP.request(method.clone(), &target);
-        for (name, value) in headers {
-            let lowered = name.to_ascii_lowercase();
-            if lowered == "host"
-                || lowered == "content-length"
-                || HOP_HEADERS.contains(&lowered.as_str())
-            {
-                continue;
-            }
-            request = request.header(name, value);
-        }
+        let mut request = self.forward(method.clone(), path, raw_query, headers);
         if let Some(bytes) = body {
             request = request.body(bytes.to_vec());
         }
         let upstream = match request.send().await {
             Ok(response) => response,
-            Err(err) => return error(StatusCode::BAD_GATEWAY, &format!("upstream: {err}")),
+            Err(err) => {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("upstream: {}", err.without_url()),
+                );
+            }
         };
         if upstream.status().is_redirection() {
             // The browser needs the new document URL to resolve relative assets.
@@ -588,13 +819,13 @@ impl Proxy {
         if let Some(library) = &self.login_names
             && *method == Method::POST
             && upstream.status().is_success()
-            && let Some(report) = Report::parse(uri.path())
+            && let Some(report) = Report::parse(path)
             && let Some(payload) = body.and_then(|body| serde_json::from_slice::<Value>(body).ok())
         {
-            let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            let query = url::form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes())
                 .into_owned()
                 .collect();
-            let token = api_key_from(&query, headers);
+            let token = self.request_token(&query, headers);
             let device = device_id_from(&query, headers);
             Observation {
                 report,
@@ -605,20 +836,12 @@ impl Proxy {
                     .get("user-agent")
                     .map_or_else(String::new, |agent| truncate(agent, 256)),
             }
-            .record(
-                &self.http,
-                library.as_ref(),
-                self.server.host.trim_end_matches('/'),
-                &token,
-                &device,
-            )
+            .record(&self.http, library.as_ref(), &self.server, &token, &device)
             .await;
         }
-        if let Some(library) = &self.login_names
-            && *method == Method::POST
-            && urlencoding::decode(uri.path()).is_ok_and(|path| SIGN_IN.is_match(&path))
+        if *method == Method::POST
+            && urlencoding::decode(path).is_ok_and(|path| SIGN_IN.is_match(&path))
             && upstream.status().is_success()
-            && let Some(body) = body
         {
             let status = upstream.status();
             let headers = upstream.headers().clone();
@@ -626,26 +849,33 @@ impl Proxy {
                 Ok(bytes) => bytes,
                 Err(_) => return error(StatusCode::BAD_GATEWAY, "无法读取登录响应"),
             };
-            if let Some(id) = serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|reply| reply["User"]["Id"].as_str().and_then(normalize_user_id))
-            {
-                match library.account_expired(
-                    self.server.host.trim_end_matches('/'),
-                    &id,
-                    watch::now_ms(),
-                ) {
-                    Ok(true) => return error(StatusCode::FORBIDDEN, EXPIRED_MESSAGE),
-                    Ok(false) => {}
-                    Err(_) => {
-                        return error(StatusCode::SERVICE_UNAVAILABLE, "无法检查账号到期状态");
+            if let Ok(reply) = serde_json::from_slice::<Value>(&bytes) {
+                let token = reply["AccessToken"].as_str().unwrap_or_default();
+                if upstream::is_retired_token(token) {
+                    return error(
+                        StatusCode::BAD_GATEWAY,
+                        "Pley 线路已停用，请联系管理员替换上游",
+                    );
+                }
+                if let Some(library) = &self.login_names
+                    && let Some(id) = reply["User"]["Id"].as_str().and_then(normalize_user_id)
+                {
+                    let host = self.server.host.trim_end_matches('/');
+                    match library.account_expired(host, &id, watch::now_ms()) {
+                        Ok(true) => return error(StatusCode::FORBIDDEN, EXPIRED_MESSAGE),
+                        Ok(false) => {}
+                        Err(_) => {
+                            return error(StatusCode::SERVICE_UNAVAILABLE, "无法检查账号到期状态");
+                        }
+                    }
+                    if self.server.kind() == MediaServerKind::Emby
+                        && !token.is_empty()
+                        && let Err(err) =
+                            upstream::remember_playback_login(library.as_ref(), host, token, &id)
+                    {
+                        tracing::warn!(%err, "could not record playback login");
                     }
                 }
-            }
-            if let Err(err) =
-                emby::remember_playback_login(library.as_ref(), &self.server.host, body, &bytes)
-            {
-                tracing::warn!(%err, "could not record playback login");
             }
             return upstream_response(status, headers, Body::from(bytes));
         }
@@ -665,7 +895,11 @@ impl Proxy {
         if !path.starts_with('/') || path.starts_with("//") {
             return None;
         }
-        let mut local = path.to_string();
+        let mut local = if self.server.kind() == MediaServerKind::Jellyfin {
+            format!("{}{path}", self.server.public_base_path())
+        } else {
+            path.to_owned()
+        };
         if let Some(query) = target.query() {
             local.push('?');
             local.push_str(query);
@@ -701,6 +935,13 @@ fn cors_no_content() -> Response {
 
 fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(json!({ "error": message }))).into_response()
+}
+
+fn playback_error(err: &UpstreamError) -> Response {
+    error(
+        StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY),
+        &err.message,
+    )
 }
 
 fn redirect_response(location: &str) -> Response {

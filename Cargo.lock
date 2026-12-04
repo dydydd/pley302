@@ -1193,44 +1193,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "pley302"
-version = "2.0.0"
-dependencies = [
- "aes",
- "async-trait",
- "axum",
- "base64 0.23.1",
- "bytes",
- "cbc",
- "chrono",
- "crc32fast",
- "diesel",
- "diesel_migrations",
- "driver115",
- "futures-util",
- "getrandom 0.4.3",
- "http-body-util",
- "libsqlite3-sys",
- "lz4_flex",
- "maxminddb",
- "md5",
- "num-bigint",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha1",
- "tokio",
- "tokio-util",
- "tower",
- "tracing",
- "tracing-subscriber",
- "url",
- "urlencoding",
-]
-
-[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2368,6 +2330,46 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "yingdu"
+version = "2.0.0"
+dependencies = [
+ "aes",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "cbc",
+ "chrono",
+ "crc32fast",
+ "diesel",
+ "diesel_migrations",
+ "driver115",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libsqlite3-sys",
+ "lz4_flex",
+ "maxminddb",
+ "md5",
+ "num-bigint",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha1",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "urlencoding",
+]
 
 [[package]]
 name = "yoke"

@@ -5,13 +5,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::account_store::{LibraryAccess, PlaybackPermissions};
-use crate::config::normalize_user_id;
+use crate::config::{MediaServer, MediaServerKind, normalize_user_id};
 use crate::playback::ActivePlayback;
 use crate::portal::MEDIA_HTTP;
+use crate::upstream;
 
 /// Administrative requests stay on the configured upstream and never follow redirects.
-pub(crate) struct EmbyAdmin<'a> {
-    server: &'a str,
+pub(crate) struct MediaAdmin<'a> {
+    server: &'a MediaServer,
     token: &'a str,
 }
 
@@ -128,9 +129,9 @@ pub(crate) struct MediaLibrary {
     pub name: String,
 }
 
-impl EmbyAdmin<'_> {
-    pub(crate) fn new<'a>(server: &'a str, token: &'a str) -> EmbyAdmin<'a> {
-        EmbyAdmin { server, token }
+impl MediaAdmin<'_> {
+    pub(crate) fn new<'a>(server: &'a MediaServer, token: &'a str) -> MediaAdmin<'a> {
+        MediaAdmin { server, token }
     }
 
     async fn send(
@@ -139,11 +140,13 @@ impl EmbyAdmin<'_> {
         path: &str,
         body: Option<Value>,
     ) -> Result<Response, AdminError> {
-        let mut request = MEDIA_HTTP
-            .request(method, format!("{}{path}", self.server))
-            .header("X-Emby-Token", self.token)
-            .header("Accept", "application/json")
-            .timeout(Duration::from_secs(10));
+        let mut request = upstream::with_token(
+            MEDIA_HTTP.request(method, self.server.upstream_url(path)),
+            self.server.kind(),
+            self.token,
+        )
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(10));
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -173,6 +176,9 @@ impl EmbyAdmin<'_> {
         if self.token.len() > 1024 || HeaderValue::from_str(self.token).is_err() {
             return Err(AdminError::InvalidKey);
         }
+        if self.server.kind() == MediaServerKind::Jellyfin {
+            self.libraries().await?;
+        }
         self.users().await.map(|_| ())
     }
 
@@ -186,12 +192,16 @@ impl EmbyAdmin<'_> {
 
     pub(crate) async fn libraries(&self) -> Result<Vec<MediaLibrary>, AdminError> {
         let (feed, id_field): (Vec<Value>, &str) =
-            match self.get("/Library/SelectableMediaFolders").await {
-                Ok(items) => (items, "Guid"),
-                Err(AdminError::NotFound | AdminError::Unsupported) => {
-                    (self.get("/Library/VirtualFolders").await?, "ItemId")
+            if self.server.kind() == MediaServerKind::Jellyfin {
+                (self.get("/Library/VirtualFolders").await?, "ItemId")
+            } else {
+                match self.get("/Library/SelectableMediaFolders").await {
+                    Ok(items) => (items, "Guid"),
+                    Err(AdminError::NotFound | AdminError::Unsupported) => {
+                        (self.get("/Library/VirtualFolders").await?, "ItemId")
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             };
         Ok(feed
             .into_iter()
@@ -237,9 +247,14 @@ impl EmbyAdmin<'_> {
         if user.has_password {
             return Ok(());
         }
+        let path = if self.server.kind() == MediaServerKind::Jellyfin {
+            format!("/Users/Password?userId={}", user.id)
+        } else {
+            format!("/Users/{}/Password", user.id)
+        };
         self.send(
             Method::POST,
-            &format!("/Users/{}/Password", user.id),
+            &path,
             Some(json!({"Id":user.id,"NewPw":password,"ResetPassword":false})),
         )
         .await

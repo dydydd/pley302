@@ -1,12 +1,13 @@
-//! The Emby side: ask the server what a source's path is, and point the answer
-//! back at this service.
+//! Playback metadata and account authentication for Emby and Jellyfin.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::config::{normalize_user_id, normalize_username};
+use reqwest::{Method, RequestBuilder};
+
+use crate::config::{MediaServer, MediaServerKind, normalize_user_id, normalize_username};
 
 #[derive(Debug, Clone)]
 pub struct UpstreamError {
@@ -60,32 +61,50 @@ pub fn api_key_from(query: &HashMap<String, String>, headers: &HashMap<String, S
         }
     }
     for name in ["authorization", "x-emby-authorization"] {
-        if let Some((scheme, fields)) =
-            header(headers, name).and_then(|value| value.split_once(' '))
-        {
-            if scheme.eq_ignore_ascii_case("bearer") {
-                return fields.trim().to_string();
-            }
-            if scheme.eq_ignore_ascii_case("emby") || scheme.eq_ignore_ascii_case("mediabrowser") {
-                if scheme.eq_ignore_ascii_case("mediabrowser") && !fields.contains('=') {
-                    return fields.trim().to_string();
-                }
-                if let Some(token) = authorization_field(fields, "token") {
-                    return token.into();
-                }
-            }
+        if let Some(token) = header(headers, name).and_then(|value| authorization_token(value)) {
+            return token.into();
         }
     }
     String::new()
 }
 
-pub(crate) const PLEY_COMPAT_TOKEN_PREFIX: &str = "pley_ct_";
+pub(crate) fn authorization_token(value: &str) -> Option<&str> {
+    let (scheme, fields) = value.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return Some(fields.trim()).filter(|token| !token.is_empty());
+    }
+    if scheme.eq_ignore_ascii_case("emby") || scheme.eq_ignore_ascii_case("mediabrowser") {
+        let token = if !fields.contains('=') && scheme.eq_ignore_ascii_case("mediabrowser") {
+            Some(fields.trim())
+        } else {
+            authorization_field(fields, "token")
+        };
+        return token.filter(|token| !token.is_empty());
+    }
+    None
+}
+
+/// Recognize old Pley credentials solely to reject retired accounts.
+pub(crate) fn is_retired_token(token: &str) -> bool {
+    token.starts_with("pley_ct_")
+}
+
+pub(crate) fn with_token(
+    request: RequestBuilder,
+    kind: MediaServerKind,
+    token: &str,
+) -> RequestBuilder {
+    if kind == MediaServerKind::Jellyfin {
+        request.header("Authorization", format!(r#"MediaBrowser Token="{token}""#))
+    } else {
+        request.header("X-Emby-Token", token)
+    }
+}
 
 /// Persistence for the identities returned by successful upstream logins.
 pub(crate) trait PlaybackLogins: Sync {
     fn playback_user_id(&self, server: &str, token: &str) -> Result<Option<String>, String>;
     fn store_playback_login(&self, server: &str, token: &str, id: &str) -> Result<(), String>;
-    fn store_pley_username(&self, server: &str, id: &str, name: &str) -> Result<(), String>;
 }
 
 /// An upstream user whose identity was confirmed with the current playback token.
@@ -99,46 +118,53 @@ pub(crate) struct PlaybackUser {
 pub(crate) async fn current_user(
     http: &reqwest::Client,
     logins: Option<&dyn PlaybackLogins>,
-    host: &str,
+    server: &MediaServer,
     token: &str,
 ) -> Result<PlaybackUser, UpstreamError> {
     let unauthorized = || UpstreamError {
         status: 401,
-        message: "请使用 Emby/Pley 用户登录令牌".into(),
+        message: "请使用媒体服务器的用户登录令牌".into(),
     };
     let unavailable = || UpstreamError {
         status: 502,
-        message: "Emby/Pley 无法验证当前登录用户".into(),
+        message: "媒体服务器无法验证当前登录用户".into(),
     };
-    if token.is_empty() {
+    if token.is_empty() || is_retired_token(token) {
         return Err(unauthorized());
     }
-    let host = host.trim_end_matches('/');
-    let known_id = logins
-        .map(|logins| logins.playback_user_id(host, token))
-        .transpose()
-        .map_err(|_| unavailable())?
-        .flatten();
-    // Native Emby lacks /Users/Me. A successful login binds its token to the ID
-    // returned by the server. Recheck the same token and ID on every request.
+    let host = server.host.trim_end_matches('/');
+    let kind = server.kind();
+    let known_id = if kind == MediaServerKind::Emby {
+        // Native Emby may lack /Users/Me. Recheck against the ID from a verified login.
+        logins
+            .map(|logins| logins.playback_user_id(host, token))
+            .transpose()
+            .map_err(|_| unavailable())?
+            .flatten()
+    } else {
+        None
+    };
     let user_path = known_id.as_deref().unwrap_or("Me");
-    let response = http
-        .get(format!("{host}/Users/{user_path}"))
-        .header("X-Emby-Token", token)
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .map_err(|_| unavailable())?;
+    let response = with_token(
+        http.get(server.upstream_url(&format!("/Users/{user_path}"))),
+        kind,
+        token,
+    )
+    .header("Accept", "application/json")
+    .timeout(Duration::from_secs(8))
+    .send()
+    .await
+    .map_err(|_| unavailable())?;
     let retry_login = || UpstreamError {
         status: 401,
         message: "请在播放器中通过当前代理重新登录 Emby".into(),
     };
     match response.status().as_u16() {
         401 | 403 => return Err(unauthorized()),
+        400 | 404 if kind == MediaServerKind::Jellyfin => return Err(unauthorized()),
         404 if known_id.is_some() => return Err(unauthorized()),
-        404 | 405 => return Err(retry_login()),
-        500 if known_id.is_none() => {
+        404 | 405 if kind == MediaServerKind::Emby => return Err(retry_login()),
+        500 if kind == MediaServerKind::Emby && known_id.is_none() => {
             let guid_error = |message: &str| message.trim() == "Unrecognized Guid format.";
             let known_error = response
                 .headers()
@@ -169,20 +195,9 @@ pub(crate) async fn current_user(
     if known_id.as_ref().is_some_and(|expected| expected != &id) {
         return Err(unauthorized());
     }
-    // Pley's compatibility DTO uses Name for the display name. Only an
-    // explicit username field or an observed successful login proves it.
-    let username = ["Username", "UserName", "username"]
+    let username = ["Username", "UserName", "username", "Name", "name"]
         .iter()
         .find_map(|key| user[*key].as_str())
-        .or_else(|| {
-            (!token.starts_with(PLEY_COMPAT_TOKEN_PREFIX))
-                .then(|| {
-                    user.get("Name")
-                        .or_else(|| user.get("name"))
-                        .and_then(Value::as_str)
-                })
-                .flatten()
-        })
         .and_then(normalize_username);
     Ok(PlaybackUser {
         id,
@@ -195,45 +210,10 @@ pub(crate) async fn current_user(
 pub(crate) fn remember_playback_login(
     logins: &dyn PlaybackLogins,
     host: &str,
-    request: &[u8],
-    response: &[u8],
+    token: &str,
+    id: &str,
 ) -> Result<(), String> {
-    let Ok(reply) = serde_json::from_slice::<Value>(response) else {
-        return Ok(());
-    };
-    let Some(token) = reply["AccessToken"]
-        .as_str()
-        .filter(|token| !token.is_empty())
-    else {
-        return Ok(());
-    };
-    let Some(id) = reply["User"]["Id"].as_str().and_then(normalize_user_id) else {
-        return Ok(());
-    };
-    let host = host.trim_end_matches('/');
-    if token.starts_with(PLEY_COMPAT_TOKEN_PREFIX) {
-        // Pley's reply can contain a display name. Only a verified login ties
-        // the submitted username to that account.
-        if let Some(username) = login_username(request) {
-            logins.store_pley_username(host, &id, &username)?;
-        }
-        Ok(())
-    } else {
-        logins.store_playback_login(host, token, &id)
-    }
-}
-
-fn login_username(request: &[u8]) -> Option<String> {
-    let request: Value = serde_json::from_slice(request).ok()?;
-    let mut names = request
-        .as_object()?
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case("username"));
-    let username = normalize_username(names.next()?.1.as_str()?)?;
-    if names.next().is_some() {
-        return None;
-    }
-    Some(username)
+    logins.store_playback_login(host.trim_end_matches('/'), token, id)
 }
 
 pub fn device_id_from(
@@ -373,68 +353,92 @@ pub fn redirect_url(
 }
 
 /// A PlaybackInfo answer, fetched with the caller's own credentials.
-pub async fn playback_info(
-    http: &reqwest::Client,
-    host: &str,
-    item_id: &str,
-    query: &HashMap<String, String>,
-    headers: &HashMap<String, String>,
-    body: Option<&Value>,
-) -> Result<Value, UpstreamError> {
-    let mut params: Vec<(String, String)> = Vec::new();
-    for name in [
-        "UserId",
-        "userId",
-        "api_key",
-        "DeviceId",
-        "deviceId",
-        "PlaySessionId",
-    ] {
-        if let Some(value) = query.get(name) {
-            params.push((name.to_string(), value.clone()));
+pub(crate) struct PlaybackRequest<'a> {
+    pub method: &'a Method,
+    pub item: &'a str,
+    pub query: &'a HashMap<String, String>,
+    pub headers: &'a HashMap<String, String>,
+    pub body: Option<&'a [u8]>,
+}
+
+impl PlaybackRequest<'_> {
+    pub(crate) async fn send(
+        self,
+        http: &reqwest::Client,
+        server: &MediaServer,
+    ) -> Result<Value, UpstreamError> {
+        let Self {
+            method,
+            item,
+            query,
+            headers,
+            body,
+        } = self;
+        let mut params: Vec<(String, String)> = Vec::new();
+        for name in [
+            "UserId",
+            "userId",
+            "api_key",
+            "DeviceId",
+            "deviceId",
+            "PlaySessionId",
+        ] {
+            if let Some(value) = query.get(name) {
+                params.push((name.to_string(), value.clone()));
+            }
         }
-    }
-    let url = format!(
-        "{}/Items/{}/PlaybackInfo",
-        host.trim_end_matches('/'),
-        item_id
-    );
-    let mut request = match body {
-        Some(payload) => http.post(&url).json(payload),
-        None => http.get(&url),
-    };
-    request = request.query(&params);
-    for (name, value) in headers {
-        let lowered = name.to_ascii_lowercase();
-        if lowered == "host" || lowered == "content-length" || lowered == "content-type" {
-            continue;
+        let url = server.upstream_url(&format!("/Items/{item}/PlaybackInfo"));
+        let mut request = http.request(method.clone(), url);
+        request = if server.kind() == MediaServerKind::Jellyfin {
+            request.query(query)
+        } else {
+            request.query(&params)
+        };
+        for (name, value) in headers {
+            let lowered = name.to_ascii_lowercase();
+            if matches!(
+                lowered.as_str(),
+                "host"
+                    | "content-length"
+                    | "content-type"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "upgrade"
+            ) {
+                continue;
+            }
+            request = request.header(name, value);
         }
-        request = request.header(name, value);
+        if let Some(body) = body.filter(|body| !body.is_empty()) {
+            request = request
+                .header("Content-Type", "application/json")
+                .body(body.to_vec());
+        }
+        let response = request.send().await.map_err(|err| UpstreamError {
+            status: 502,
+            message: format!("PlaybackInfo failed: {}", err.without_url()),
+        })?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(UpstreamError {
+                status: if status.as_u16() >= 400 && status.as_u16() < 500 {
+                    status.as_u16()
+                } else {
+                    502
+                },
+                message: format!(
+                    "PlaybackInfo answered {}: {}",
+                    status.as_u16(),
+                    snippet(&text)
+                ),
+            });
+        }
+        serde_json::from_str(&text).map_err(|err| UpstreamError {
+            status: 502,
+            message: format!("PlaybackInfo was not JSON: {err}: {}", snippet(&text)),
+        })
     }
-    let response = request.send().await.map_err(|err| UpstreamError {
-        status: 502,
-        message: format!("PlaybackInfo failed: {err}"),
-    })?;
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(UpstreamError {
-            status: if status.as_u16() >= 400 && status.as_u16() < 500 {
-                status.as_u16()
-            } else {
-                502
-            },
-            message: format!(
-                "PlaybackInfo answered {}: {}",
-                status.as_u16(),
-                snippet(&text)
-            ),
-        });
-    }
-    serde_json::from_str(&text).map_err(|err| UpstreamError {
-        status: 502,
-        message: format!("PlaybackInfo was not JSON: {err}: {}", snippet(&text)),
-    })
 }
 
 fn snippet(text: &str) -> String {

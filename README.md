@@ -1,23 +1,23 @@
-# pley302
+# 映渡 Yingdu
 
-一个给 Emby / Pley 用的 302 中转：媒体库的 `.strm` 指向 115，播放时由本服务把
+面向 Emby 和 Jellyfin 的播放网关与用户面板。媒体源可通过路径映射连接 115，播放时由映渡把
 `/videos/{id}/stream` 换成 115 边缘节点的直链，播放器直接吃 CDN，不走服务器流量。
 
-用 Rust 写成，115 那一侧用 [`driver115`](https://github.com/dydydd/driver115)；管理面板
-和配置文件与 Python 版一致，所以旧的 `config.yaml` 可以直接拿来用。
+用 Rust 写成，115 那一侧用 [`driver115`](https://github.com/dydydd/driver115)；可直接读取旧版 `config.yaml`。
 
 ## 它做什么
 
-三件事，按顺序：
+按请求类型处理：
 
-1. `POST /Items/{id}/PlaybackInfo`：照常问上游，然后把每个 MediaSource 的 `Path`、
+1. Emby 的 `POST /Items/{id}/PlaybackInfo`：照常问上游，然后把每个 MediaSource 的 `Path`、
    `DirectStreamUrl`、`DirectPlayUrl` 改成指向本服务的 `/videos/{id}/stream`，
    `Protocol=Http`、`IsRemote=true`。
 2. `GET /videos|audio/{id}/stream[.ext]|original`、`GET /Items/{id}/Download`：
    取到源路径，映射成 115 的路径，换一个直链，回 302。
-3. 其它请求原样转发（响应体流式回传）。
+3. Jellyfin 保留原生 `PlaybackInfo`、会话 ID、字幕和转码决定。只有命中配置的直放或下载才由映渡接管。普通本地媒体、转码、字幕和 WebSocket 交给 Jellyfin。
+4. 其它请求转发给上游，响应体流式回传。
 
-另外两条自己的路由：`/d/<path>` 直接 302（给 `.strm` 用），`/r/<path>` 由本服务把字节转出来。
+映渡还提供 `/d/<path>` 直链和 `/r/<path>` 字节中转。用于 115 的播放需要通过媒体条目校验个人账号。
 
 ## 配置
 
@@ -28,7 +28,7 @@ server:
   admin_token: "换成你的令牌"
   redirect_cache_ttl: 900      # 直链缓存多久
   file_id_ttl: 3600            # 115 路径 -> 文件 id 缓存多久
-  file_id_cache_file: /opt/pley302/file_ids.json
+  file_id_cache_file: /opt/yingdu/library.sqlite3
   url_reuse_seconds: 60        # 刚换到的直链在这段时间内复用
   url_share_limit: 2           # 115 对同一文件的并发开流很敏感
   mediasources_cache_ttl: 3600
@@ -39,8 +39,9 @@ p115:
   cookie: "UID=...; CID=...; SEID=...; KID=..."
   user_agent: "..."            # 换直链时用的 UA；播放器的 UA 逐请求透传
 
-emby_servers:
-  - name: pley
+media_servers:
+  - name: Emby
+    kind: emby
     host: http://127.0.0.1:7539
     proxy_port: 8096
     switch: true
@@ -48,6 +49,12 @@ emby_servers:
     local_filepath: ""
     direct_path: ""
     library_roots: /root/media   # 扫这里的 .strm，按文件名还原路径
+  - name: Jellyfin
+    kind: jellyfin
+    host: http://127.0.0.1:8097/jellyfin    # 保留 Jellyfin 设置的基础 URL，可省略子路径
+    proxy_port: 8098
+    switch: true
+    filepath_mapping: /mnt/cloud/115 => /emby
 ```
 
 `filepath_mapping` 一行一个 `a => b`，按最长前缀匹配。`a` 取上游 `PlaybackInfo` 返回的媒体源路径前缀，`b` 可以是 115 里的路径、
@@ -55,7 +62,7 @@ emby_servers:
 
 ## 使用个人 115 播放
 
-在管理控制台「115 网盘」配置提供片源的 115 主号 Cookie，并把 Emby/Pley 媒体路径映射到主号目录。
+在管理控制台「115 网盘」配置提供片源的 115 主号 Cookie，并把 Emby 或 Jellyfin 媒体路径映射到主号目录。
 每位用户进入用户面板「我的」，用 115 App 扫码绑定自己的账号并选择播放目录。
 切换目录时，从同一页重新选择即可。个人 Cookie 和目录保存在服务端 SQLite。
 
@@ -71,10 +78,17 @@ emby_servers:
 
 ```bash
 cargo build --release
-./target/release/pley302 /opt/pley302/config.yaml   # 或者 PLEY302_CONFIG=...
+./target/release/yingdu /opt/yingdu/config.yaml   # 或者 YINGDU_CONFIG=...
 ```
 
-systemd 单元见 `deploy/pley302.service`。
+systemd 单元见 `deploy/yingdu.service`。
+
+## 从 pley302 升级
+
+- 直接使用旧配置和原数据库路径。旧的 `emby_servers`、`PLEY302_CONFIG`、`PLEY302_TMDB_TOKEN` 仍可读取，新配置使用 `media_servers` 和 `YINGDU_*`。Docker 沿用原 `/data` 挂载。
+- 缺少 `kind` 的旧线路默认按 Emby 处理。旧配置中名为 `pley` 或明确标记为 `kind: pley` 的线路保留在后台并停用。若给 Pley 线路起过其他名字，请在后台改用 Emby 或 Jellyfin 的上游地址。映渡会拒绝旧 Pley 登录令牌。
+- 保留既有 Emby 上游地址和 SQLite 文件即可沿用用户数据。若更换 systemd 安装目录，请让相对数据库路径继续指向原文件，或在 `server.file_id_cache_file` 填原数据库的绝对路径。迁移到另一台上游时，每台服务的用户 ID 和数据分别管理。
+- Jellyfin 使用独立的反代端口，先在「服务器」选择 Jellyfin，再填写上游地址。上游启用了基础 URL 时，地址保留 `/jellyfin` 等子路径。前置反代需要支持 WebSocket。如需 Jellyfin 识别客户端真实 IP，在 Jellyfin 的 Known Proxies 中添加映渡的连接 IP。
 
 ## 用户面板与管理控制台
 
@@ -86,10 +100,10 @@ pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend run build
 ```
 
-- 媒体用户通过 `/` 或 `/portal` 用 Emby、Jellyfin 或 Pley 账号登录。只有一个启用的媒体服务器时，登录页直接使用该服务器。本地管理员通过 `/admin/login` 登录，用户名为 `server.admin_username`（默认 `admin`），密码为 `server.admin_token`。
+- 媒体用户通过 `/` 或 `/portal` 用 Emby 或 Jellyfin 账号登录。只有一个启用的媒体服务器时，登录页直接使用该服务器。本地管理员通过 `/admin/login` 登录，用户名为 `server.admin_username`（默认 `admin`），密码为 `server.admin_token`。
 - 管理员在「服务器 → 编辑」的「面板管理员用户名」里按行授权媒体账号，也可以配置 `emby_servers[].portal_admins`。用户名需与该服务器上的账号大小写一致。管理权限按服务器配置，授权后进入 `/admin` 并可切换回用户面板。
 - 「观影记录」汇总经此代理上报的播放事件。观看时长根据播放进度和经过时间累计，暂停和向前拖进度不会把整段跳跃计入。历史从启用后开始记录。
-- 「求片」提供 TMDB 趋势、电影、电视剧和搜索。管理员在「设置 → 访问与求片」填入 TMDB v3 API Key 或 API 读取令牌，也可以设置 `PLEY302_TMDB_TOKEN`。用户可以查看自己的求片状态，管理员在「求片管理」填写处理结果和说明。
+- 「求片」提供 TMDB 趋势、电影、电视剧和搜索。管理员在「设置 → 访问与求片」填入 TMDB v3 API Key 或 API 读取令牌，也可以设置 `YINGDU_TMDB_TOKEN`。用户可以查看自己的求片状态，管理员在「求片管理」填写处理结果和说明。
 - 首页按登录账号的媒体库权限读取电影、剧集收录数和最近入库海报。点海报查看影片详情、TMDB 资料及在库状态。收藏保存在本地 SQLite，可在「我的收藏」按类型浏览。
 - 媒体库、发现片单、播放线路和观影统计在当前登录页面内缓存，返回页面或切回浏览器标签时会后台刷新过期数据。
 - 「播放线路」列出已启用代理及状态。配置了 `public_address` 时优先展示该地址，否则显示面板主机的代理端口。
@@ -100,23 +114,23 @@ pnpm --dir frontend run build
 
 ## 求片订阅与追剧日历
 
-1. 本地管理员在「服务器 → 编辑」为参与同步的 Emby 填入管理 API Key，在「设置 → 访问与求片」配置 TMDB。
-2. 在「设置 → MoviePilot」填写 MoviePilot v3 地址及其 `API_TOKEN`，保存后可通过顶栏「网络」检测 MoviePilot 连接。MoviePilot 需要配置下载器、资源来源，并接入同一套 Emby 媒体库。
+1. 本地管理员在「服务器 → 编辑」为参与同步的媒体服务器填入管理 API Key，在「设置 → 访问与求片」配置 TMDB。
+2. 在「设置 → MoviePilot」填写 MoviePilot v3 地址及其 `API_TOKEN`，保存后可通过顶栏「网络」检测 MoviePilot 连接。MoviePilot 需要配置下载器、资源来源，并接入对应的媒体库。
 3. 用户在「求片」搜索 TMDB 并提交，管理员在「求片管理」审批。影片在库时直接完成，否则交给 MoviePilot 创建订阅并搜索。电影按 TMDB ID 核实。剧集求片覆盖审核后首次检查时，最近已播季中 TMDB 已标注播出的单集。求片人和同求用户可在「求片」查看对应任务的 MoviePilot 下载进度、上传和下载速度以及剩余时间。核实入库后，工单自动完成并通知发起人及同求用户。升级前已通过的工单可以在管理端重新保存为「已通过」以进入队列。
 4. 用户端「追剧日历」按北京时间切换周次，只显示已加入「我的收藏」且仍有权访问的连载剧。单集卡片使用剧集海报，状态区分待播、今日播出、未入库和已入库。
 
-追剧日历的播出安排和入库状态保存在 SQLite 里。后台每批扫描最多 4 部剧，逐部处理。自动化的 TMDB 请求串行发出，每次发起至少间隔 1 秒，批次之间至少间隔 45 秒，完成一轮后默认每 6 小时更新。遇到 TMDB 429 时保留扫描位置，尊重 `Retry-After`，无可用等待时间时暂停 2 分钟。冷却到期后会继续同步日历。已提交的求片由独立任务继续轮询 Emby。
+追剧日历的播出安排和入库状态保存在 SQLite 里。后台每批扫描最多 4 部剧，逐部处理。自动化的 TMDB 请求串行发出，每次发起至少间隔 1 秒，批次之间至少间隔 45 秒，完成一轮后默认每 6 小时更新。遇到 TMDB 429 时保留扫描位置，尊重 `Retry-After`，无可用等待时间时暂停 2 分钟。冷却到期后会继续同步日历。已提交的求片由独立任务继续轮询媒体服务器。
 
 ## 管理媒体账号
 
 用本地管理员登录后，在「服务器 → 编辑」填写上游管理 API Key，再点「保存并应用」。前往「用户管理」按媒体服务器操作。
-支持兼容 Emby 用户管理接口的服务器，开户和媒体库权限会直接写入上游，修改权限时保留该账号的其他上游策略。
+支持 Emby 和 Jellyfin。开户和媒体库权限会直接写入上游，修改权限时保留该账号的其他上游策略。
 可注册账号、设置或续期到期时间。开户模板可保存常用的有效天数、媒体库、远程访问、播放、下载、转码、转封装、并发路数和远程流媒体码率。
 也可以从现有普通用户复制媒体库和这些权限，再按需调整。并发、码率和转码设置由上游媒体服务执行。
 「用户管理」的账号列表可按个人 115 绑定状态筛选，并显示每位用户的播放目录。
 管理员账号的权限由上游维护。开户模板只保存规则，密码由管理员在开户时填写。
 
-到期后，账号无法通过 pley302 登录或发起新播放，已有用户面板会话也会在后续请求中失效。
+到期后，账号无法通过映渡 登录或发起新播放，已有用户面板会话也会在后续请求中失效。
 直接连接上游的账号访问和已经下发的 CDN 直链由对应服务处理。
 播放计数每 15 秒刷新。配置了管理密钥时使用上游会话，其余情况统计代理最近 2 分钟收到的播放上报。
 暂停会话不计入。播放器 UA 规则按服务器配置，可逐条添加和移除，按忽略大小写的片段匹配，先检查拦截列表。
@@ -127,11 +141,11 @@ pnpm --dir frontend run build
 
 ### 实时播放
 
-在「用户管理 → 实时播放」按服务器查看当前播放与暂停会话。卡片每 15 秒刷新，显示账号、影片、设备、播放位置、总时长、播放方式和客户端 IP。并发数只统计播放中的会话。优先读 Emby 会话，相同用户、设备与条目有近期代理上报时采用代理看到的 IP。上游会话不可用时，回退到代理最近 2 分钟收到的播放事件。
+在「用户管理 → 实时播放」按服务器查看当前播放与暂停会话。卡片每 15 秒刷新，显示账号、影片、设备、播放位置、总时长、播放方式和客户端 IP。并发数只统计播放中的会话。优先读上游媒体服务器会话，相同用户、设备与条目有近期代理上报时采用代理看到的 IP。上游会话不可用时，回退到代理最近 2 分钟收到的播放事件。
 
 在「设置 → 播放地区」填写服务器上的 City 或 Country `.mmdb` 文件路径，也可配置 `server.geoip_database`。支持 [DB-IP City Lite](https://db-ip.com/db/download/ip-to-city-lite) 和 MaxMind GeoLite2。地区在本地查询，内网 IP 显示「内网」。代理采集的 IP 只保存在实时内存中，观影历史不保存 IP。更换相同路径下的数据库文件后重启服务即可更新数据。
 
-代理前还有 Nginx 等网关时，可把网关连接到 pley302 时使用的 IP 添加到 `server.trusted_proxies`，并让网关追加真实连接地址到 `X-Forwarded-For`。直接连接时使用 TCP 对端 IP。
+代理前还有 Nginx 等网关时，可把网关连接到映渡 时使用的 IP 添加到 `server.trusted_proxies`，并让网关追加真实连接地址到 `X-Forwarded-For`。直接连接时使用 TCP 对端 IP。
 
 ### 观影统计图表
 

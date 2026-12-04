@@ -16,10 +16,10 @@ use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use libsqlite3_sys as _;
 use sha1::{Digest, Sha1};
 
-use crate::emby::PlaybackLogins;
 use crate::geoip::GeoIp;
 use crate::playback::LivePlayback;
-use crate::schema::{absent, flat, listings, nodes, playback_logins, pley_usernames, rapid_copies};
+use crate::schema::{absent, flat, listings, nodes, playback_logins, rapid_copies};
+use crate::upstream::PlaybackLogins;
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
@@ -437,19 +437,6 @@ impl PlaybackLogins for Library {
                 playback_logins::server.eq(server),
                 playback_logins::token_hash.eq(hash),
                 playback_logins::user_id.eq(id),
-            ))
-            .execute(&mut *conn)
-            .map(|_| ())
-            .map_err(|err| err.to_string())
-    }
-
-    fn store_pley_username(&self, server: &str, id: &str, name: &str) -> Result<(), String> {
-        let mut conn = self.lock()?;
-        diesel::replace_into(pley_usernames::table)
-            .values((
-                pley_usernames::server.eq(server),
-                pley_usernames::user_id.eq(id),
-                pley_usernames::username.eq(name),
             ))
             .execute(&mut *conn)
             .map(|_| ())

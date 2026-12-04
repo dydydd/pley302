@@ -241,7 +241,7 @@ function AccountEditor({ path, user, templates, libraries, onClose, onSaved }) {
               disabled={busy} onChange={applyTemplate} />
           </Field>}
         </>}
-        <Field label="到期时间" hint="使用浏览器所在时区，留空长期有效。到期后限制通过 pley302 登录和发起播放。">
+        <Field label="到期时间" hint="使用浏览器所在时区，留空长期有效。到期后限制通过映渡登录和发起播放。">
           <input type="datetime-local" value={expires} disabled={busy} onChange={(event) => setExpires(event.target.value)} />
         </Field>
         <LibraryOptions access={access} libraries={libraries} onChange={setAccess} disabled={busy} />

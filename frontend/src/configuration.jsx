@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Plus, Server } from 'lucide-react';
 import { adminApi } from './admin-api.js';
+import { SelectMenu } from './select-menu.jsx';
 import {
   Badge, Button, Check, Confirm, Empty, Feedback, Field, Modal, PageHeading, Panel, ResourceState,
 } from './shared.jsx';
@@ -65,7 +66,8 @@ export function Configuration({ page, settings, resource, onEdit, saving, canMan
   </>;
 }
 
-const defaultServer = { name: 'emby', host: 'http://127.0.0.1:8096', proxy_port: 8098, switch: true };
+const serverTypes = [['emby', 'Emby'], ['jellyfin', 'Jellyfin']];
+const defaultServer = { name: '', kind: 'emby', host: 'http://127.0.0.1:8096', proxy_port: 8098, switch: true };
 
 function Servers({ servers, onEdit, canManageCredentials }) {
   const [editing, setEditing] = useState(null);
@@ -74,6 +76,8 @@ function Servers({ servers, onEdit, canManageCredentials }) {
   return <Panel title="媒体服务器"
     actions={<Button icon={Plus} onClick={() => setEditing(-1)}>添加服务器</Button>}>
     {servers.length ? <div className="server-grid">{servers.map((server, index) => {
+      const retired = server.kind === 'pley';
+      const kind = serverTypes.find(([value]) => value === server.kind)?.[1] ?? 'Pley';
       const mappingCount = (server.filepath_mapping ?? '').split('\n').filter(Boolean).length;
       const strmRoot = (server.library_roots ?? '').split('\n').find(Boolean);
       const keyState = server.clear_management_api_key ? '待清除' : server.management_api_key ? '待验证' : server.management_key_set ? '已配置' : '待配置';
@@ -81,7 +85,7 @@ function Servers({ servers, onEdit, canManageCredentials }) {
         <header>
           <span className={`status-dot ${server.switch ? 'status-dot--ok' : 'status-dot--muted'}`} aria-hidden="true" />
           <div><h3>{server.name || '未命名'}</h3></div>
-          <Badge tone={server.switch ? 'success' : 'neutral'}>{server.switch ? '已启用' : '已停用'}</Badge>
+          <Badge tone={server.switch ? 'success' : 'neutral'}>{retired ? 'Pley 已停止支持' : server.switch ? '已启用' : '已停用'}</Badge>
         </header>
         <div className="server-route">
           <code>{server.host}</code>
@@ -89,6 +93,7 @@ function Servers({ servers, onEdit, canManageCredentials }) {
           <code className="server-port">:{server.proxy_port}</code>
         </div>
         <div className="server-facts">
+          <div><span className="muted">类型</span><strong>{kind}</strong></div>
           <div><span className="muted">路径替换</span><strong>{mappingCount} 条</strong></div>
           <div><span className="muted">strm 目录</span><strong title={strmRoot}>{strmRoot || '—'}</strong></div>
           <div><span className="muted">公网地址</span><strong title={server.public_address}>{server.public_address || '—'}</strong></div>
@@ -96,9 +101,9 @@ function Servers({ servers, onEdit, canManageCredentials }) {
         </div>
         <footer className="actions">
           <Button onClick={() => setEditing(index)}>编辑配置</Button>
-          <Button variant="ghost" onClick={() => onEdit((next) => { next.emby_servers[index].switch = !server.switch; })}>
+          {!retired && <Button variant="ghost" onClick={() => onEdit((next) => { next.emby_servers[index].switch = !server.switch; })}>
             {server.switch ? '停用' : '启用'}
-          </Button>
+          </Button>}
           <Button variant="ghost" onClick={() => setRemoving(index)}>删除</Button>
         </footer>
       </article>;
@@ -121,18 +126,21 @@ function Servers({ servers, onEdit, canManageCredentials }) {
 
 function ServerEditor({ server, isNew, canManageCredentials, onClose, onSave }) {
   const [clearKey, setClearKey] = useState(Boolean(server.clear_management_api_key));
+  const retired = server.kind === 'pley';
   function submit(event) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
     const host = fields.get('host').trim().replace(/\/+$/, '');
-    const sameHost = host === server.host?.replace(/\/+$/, '');
+    const kind = fields.get('kind');
+    const sameUpstream = kind === server.kind && host === server.host?.replace(/\/+$/, '');
     const newKey = fields.get('management_api_key')?.trim();
     onSave({
       ...server,
-      management_key_set: sameHost && server.management_key_set,
-      management_api_key: clearKey ? undefined : newKey || (sameHost ? server.management_api_key : undefined),
+      management_key_set: sameUpstream && server.management_key_set,
+      management_api_key: clearKey ? undefined : newKey || (sameUpstream ? server.management_api_key : undefined),
       clear_management_api_key: canManageCredentials && clearKey,
-      name: fields.get('name').trim() || 'emby',
+      name: fields.get('name').trim() || serverTypes.find(([value]) => value === kind)?.[1],
+      kind,
       host,
       proxy_port: Number(fields.get('proxy_port')),
       public_address: fields.get('public_address').trim(),
@@ -149,8 +157,12 @@ function ServerEditor({ server, isNew, canManageCredentials, onClose, onSave }) 
     <form onSubmit={submit}>
       <div className="modal-body form-stack">
         <div className="form-grid">
-          <Field label="名称"><input name="name" data-initial-focus defaultValue={server.name} /></Field>
-          <Field label="上游地址（Emby / Pley）"><input name="host" required defaultValue={server.host} placeholder="http://127.0.0.1:8096" /></Field>
+          <Field label="服务器类型"><SelectMenu name="kind" aria-label="服务器类型" options={serverTypes}
+            defaultValue={retired ? 'emby' : server.kind ?? 'emby'} /></Field>
+          <Field label="名称"><input name="name" data-initial-focus defaultValue={retired ? '' : server.name} /></Field>
+          <Field label="上游地址" hint="Jellyfin 配置了基础 URL 时，请保留子路径。">
+            <input name="host" required defaultValue={retired ? '' : server.host} placeholder="http://127.0.0.1:8096" />
+          </Field>
           <Field label="反代端口" hint="客户端通过此端口连接。">
             <input name="proxy_port" type="number" required min={1} max={65535} defaultValue={server.proxy_port} />
           </Field>
@@ -225,7 +237,7 @@ function Settings({ settings, onEdit, canManageCredentials }) {
       </div>
       <div className="panel"><div className="panel-body form-stack">
         <div className="form-grid">
-          <Field label="MoviePilot v3 地址" hint="填写 pley302 可访问的 MoviePilot 地址。">
+          <Field label="MoviePilot v3 地址" hint="填写映渡可访问的 MoviePilot 地址。">
             <input type="url" placeholder="http://192.168.1.10:3000" value={automation.moviepilot_url ?? ''}
               onChange={(event) => setAutomation('moviepilot_url', event.target.value)} />
           </Field>

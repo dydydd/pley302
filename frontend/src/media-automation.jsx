@@ -42,7 +42,7 @@ function rate(value) {
 const downloadStates = {
   downloading: '下载中',
   paused: '已暂停',
-  downloaded: '等待 Emby 入库',
+  downloaded: '等待媒体库入库',
 };
 
 function DownloadCard({ item, download }) {

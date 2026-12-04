@@ -6,12 +6,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY assets ./assets
 COPY migrations ./migrations
-RUN cargo build --release && strip target/release/pley302
+RUN cargo build --release && strip target/release/yingdu
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=build /src/target/release/pley302 /usr/local/bin/pley302
+COPY --from=build /src/target/release/yingdu /usr/local/bin/yingdu
 WORKDIR /data
-ENV PLEY302_CONFIG=/data/config.yaml
 EXPOSE 8096 15896
-ENTRYPOINT ["pley302"]
+ENTRYPOINT ["yingdu"]

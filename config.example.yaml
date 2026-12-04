@@ -1,4 +1,4 @@
-# pley302 的配置。改完保存后，管里面板会写回同一份文件；
+# 映渡 Yingdu 的配置。改完保存后，管里面板会写回同一份文件；
 # 旧版（Python）的配置也能直接读——不认识的字段会被忽略。
 
 server:
@@ -14,7 +14,7 @@ server:
   file_id_cache_file: /data/library.sqlite3
   url_reuse_seconds: 60          # 刚换到的直链在这段时间内复用
   url_share_limit: 2             # 同一文件在突发里的共享次数，115 对并发开流敏感
-  mediasources_cache_ttl: 3600   # PlaybackInfo 结果缓存
+  mediasources_cache_ttl: 3600   # Emby PlaybackInfo 结果缓存
   rewrite_cors_js: true          # 修补网页播放器的 crossorigin
   verify_redirect: false         # 回 302 前先 HEAD 一下直链
   log_level: info
@@ -29,18 +29,18 @@ p115:
   # 换直链时用的 UA；播放器自己的 UA 会逐请求透传
   user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 
-# TMDB v3 API Key 或 API 读取令牌，也可通过 PLEY302_TMDB_TOKEN 环境变量配置
+# TMDB v3 API Key 或 API 读取令牌，也可通过 YINGDU_TMDB_TOKEN 环境变量配置
 tmdb_token: ""
 
-# 审批通过的求片可由 MoviePilot v3 下载。自动补集默认关闭。
+# 审批通过的求片可由 MoviePilot v3 下载。
 media_automation:
   moviepilot_url: ""
   moviepilot_key: ""             # MoviePilot 的 API_TOKEN
-  auto_repair: false
 
-emby_servers:
-  - name: pley
-    host: http://127.0.0.1:7539     # 上游 Emby/Pley 的地址
+media_servers:                      # 旧键 emby_servers 仍可读取
+  - name: Emby
+    kind: emby                      # emby 或 jellyfin
+    host: http://127.0.0.1:7539     # Jellyfin 启用基础 URL 时保留子路径
     proxy_port: 8096                # 客户端连这个端口
     public_address: ""              # 反代后的公网地址，留空则用请求头推断
     switch: true

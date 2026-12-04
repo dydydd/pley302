@@ -1,17 +1,17 @@
-//! pley302: 302 redirects for a media library kept in 115.
+//! Yingdu, the Emby and Jellyfin media gateway.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pley302::admin;
-use pley302::config::Config;
 use tracing_subscriber::prelude::*;
+use yingdu::admin;
+use yingdu::config::{Config, MediaServerKind, env_setting};
 
 fn config_path() -> PathBuf {
     if let Some(path) = std::env::args().nth(1) {
         return PathBuf::from(path);
     }
-    if let Ok(path) = std::env::var("PLEY302_CONFIG") {
+    if let Some(path) = env_setting("CONFIG") {
         return PathBuf::from(path);
     }
     PathBuf::from("config.yaml")
@@ -21,7 +21,7 @@ fn config_path() -> PathBuf {
 async fn main() {
     let console_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    pley302::logs::subscriber(console_filter).init();
+    yingdu::logs::subscriber(console_filter).init();
 
     let path = config_path();
     let config = match Config::load(&path) {
@@ -31,6 +31,11 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    for server in &config.emby_servers {
+        if server.kind() == MediaServerKind::RetiredPley {
+            tracing::warn!(server = %server.name, port = server.proxy_port, "Pley 线路已停用，请在管理控制台替换上游");
+        }
+    }
     let host = config.server.host.clone();
     let admin_port = config.server.admin_port;
 
@@ -55,7 +60,7 @@ async fn main() {
         }
     };
     runtime.start_media_automation();
-    tracing::info!("admin panel on {address}");
+    tracing::info!("Yingdu admin panel on {address}");
     let app = admin::app(runtime.clone());
     if let Err(err) = axum::serve(listener, app)
         .with_graceful_shutdown(async {

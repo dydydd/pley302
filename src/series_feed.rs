@@ -4,9 +4,10 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde_json::Value;
 
-use crate::config::normalize_user_id;
+use crate::config::{MediaServerKind, normalize_user_id};
 use crate::portal::MEDIA_HTTP;
 use crate::tmdb::{MediaKind, Tmdb, TmdbError};
+use crate::upstream;
 
 pub(crate) const SCAN_PAGE: i32 = 4;
 const ITEM_PAGE: usize = 200;
@@ -45,13 +46,15 @@ pub(crate) struct SeriesPage {
 pub(crate) struct LibraryFeed<'a> {
     host: &'a str,
     token: &'a str,
+    kind: MediaServerKind,
 }
 
 impl<'a> LibraryFeed<'a> {
-    pub(crate) fn new(host: &'a str, token: &'a str) -> Self {
+    pub(crate) fn new(host: &'a str, token: &'a str, kind: MediaServerKind) -> Self {
         Self {
             host: host.trim_end_matches('/'),
             token,
+            kind,
         }
     }
 
@@ -60,14 +63,16 @@ impl<'a> LibraryFeed<'a> {
         path: &str,
         params: &[(&str, &str)],
     ) -> Result<(Vec<Value>, Option<usize>), &'static str> {
-        let response = MEDIA_HTTP
-            .get(format!("{}{path}", self.host))
-            .header("X-Emby-Token", self.token)
-            .query(params)
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .map_err(|_| "无法连接媒体服务器")?;
+        let response = upstream::with_token(
+            MEDIA_HTTP.get(format!("{}{path}", self.host)),
+            self.kind,
+            self.token,
+        )
+        .query(params)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|_| "无法连接媒体服务器")?;
         match response.status().as_u16() {
             200..=299 => {}
             401 | 403 => return Err("媒体服务器管理 API Key 无效或权限不足"),
@@ -123,39 +128,76 @@ impl<'a> LibraryFeed<'a> {
         kind: MediaKind,
         tmdb_id: i64,
     ) -> Result<Vec<Value>, &'static str> {
-        let (items, _) = self
-            .items(
-                "/Items",
-                &[
-                    ("Recursive", "true"),
-                    (
-                        "IncludeItemTypes",
-                        if kind == MediaKind::Movie {
-                            "Movie"
-                        } else {
-                            "Series"
-                        },
-                    ),
-                    ("Fields", "ProviderIds"),
-                    ("AnyProviderIdEquals", &format!("Tmdb.{tmdb_id}")),
-                    ("IsPlaceHolder", "false"),
-                    ("Limit", "30"),
-                ],
-            )
-            .await?;
+        self.matching_for(kind, tmdb_id, None).await
+    }
+
+    pub(crate) async fn matching_for(
+        &self,
+        kind: MediaKind,
+        tmdb_id: i64,
+        user: Option<&str>,
+    ) -> Result<Vec<Value>, &'static str> {
         let desired_type = if kind == MediaKind::Movie {
             "Movie"
         } else {
             "Series"
         };
-        Ok(items
-            .into_iter()
-            .filter(|item| {
-                provider_id(item) == Some(tmdb_id)
-                    && is_physical_or_remote(item)
-                    && item["Type"].as_str() == Some(desired_type)
-            })
-            .collect())
+        let base = [
+            ("Recursive", "true"),
+            ("IncludeItemTypes", desired_type),
+            ("Fields", "ProviderIds"),
+            ("IsPlaceHolder", "false"),
+        ];
+        let matches = |item: &Value| {
+            provider_id(item) == Some(tmdb_id)
+                && is_physical_or_remote(item)
+                && item["Type"].as_str() == Some(desired_type)
+        };
+        if self.kind != MediaServerKind::Jellyfin {
+            let (items, _) = self
+                .items(
+                    "/Items",
+                    &[
+                        &base[..],
+                        &[
+                            ("AnyProviderIdEquals", &format!("Tmdb.{tmdb_id}")),
+                            ("Limit", "30"),
+                        ],
+                    ]
+                    .concat(),
+                )
+                .await?;
+            return Ok(items.into_iter().filter(matches).collect());
+        }
+
+        // Jellyfin supports presence of a TMDB ID but omits Emby's exact-ID filter.
+        let mut offset = 0;
+        loop {
+            let mut params = base.to_vec();
+            if let Some(user) = user {
+                params.push(("userId", user));
+            }
+            let start = offset.to_string();
+            let limit = ITEM_PAGE.to_string();
+            params.extend([
+                ("HasTmdbId", "true"),
+                ("EnableImages", "false"),
+                ("EnableUserData", "false"),
+                ("EnableTotalRecordCount", "true"),
+                ("StartIndex", &start),
+                ("Limit", &limit),
+            ]);
+            let (items, total) = self.items("/Items", &params).await?;
+            let count = items.len();
+            let matched: Vec<_> = items.into_iter().filter(matches).collect();
+            offset += count;
+            if !matched.is_empty()
+                || count < ITEM_PAGE
+                || total.is_some_and(|total| offset >= total)
+            {
+                return Ok(matched);
+            }
+        }
     }
 
     pub(crate) async fn episodes(
@@ -209,21 +251,26 @@ impl<'a> LibraryFeed<'a> {
         user: &str,
         ids: &HashSet<&str>,
     ) -> Result<HashSet<String>, &'static str> {
-        let path = format!("/Users/{}/Items", urlencoding::encode(user));
+        let jellyfin = self.kind == MediaServerKind::Jellyfin;
+        let path = if jellyfin {
+            "/Items".into()
+        } else {
+            format!("/Users/{}/Items", urlencoding::encode(user))
+        };
         let ids: Vec<&str> = ids.iter().copied().collect();
         let mut visible = HashSet::new();
         for batch in ids.chunks(50) {
-            let (items, _) = self
-                .items(
-                    &path,
-                    &[
-                        ("Recursive", "true"),
-                        ("Ids", &batch.join(",")),
-                        ("IncludeItemTypes", "Series"),
-                        ("Limit", "50"),
-                    ],
-                )
-                .await?;
+            let ids = batch.join(",");
+            let mut params = vec![
+                ("Recursive", "true"),
+                ("Ids", ids.as_str()),
+                ("IncludeItemTypes", "Series"),
+                ("Limit", "50"),
+            ];
+            if jellyfin {
+                params.push(("userId", user));
+            }
+            let (items, _) = self.items(&path, &params).await?;
             visible.extend(items.iter().filter_map(|item| {
                 let id = item["Id"].as_str()?;
                 batch.contains(&id).then(|| id.to_owned())

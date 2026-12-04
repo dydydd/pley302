@@ -18,7 +18,7 @@ use tokio::time::{self, MissedTickBehavior};
 
 use crate::admin::{Runtime, require_local_admin};
 use crate::automation_store::{JobState, QueuedRequest, RequestTarget};
-use crate::config::{Config, EmbyServer};
+use crate::config::{Config, MediaServer};
 use crate::library::Library;
 use crate::moviepilot::{ActiveDownload, MoviePilot, Subscription};
 use crate::portal::{ApiError, ApiResult, require_session};
@@ -32,7 +32,7 @@ const DOWNLOAD_MAX_AGE: Duration = Duration::from_secs(35);
 const HOUR_MS: i64 = 3_600_000;
 const SCAN_RETRY_MS: i64 = 120_000;
 const TMDB_RATE_LIMIT: &str = TmdbError::RateLimited(0).message();
-const NO_EMBY_KEY: &str = "请在服务器配置中填写 Emby 管理 API Key";
+const NO_MEDIA_KEY: &str = "请在服务器配置中填写媒体服务器管理 API Key";
 const NO_MOVIEPILOT: &str = "请在设置中配置 MoviePilot 地址和 API Key";
 
 #[derive(Default)]
@@ -143,7 +143,7 @@ fn spawn_calendar_sync(runtime: &Arc<Runtime>) {
                 if token.is_empty() {
                     continue;
                 }
-                let emby = LibraryFeed::new(host, &token);
+                let emby = LibraryFeed::new(host, &token, server.kind());
                 if let Err(err) = sync_calendar(&runtime.library(), host, &emby, &tmdb, force).await
                 {
                     tracing::warn!(port = server.proxy_port, %err, "favorites calendar sync");
@@ -176,7 +176,7 @@ fn spawn_downloads(runtime: &Arc<Runtime>) {
 async fn sync_server(
     runtime: &Runtime,
     config: &Config,
-    server: &EmbyServer,
+    server: &MediaServer,
     tmdb: &Tmdb<'_>,
 ) -> Result<(), String> {
     let db = runtime.library();
@@ -187,11 +187,11 @@ async fn sync_server(
     let jobs = db.approved_jobs(host)?;
     if token.is_empty() {
         for job in jobs {
-            db.note_automation(&job, JobState::Waiting, NO_EMBY_KEY, None, watch::now_ms())?;
+            db.note_automation(&job, JobState::Waiting, NO_MEDIA_KEY, None, watch::now_ms())?;
         }
         return Ok(());
     }
-    let emby = LibraryFeed::new(host, &token);
+    let emby = LibraryFeed::new(host, &token, server.kind());
     let pilot = MoviePilot::configured(&config.media_automation);
     for job in jobs {
         let mut target = job.season_target();
@@ -284,7 +284,7 @@ async fn process_request(
 ) -> Result<(JobState, String), String> {
     let subscription = match inspect_request(job, emby, tmdb, target).await? {
         RequestProgress::Complete => {
-            return Ok((JobState::Fulfilled, "已通过 Emby 核实入库".into()));
+            return Ok((JobState::Fulfilled, "已核实媒体服务器入库".into()));
         }
         RequestProgress::WaitingForAirDate => {
             return Ok((JobState::Waiting, "等待 TMDB 确认已播出集数".into()));
@@ -302,7 +302,7 @@ async fn process_request(
     Ok(match result {
         Ok(()) => (
             JobState::Submitted,
-            "MoviePilot 已接单，等待 Emby 入库".into(),
+            "MoviePilot 已接单，等待媒体服务器入库".into(),
         ),
         Err(err) => {
             tracing::warn!(id = job.id, %err, "MoviePilot request dispatch");
@@ -493,7 +493,7 @@ async fn calendar(
                 .iter()
                 .map(|row| row.episode.series_id.as_str())
                 .collect();
-            let allowed = LibraryFeed::new(&user.server, user.media_token())
+            let allowed = LibraryFeed::new(&user.server, user.media_token(), user.server_kind)
                 .visible_series(&user.id, &ids)
                 .await
                 .map_err(|_| {
@@ -686,10 +686,10 @@ mod tests {
         config.tmdb_token = "mock".into();
         config.media_automation.moviepilot_url = host.clone();
         config.media_automation.moviepilot_key = "pilot-test".into();
-        config.emby_servers.push(EmbyServer {
+        config.emby_servers.push(MediaServer {
             host: host.clone(),
             management_api_key: Some("emby-test".into()),
-            ..EmbyServer::default()
+            ..MediaServer::default()
         });
         let runtime = Runtime::new(Default::default(), config.clone()).unwrap();
         let tmdb = runtime.tmdb().with_origin(&host);
@@ -705,7 +705,7 @@ mod tests {
         let port = server.proxy_port;
         let missing = format!("/api/v1/media-automation/missing/{port}");
         let repair = format!("/api/v1/media-automation/repair/{port}/42/2");
-        let emby = LibraryFeed::new(&host, "emby-test");
+        let emby = LibraryFeed::new(&host, "emby-test", server.kind());
         sync_calendar(&db, &host, &emby, &tmdb, true).await.unwrap();
         assert_eq!(state.added.load(Ordering::Relaxed), 0);
         let legacy_repair = tracked_episodes::table.find((&host, 42_i64, 2_i32, 2_i32));
@@ -1006,7 +1006,7 @@ mod tests {
         let http = reqwest::Client::new();
         let throttle = TmdbThrottle::default();
         let tmdb = Tmdb::new(&http, "fake-token".into(), &throttle).with_origin(&host);
-        let emby = LibraryFeed::new(&host, "fake-emby");
+        let emby = LibraryFeed::new(&host, "fake-emby", MediaServer::default().kind());
         sync_calendar(&db, &host, &emby, &tmdb, false)
             .await
             .unwrap();

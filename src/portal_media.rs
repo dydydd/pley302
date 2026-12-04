@@ -14,9 +14,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::admin::Runtime;
+use crate::config::MediaServerKind;
 use crate::portal::{ApiError, ApiResult, MEDIA_HTTP, Session, require_session};
 use crate::schema::portal_favorites as favorites;
+use crate::series_feed::LibraryFeed;
 use crate::tmdb::{self, MediaKind};
+use crate::upstream;
 use crate::watch;
 
 const MEDIA_FIELDS: &str = "ProviderIds,Overview,Genres,DateCreated";
@@ -70,10 +73,16 @@ async fn upstream(
     path: &str,
     query: &[(&str, &str)],
 ) -> ApiResult<reqwest::Response> {
-    let response = MEDIA_HTTP
-        .get(format!("{}{path}", user.server))
-        .header("X-Emby-Token", user.media_token())
-        .query(query)
+    let mut request = upstream::with_token(
+        MEDIA_HTTP.get(format!("{}{path}", user.server)),
+        user.server_kind,
+        user.media_token(),
+    )
+    .query(query);
+    if user.server_kind == MediaServerKind::Jellyfin && path.starts_with("/Items") {
+        request = request.query(&[("userId", &user.id)]);
+    }
+    let response = request
         .timeout(Duration::from_secs(18))
         .send()
         .await
@@ -102,7 +111,11 @@ async fn upstream_json(user: &Session, path: &str, query: &[(&str, &str)]) -> Ap
 }
 
 fn items_path(user: &Session) -> String {
-    format!("/Users/{}/Items", urlencoding::encode(&user.id))
+    if user.server_kind == MediaServerKind::Jellyfin {
+        "/Items".into()
+    } else {
+        format!("/Users/{}/Items", urlencoding::encode(&user.id))
+    }
 }
 
 fn validate_library_id(id: &str) -> Option<&str> {
@@ -253,6 +266,13 @@ impl Media {
 }
 
 async fn membership(user: &Session, kind: MediaKind, id: i64) -> ApiResult<Option<bool>> {
+    if user.server_kind == MediaServerKind::Jellyfin {
+        let items = LibraryFeed::new(&user.server, user.media_token(), user.server_kind)
+            .matching_for(kind, id, Some(&user.id))
+            .await
+            .map_err(|_| unavailable())?;
+        return Ok(Some(!items.is_empty()));
+    }
     let value = upstream_json(
         user,
         &items_path(user),
@@ -601,7 +621,9 @@ async fn lines(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiRe
             let public = url::Url::parse(&server.public_address).ok()
                 .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
                     && url.username().is_empty() && url.password().is_none());
-            json!({"name": server.name, "port": server.proxy_port, "public_address": public.map(|url| url.to_string()), "online": online})
+            json!({"name": server.name, "port": server.proxy_port, "kind": server.kind(),
+                "base_path": if server.kind() == MediaServerKind::Jellyfin { server.public_base_path() } else { String::new() },
+                "public_address": public.map(|url| url.to_string()), "online": online})
         }
     })).await;
     Ok(Json(json!({"items": lines})))

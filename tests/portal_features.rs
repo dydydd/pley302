@@ -7,10 +7,10 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::any;
 use diesel::{Connection, RunQueryDsl, SqliteConnection, sql_types::Text};
-use pley302::admin::{self, Runtime};
-use pley302::config::{Config, EmbyServer};
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use yingdu::admin::{self, Runtime};
+use yingdu::config::{Config, MediaServer};
 
 const ADMIN: &str = "portal-test-token";
 
@@ -111,12 +111,12 @@ async fn setup(dir: &TempDir) -> (Router, String) {
         .push("127.0.0.1".parse().unwrap());
     let database = dir.0.join("data.sqlite");
     config.server.file_id_cache_file = database.to_str().unwrap().into();
-    config.emby_servers = vec![EmbyServer {
+    config.emby_servers = vec![MediaServer {
         host: host.clone(),
         proxy_port: port,
         public_address: "https://media.example/".into(),
         management_api_key: Some("fixture-management".into()),
-        ..EmbyServer::default()
+        ..MediaServer::default()
     }];
     let runtime = Runtime::new(dir.0.join("config.yaml"), config).unwrap();
     runtime.start().await.unwrap();

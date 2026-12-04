@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::geoip::GeoIp;
 use crate::library::Library;
 use crate::playback::LiveDetails;
-use crate::schema::{personal_115, pley_usernames, viewing_regions, viewings};
+use crate::schema::{personal_115, viewing_regions, viewings};
 use crate::watch::{self, WatchStore};
 
 #[derive(Clone, PartialEq, Eq, Queryable, Selectable)]
@@ -169,16 +169,6 @@ impl Library {
 }
 
 impl WatchStore for Library {
-    fn pley_username(&self, server: &str, id: &str) -> Result<Option<String>, String> {
-        let mut conn = self.lock()?;
-        pley_usernames::table
-            .find((server, id))
-            .select(pley_usernames::username)
-            .first(&mut *conn)
-            .optional()
-            .map_err(|err| err.to_string())
-    }
-
     fn known_viewing(&self, key: &str) -> bool {
         self.lock().ok().is_some_and(|mut conn| {
             viewings::table

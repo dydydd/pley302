@@ -98,7 +98,7 @@ export function useResource(load, key) {
 export function useTheme() {
   const [theme, setTheme] = useState(() => {
     try {
-      const saved = localStorage.getItem('pley302_theme');
+      const saved = (localStorage.getItem('yingdu_theme') ?? localStorage.getItem('pley302_theme'));
       if (saved === 'light' || saved === 'dark') return saved;
     } catch {
       // Fall back to the default light theme if storage is unavailable.
@@ -112,7 +112,7 @@ export function useTheme() {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
     try {
-      localStorage.setItem('pley302_theme', next);
+      localStorage.setItem('yingdu_theme', next);
     } catch {
       // The theme still applies for this page.
     }
@@ -130,7 +130,7 @@ export function Button({ children, icon: Icon, variant = 'default', className = 
 export function Brand({ label, minimal = false }) {
   return <div className="brand">
     <span className="brand-mark" aria-hidden="true"><Clapperboard size={17} /></span>
-    <span className="brand-name"><strong>pley302</strong>{!minimal && label && <small>{label}</small>}</span>
+    <span className="brand-name"><strong>映渡 Yingdu</strong>{!minimal && label && <small>{label}</small>}</span>
   </div>;
 }
 
@@ -198,7 +198,7 @@ export function Shell({
   const [menu, setMenu] = useState(false);
   const [collapsed, setCollapsed] = useState(() => {
     try {
-      return localStorage.getItem('pley302_sidebar') === '1';
+      return (localStorage.getItem('yingdu_sidebar') ?? localStorage.getItem('pley302_sidebar')) === '1';
     } catch {
       return false;
     }
@@ -220,7 +220,7 @@ export function Shell({
     const next = !collapsed;
     setCollapsed(next);
     try {
-      localStorage.setItem('pley302_sidebar', next ? '1' : '0');
+      localStorage.setItem('yingdu_sidebar', next ? '1' : '0');
     } catch {
       // Ignore storage errors.
     }
@@ -257,7 +257,7 @@ export function Shell({
     </nav>
     {layout === 'sidebar' ? <div className="sidebar-footer sidebar-version" title={versionTitle ? `${versionText} · ${versionTitle}` : versionText}>
       <span className={`status-dot ${online ? 'status-dot--ok' : 'status-dot--warn'}`} aria-hidden="true" />
-      <span className="sidebar-version-name">pley302</span>
+      <span className="sidebar-version-name">Yingdu</span>
       <code className="sidebar-version-tag tabular">{collapsed ? shortVersion : versionText}</code>
     </div> : <div className="sidebar-footer">
       <span className="avatar" aria-hidden="true">{initial}</span>

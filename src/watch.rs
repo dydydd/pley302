@@ -5,10 +5,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 
-use crate::emby::{self, PlaybackLogins};
+use crate::config::{MediaServer, MediaServerKind};
 use crate::geoip::GeoIp;
 use crate::playback::{LiveDetails, device_key, poster_item};
 use crate::portal_store::Viewing;
+use crate::upstream::{self, PlaybackLogins};
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
@@ -47,7 +48,6 @@ pub(crate) struct Observation {
 
 /// Database operations the viewing history recorder needs.
 pub(crate) trait WatchStore: PlaybackLogins {
-    fn pley_username(&self, server: &str, id: &str) -> Result<Option<String>, String>;
     fn known_viewing(&self, key: &str) -> bool;
     fn record_viewing(
         &self,
@@ -64,7 +64,7 @@ impl Observation {
         self,
         http: &reqwest::Client,
         store: &dyn WatchStore,
-        server: &str,
+        upstream_server: &MediaServer,
         token: &str,
         device: &str,
     ) {
@@ -82,13 +82,12 @@ impl Observation {
         if token.is_empty() || item.is_empty() || item.len() > 256 {
             return;
         }
-        let Ok(user) = emby::current_user(http, Some(store), server, token).await else {
+        let server = upstream_server.host.trim_end_matches('/');
+        let Ok(user) = upstream::current_user(http, Some(store), upstream_server, token).await
+        else {
             return;
         };
-        let username = user
-            .username
-            .or_else(|| store.pley_username(server, &user.id).ok().flatten())
-            .unwrap_or_default();
+        let username = user.username.unwrap_or_default();
         let session = payload["PlaySessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -99,15 +98,19 @@ impl Observation {
         let key = format!("{:x}", Sha1::digest(material));
         let mut item_info = payload["Item"].clone();
         if !store.known_viewing(&key) && item_info["Name"].as_str().is_none() {
-            let url = format!(
-                "{}/Users/{}/Items/{}",
-                server.trim_end_matches('/'),
-                urlencoding::encode(&user.id),
-                urlencoding::encode(item)
-            );
-            if let Ok(response) = http
-                .get(url)
-                .header("X-Emby-Token", token)
+            let item = urlencoding::encode(item);
+            let url = if upstream_server.kind() == MediaServerKind::Jellyfin {
+                upstream_server.upstream_url(&format!(
+                    "/Items/{item}?userId={}",
+                    urlencoding::encode(&user.id)
+                ))
+            } else {
+                upstream_server.upstream_url(&format!(
+                    "/Users/{}/Items/{item}",
+                    urlencoding::encode(&user.id)
+                ))
+            };
+            if let Ok(response) = upstream::with_token(http.get(url), upstream_server.kind(), token)
                 .timeout(Duration::from_secs(5))
                 .send()
                 .await

@@ -188,7 +188,7 @@ impl Library {
                     conn,
                     request.id,
                     "求片已入库",
-                    &format!("「{}」已在 Emby 媒体库核实入库。", request.title),
+                    &format!("「{}」已在媒体库核实入库。", request.title),
                 )?;
             }
             Ok::<_, DbError>(())

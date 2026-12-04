@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 
 use crate::account_store::{AgentRules, LibraryAccess, PlaybackPermissions, TemplateDetails};
 use crate::admin::{Runtime, require_local_admin};
-use crate::config::{Config, EmbyServer, normalize_user_id, normalize_username};
-use crate::emby_admin::{AdminError, EmbyAdmin, MediaLibrary, MediaUser};
+use crate::config::{Config, MediaServer, normalize_user_id, normalize_username};
 use crate::geoip;
+use crate::media_admin::{AdminError, MediaAdmin, MediaLibrary, MediaUser};
 use crate::portal::{ApiError, ApiResult};
 use crate::watch;
 
@@ -62,7 +62,7 @@ impl From<AdminError> for ApiError {
     }
 }
 
-fn server(config: &Config, port: u16) -> ApiResult<&EmbyServer> {
+fn server(config: &Config, port: u16) -> ApiResult<&MediaServer> {
     config
         .enabled()
         .find(|server| server.proxy_port == port)
@@ -79,7 +79,7 @@ fn required_token(token: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn protected(user: &MediaUser, server: &EmbyServer) -> bool {
+fn protected(user: &MediaUser, server: &MediaServer) -> bool {
     user.is_admin()
         || server
             .portal_admins
@@ -164,7 +164,7 @@ async fn list(
     let db = runtime.library();
     let token = runtime.management_key(server)?;
     required_token(&token)?;
-    let upstream = EmbyAdmin::new(host, &token);
+    let upstream = MediaAdmin::new(server, &token);
     let (items, libraries) = tokio::try_join!(upstream.users(), upstream.libraries())?;
     let dates = db.account_expirations(host).map_err(ApiError::storage)?;
     let personal = db.personal_bindings(host).map_err(ApiError::storage)?;
@@ -206,7 +206,7 @@ async fn connection(
     let host = server.host.trim_end_matches('/');
     let token = input.token.trim();
     if !token.is_empty() {
-        EmbyAdmin::new(host, token).validate_key().await?;
+        MediaAdmin::new(server, token).validate_key().await?;
     }
     if server.management_api_key.is_some() {
         runtime.save_management_key(port, token.into())?;
@@ -263,7 +263,7 @@ async fn create(
     let db = runtime.library();
     let token = runtime.management_key(server)?;
     required_token(&token)?;
-    let upstream = EmbyAdmin::new(host, &token);
+    let upstream = MediaAdmin::new(server, &token);
     let template = match input.template_id {
         Some(id) => Some(
             db.account_templates(host)
@@ -373,7 +373,7 @@ async fn update(
     let db = runtime.library();
     let token = runtime.management_key(server)?;
     required_token(&token)?;
-    let upstream = EmbyAdmin::new(host, &token);
+    let upstream = MediaAdmin::new(server, &token);
     let user = upstream.user(raw_id.trim()).await?;
     if normalize_user_id(&user.id).as_deref() != Some(&id)
         || protected(&user, server)
@@ -444,7 +444,10 @@ async fn playback(
     let upstream = if token.is_empty() {
         None
     } else {
-        EmbyAdmin::new(host, &token).active_playbacks().await.ok()
+        MediaAdmin::new(server, &token)
+            .active_playbacks()
+            .await
+            .ok()
     };
     let fallback = !token.is_empty() && upstream.is_none();
     let source = if upstream.is_some() {
@@ -502,9 +505,7 @@ async fn playback_poster(
             "未配置上游管理 API Key",
         ));
     }
-    let reply = EmbyAdmin::new(server.host.trim_end_matches('/'), &token)
-        .playback_poster(&id)
-        .await?;
+    let reply = MediaAdmin::new(server, &token).playback_poster(&id).await?;
     let content_type = reply
         .headers()
         .get(header::CONTENT_TYPE)
@@ -616,7 +617,7 @@ async fn save_template(
     } else {
         let token = runtime.management_key(server)?;
         required_token(&token)?;
-        EmbyAdmin::new(host, &token).libraries().await?
+        MediaAdmin::new(server, &token).libraries().await?
     };
     input.access = input.access.validate(&libraries)?;
     match db.save_account_template(host, id, &input) {

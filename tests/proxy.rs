@@ -11,12 +11,12 @@ use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::any;
 use http_body_util::BodyExt;
-use pley302::cache::{Redirects, Ttl};
-use pley302::config::EmbyServer;
-use pley302::mapping::{Mapping, StrmIndex, Target};
-use pley302::proxy::{self, Proxy};
-use pley302::resolver::Resolver;
 use tower::ServiceExt;
+use yingdu::cache::{Redirects, Ttl};
+use yingdu::config::{MediaServer, MediaServerKind};
+use yingdu::mapping::{Mapping, StrmIndex, Target};
+use yingdu::proxy::{self, Proxy};
+use yingdu::resolver::Resolver;
 
 struct Stub115 {
     url: String,
@@ -47,8 +47,8 @@ impl Resolver for Stub115 {
 
     fn clear_index(&self) {}
 
-    fn stats(&self) -> pley302::library::Stats {
-        pley302::library::Stats::default()
+    fn stats(&self) -> yingdu::library::Stats {
+        yingdu::library::Stats::default()
     }
 }
 
@@ -259,7 +259,7 @@ async fn emby_revalidates_the_user_from_a_successful_proxy_login() {
     std::fs::create_dir(&directory).unwrap();
     let database = directory.join("playback.sqlite");
     config.login_names = Some(Arc::new(
-        pley302::library::Library::open(&database, 0).unwrap(),
+        yingdu::library::Library::open(&database, 0).unwrap(),
     ));
 
     let stream = "/Videos/42/stream?UserId=uid-bob&api_key=emby-alice-token";
@@ -288,41 +288,171 @@ async fn emby_revalidates_the_user_from_a_successful_proxy_login() {
 }
 
 #[tokio::test]
-async fn pley_uses_the_verified_user_id_instead_of_the_display_name() {
-    let host = serve(
-        Router::new().fallback(any(|request: Request<Body>| async move {
-            match request.uri().path() {
-                "/Users/AuthenticateByName" => axum::Json(serde_json::json!({
-                    "User": {"Id": "uid-alice", "Name": "bob"},
-                    "AccessToken": "pley_ct_alice",
-                }))
-                .into_response(),
-                "/Users/Me" => axum::Json(serde_json::json!({"Id": "uid-alice", "Name": "bob"}))
-                    .into_response(),
-                "/Items/42/PlaybackInfo" => axum::Json(serde_json::json!({"MediaSources": [{
-                    "Id": "src-1",
-                    "Path": "/mnt/cloud/115/film.mkv",
-                }]}))
-                .into_response(),
-                _ => StatusCode::NOT_FOUND.into_response(),
+async fn retired_pley_login_and_token_cannot_be_used() {
+    let host = serve(Router::new().fallback(any(|| async {
+        axum::Json(serde_json::json!({
+            "User": {"Id": "uid-alice", "Name": "alice"},
+            "AccessToken": "pley_ct_alice",
+        }))
+    })))
+    .await;
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://edge.example");
+    let (status, _, _) = call(proxy.clone(), "POST", "/Users/AuthenticateByName").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (status, _, _) = call(proxy, "GET", "/Videos/42/stream?api_key=pley_ct_alice").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(stub.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn jellyfin_preserves_native_playback_and_only_redirects_authorized_mapped_direct_play() {
+    let host = serve(Router::new().fallback(any(|request: Request<Body>| async move {
+        match (request.method().as_str(), request.uri().path()) {
+            ("GET", "/jellyfin/Users/Me") => {
+                if request.headers()["authorization"] != r#"MediaBrowser Token="user-token""# {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                axum::Json(serde_json::json!({"Id": "uid-alice", "Name": "alice"})).into_response()
             }
-        })),
+            ("GET", "/jellyfin/Items/42" | "/jellyfin/Items/43") => {
+                assert!(request.uri().query().unwrap().contains("userId=uid-alice"));
+                StatusCode::OK.into_response()
+            }
+            ("GET", "/jellyfin/Items/44") => StatusCode::NOT_FOUND.into_response(),
+            ("POST", "/jellyfin/Items/42/PlaybackInfo") => {
+                assert!(request.uri().query().unwrap().contains("enableDirectPlay=false"));
+                let payload = request.into_body().collect().await.unwrap().to_bytes();
+                let payload: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                assert_eq!(payload["DeviceProfile"]["Name"], "Jellyfin Web");
+                axum::Json(serde_json::json!({"PlaySessionId":"native-session", "MediaSources":[{
+                    "Id":"src-1","Path":"/mnt/115/film.mp4","SupportsDirectPlay":false,
+                    "TranscodingUrl":"/videos/42/master.m3u8",
+                }]})).into_response()
+            }
+            ("GET", "/jellyfin/Items/42/PlaybackInfo" | "/jellyfin/Items/44/PlaybackInfo") => {
+                let query = request.uri().query().unwrap();
+                assert!(query.contains("UserId=uid-alice"));
+                assert!(!query.contains("uid-bob"));
+                axum::Json(serde_json::json!({"MediaSources":[{"Id":"src-1","Path":"/mnt/115/film.mp4"}]})).into_response()
+            }
+            ("GET", "/jellyfin/Items/43/PlaybackInfo") => {
+                axum::Json(serde_json::json!({"MediaSources":[{"Id":"src-1","Path":"/mnt/local/film.mp4"}]})).into_response()
+            }
+            ("GET", "/jellyfin/Videos/42/master.m3u8") => "#EXTM3U".into_response(),
+            ("GET", "/jellyfin/Videos/43/stream.mp4") => "native bytes".into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }))).await;
+    let (mut proxy, stub) = make_proxy(
+        &format!("{host}/jellyfin"),
+        "/mnt/115 => /media",
+        "https://edge.example",
+    );
+    let server = &mut Arc::get_mut(&mut proxy).unwrap().server;
+    server.kind = Some(MediaServerKind::Jellyfin);
+    server.public_address = "https://media.example/watch".into();
+
+    let request = Request::post("/watch/Items/42/PlaybackInfo?enableDirectPlay=false")
+        .header("Authorization", r#"MediaBrowser Token="user-token""#)
+        .body(Body::from(r#"{"DeviceProfile":{"Name":"Jellyfin Web"}}"#))
+        .unwrap();
+    let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(info["PlaySessionId"], "native-session");
+    assert_eq!(info["MediaSources"][0]["SupportsDirectPlay"], false);
+    assert_eq!(
+        info["MediaSources"][0]["TranscodingUrl"],
+        "/videos/42/master.m3u8"
+    );
+
+    let (status, headers, _) = call(
+        proxy.clone(),
+        "GET",
+        "/watch/Videos/42/stream.mp4?static=true&userId=uid-bob&api_key=user-token",
     )
     .await;
-    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", "https://edge.example");
-    let stream = "/Videos/42/stream?api_key=pley_ct_alice";
-    let (status, headers, _) = call(proxy, "GET", stream).await;
     assert_eq!(status, StatusCode::FOUND);
     assert_eq!(headers["location"], "https://edge.example/uid-alice");
+    assert_eq!(*stub.asked.lock().unwrap(), ["uid-alice:/media/film.mp4"]);
+
+    let (status, _, body) = call(
+        proxy.clone(),
+        "GET",
+        "/jellyfin/Videos/43/stream.mp4?Static=true&api_key=user-token",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "native bytes");
+    let (status, _, body) = call(
+        proxy.clone(),
+        "GET",
+        "/watch/Videos/42/master.m3u8?api_key=user-token",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "#EXTM3U");
+    let (status, _, _) = call(
+        proxy,
+        "GET",
+        "/watch/Videos/44/stream.mp4?static=true&api_key=user-token",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(stub.asked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn jellyfin_websocket_forwards_legacy_query_credentials_and_tunnels_frames() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}/jellyfin", upstream.local_addr().unwrap());
+    let handshake = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        let request = String::from_utf8(request).unwrap();
+        assert!(request.starts_with("GET /jellyfin/socket?api_key=user-token HTTP/1.1"));
+        assert!(request.contains("authorization: MediaBrowser Token=\"user-token\""));
+        socket.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x02ok"
+        ).await.unwrap();
+    });
+    let (mut proxy, _) = make_proxy(&host, "", "https://edge.example");
+    Arc::get_mut(&mut proxy).unwrap().server.kind = Some(MediaServerKind::Jellyfin);
+    let address = serve(proxy::app(proxy)).await;
+    let mut client = tokio::net::TcpStream::connect(address.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    client.write_all(
+        b"GET /jellyfin/socket?api_key=user-token HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    ).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client.read_to_end(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 101 Switching Protocols"));
+    assert!(response.ends_with(b"\x81\x02ok"));
+    handshake.await.unwrap();
 }
 
 fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>) {
-    let server = EmbyServer {
+    let server = MediaServer {
         name: "test".into(),
         host: host.to_string(),
         proxy_port: 8096,
         filepath_mapping: mapping.into(),
-        ..EmbyServer::default()
+        ..MediaServer::default()
     };
     let stub = Arc::new(Stub115 {
         url: url.to_string(),

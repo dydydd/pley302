@@ -208,7 +208,7 @@ function lineAddress(line) {
   const url = new URL(window.location.origin);
   url.protocol = 'http:';
   url.port = line.port;
-  return url.origin;
+  return url.origin + (line.base_path ?? '');
 }
 
 async function copyAddress(address) {
@@ -266,6 +266,7 @@ export function PlaybackLines({ load }) {
             <span className={`status-dot ${line.online ? 'status-dot--ok' : 'status-dot--warn'}`} aria-hidden="true" />
             <div>
               <h2>{line.name}</h2>
+              <small className="muted">{line.kind === 'jellyfin' ? 'Jellyfin' : 'Emby'}</small>
               <small className="muted">{line.public_address ? '公网接入地址' : '代理端口接入地址'}</small>
             </div>
             <Badge tone={line.online ? 'success' : 'warning'}>{line.online ? '在线' : '暂不可达'}</Badge>

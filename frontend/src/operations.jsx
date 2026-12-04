@@ -260,7 +260,7 @@ function RequestEditor({ item, onClose, onSaved }) {
         <div><strong>{item.title}</strong><p className="muted">{item.username} · {new Date(item.created_at).toLocaleString()}</p></div>
         <Field label="处理状态"><SelectMenu name="status" data-initial-focus defaultValue={item.status}
           disabled={saving} options={Object.entries(REQUEST_STATES)} /></Field>
-        {item.status === 'pending' && <p className="muted">审批通过后将进入自动处理，Emby 核实入库后会自动完成。</p>}
+        {item.status === 'pending' && <p className="muted">审批通过后将进入自动处理，媒体库确认入库后会自动完成。</p>}
         <Field label="处理说明" hint="说明会显示在用户的求片进度中。">
           <textarea name="note" defaultValue={item.note} maxLength={500} rows={4} disabled={saving} />
         </Field>

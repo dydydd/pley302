@@ -71,7 +71,7 @@ static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn service_target(target: &str) -> bool {
-    target == "pley302" || target.starts_with("pley302::")
+    target == "yingdu" || target.starts_with("yingdu::")
 }
 
 fn redact(value: &str) -> String {
@@ -226,13 +226,13 @@ mod tests {
     #[test]
     fn captures_all_service_levels_and_redacts_details_with_a_quiet_console() {
         tracing::subscriber::with_default(subscriber(EnvFilter::new("warn")), || {
-            tracing::info!(target: "pley302::logs_test", "panel startup event");
-            tracing::debug!(target: "pley302::logs_test", request = "GET /Items", access_token = "fake token value",
+            tracing::info!(target: "yingdu::logs_test", "panel startup event");
+            tracing::debug!(target: "yingdu::logs_test", request = "GET /Items", access_token = "fake token value",
                 error = r#"error on https://example.invalid/api?key=demo; password="not for display""#,
                 "debug event");
-            tracing::trace!(target: "pley302::logs_test", "same trace event");
-            tracing::trace!(target: "pley302::logs_test", "same trace event");
-            tracing::info!(target: "pley302_dependency", "dependency event");
+            tracing::trace!(target: "yingdu::logs_test", "same trace event");
+            tracing::trace!(target: "yingdu::logs_test", "same trace event");
+            tracing::info!(target: "yingdu_dependency", "dependency event");
         });
 
         let replay = LOGS.replay.lock().unwrap();

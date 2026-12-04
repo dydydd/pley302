@@ -1,6 +1,6 @@
-//! pley302: 302 redirects for a media library kept in 115.
+//! Yingdu: Emby and Jellyfin media gateway with personal 115 links.
 //!
-//! The Emby-compatible server keeps answering metadata; this service answers
+//! The media server keeps answering metadata; this service answers
 //! the play requests instead, with a redirect to the 115 edge, and the panel
 //! edits the same configuration file the service reads.
 
@@ -10,12 +10,11 @@ pub mod admin;
 mod automation_store;
 pub mod cache;
 pub mod config;
-pub mod emby;
-mod emby_admin;
 mod geoip;
 pub mod library;
 pub mod logs;
 pub mod mapping;
+mod media_admin;
 mod media_automation;
 mod media_requests;
 pub mod metrics;
@@ -31,6 +30,7 @@ pub mod resolver;
 mod schema;
 mod series_feed;
 mod tmdb;
+pub mod upstream;
 pub mod v115;
 mod watch;
 mod watch_analytics;

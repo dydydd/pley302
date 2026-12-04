@@ -84,7 +84,7 @@ function Login({ onLogin, theme, adminOnly }) {
         <p className="page-eyebrow">{adminOnly ? 'ADMIN CONSOLE' : 'MEDIA PORTAL'}</p>
         <h1>{adminOnly ? '本地管理员登录' : '轻盈直连，专注观影'}</h1>
         <p className="login-description">
-          {adminOnly ? '使用 pley302 本地管理员账号进入控制台，管理服务器、115 主号与全站运行状态。'
+          {adminOnly ? '使用映渡的本地管理员账号进入控制台，管理服务器、115 主号与全站运行状态。'
             : servers.length === 1 ? `使用你的 ${servers[0].name} 账号登录，探索片库、追踪新剧与管理个人 115 播放直链。`
               : '使用媒体服务器账号登录，探索片库、发起求片并管理个人 115 播放直链。'}
         </p>
@@ -217,7 +217,7 @@ export function PortalApp() {
 export function WatchTable({ recent, admin = false }) {
   if (!recent.length) return <div className="panel-body">
     <DashedEmpty icon={HistoryIcon} title={admin ? '当前没有观影记录' : '当前没有观影历史'}
-      description={admin ? '当用户通过 pley302 播放影片后，记录会显示在这里。' : '通过 pley302 播放影片后，观看记录会显示在这里。'} />
+      description={admin ? '当用户通过映渡播放影片后，记录会显示在这里。' : '通过映渡播放影片后，观看记录会显示在这里。'} />
   </div>;
   const columns = ['片名', '播放时间', '观看时长'];
   if (admin) columns.unshift('用户');

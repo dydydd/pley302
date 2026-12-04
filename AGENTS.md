@@ -2,7 +2,7 @@
 
 ## 项目
 
-- 这是一个 Rust Edition 2024 的 Emby/Pley 反代。后端在 `src/`，集成测试在 `tests/`，React 面板源码在 `frontend/src/`。
+- 映渡 Yingdu 是一个 Rust Edition 2024 的 Emby 和 Jellyfin 反代。后端在 `src/`，集成测试在 `tests/`，React 面板源码在 `frontend/src/`。
 - 修改前端源码后，执行 `pnpm --dir frontend run build` 并带上生成的 `assets/app.js`。Rust 构建会嵌入这个文件和 `assets/console.css`。
 - 保持已有 API 的 JSON 字段、上游兼容行为和 SQLite 数据可读性。需要调整 SQLite 结构时，新增 Diesel 迁移。勿提交真实 Cookie、令牌或本地配置。
 

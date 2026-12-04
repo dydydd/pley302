@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::config::EmbyServer;
+use crate::config::MediaServer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -86,7 +86,7 @@ pub struct Mapping {
 }
 
 impl Mapping {
-    pub fn new(server: &EmbyServer) -> Self {
+    pub fn new(server: &MediaServer) -> Self {
         let mut rules: Vec<Rule> = Vec::new();
         for line in server
             .filepath_mapping
@@ -149,6 +149,17 @@ impl Mapping {
     }
 
     pub fn map(&self, path: &str) -> Target {
+        self.configured_target(path).unwrap_or_else(|| {
+            let path = normalise(path);
+            Target {
+                kind: Kind::Path,
+                value: path.clone(),
+                source: path,
+            }
+        })
+    }
+
+    fn configured_target(&self, path: &str) -> Option<Target> {
         let path = normalise(path);
         for rule in &self.rules {
             let Some(remainder) = path.strip_prefix(&rule.source) else {
@@ -157,7 +168,7 @@ impl Mapping {
             if !(remainder.is_empty() || remainder.starts_with('/')) {
                 continue;
             }
-            return match rule.kind {
+            return Some(match rule.kind {
                 Kind::Http => Target {
                     kind: Kind::Http,
                     value: join_url(&rule.target, remainder),
@@ -187,22 +198,18 @@ impl Mapping {
                     value: join(&rule.target, remainder),
                     source: path,
                 },
-            };
+            });
         }
         for prefix in &self.local {
             if Self::under(&path, prefix) {
-                return Target {
+                return Some(Target {
                     kind: Kind::Local,
                     value: path.clone(),
                     source: path,
-                };
+                });
             }
         }
-        Target {
-            kind: Kind::Path,
-            value: path.clone(),
-            source: path,
-        }
+        None
     }
 }
 
@@ -296,33 +303,58 @@ impl StrmIndex {
 
 /// A `.strm` entry resolved to what the service should do with it.
 pub fn resolve_media(index: &Mutex<StrmIndex>, mapping: &Mapping, path: &str) -> Target {
-    let mut media = path.to_string();
+    media_target(index, path, |path| Some(mapping.map(path)))
+        .expect("Emby accepts unmapped 115 paths")
+}
+
+/// Jellyfin can also serve ordinary local media directly from the upstream disk.
+pub(crate) fn resolve_configured_media(
+    index: &Mutex<StrmIndex>,
+    mapping: &Mapping,
+    path: &str,
+) -> Option<Target> {
+    if mapping.is_ignored(path) {
+        return None;
+    }
+    media_target(index, path, |path| {
+        (!mapping.is_ignored(path))
+            .then(|| mapping.configured_target(path))
+            .flatten()
+    })
+}
+
+fn media_target(
+    index: &Mutex<StrmIndex>,
+    path: &str,
+    map: impl FnOnce(&str) -> Option<Target>,
+) -> Option<Target> {
     let name_only = !path.trim_matches('/').contains('/');
-    if (path.to_ascii_lowercase().ends_with(".strm") || name_only)
+    let media = if (path.to_ascii_lowercase().ends_with(".strm") || name_only)
         && let Ok(mut index) = index.lock()
         && let Some(inner) = index.target(path)
     {
-        media = inner;
-    }
-    if media.to_ascii_lowercase().starts_with("http://")
-        || media.to_ascii_lowercase().starts_with("https://")
-    {
-        let address = media.split('|').next().unwrap_or(&media).trim().to_string();
-        if let Some(inner) = self_reference(&address, path) {
-            return mapping.map(&inner);
+        inner
+    } else {
+        path.to_owned()
+    };
+    let lowered = media.to_ascii_lowercase();
+    if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        let address = media.split('|').next().unwrap_or(&media).trim();
+        if let Some(inner) = self_reference(address) {
+            return map(&inner);
         }
-        return Target {
+        return Some(Target {
             kind: Kind::Http,
-            value: address,
+            value: address.into(),
             source: path.to_string(),
-        };
+        });
     }
-    mapping.map(&media)
+    map(&media)
 }
 
 /// Our own `/d/` or `/r/` address on a private host: resolve it here instead
 /// of handing a player an address it cannot reach.
-fn self_reference(address: &str, source: &str) -> Option<String> {
+fn self_reference(address: &str) -> Option<String> {
     let parsed = url::Url::parse(address).ok()?;
     let host = parsed.host_str().unwrap_or("");
     if !private_host(host) {
@@ -333,7 +365,6 @@ fn self_reference(address: &str, source: &str) -> Option<String> {
         .strip_prefix("/d/")
         .or_else(|| path.strip_prefix("/r/"))?;
     let decoded = urlencoding::decode(inner).ok()?.into_owned();
-    let _ = source;
     Some(decoded)
 }
 
@@ -354,10 +385,10 @@ fn private_host(host: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn server(mapping: &str) -> EmbyServer {
-        EmbyServer {
+    fn server(mapping: &str) -> MediaServer {
+        MediaServer {
             filepath_mapping: mapping.into(),
-            ..EmbyServer::default()
+            ..MediaServer::default()
         }
     }
 
@@ -405,10 +436,10 @@ mod tests {
 
     #[test]
     fn local_and_ignored_prefixes() {
-        let mapping = Mapping::new(&EmbyServer {
+        let mapping = Mapping::new(&MediaServer {
             local_filepath: "/mnt/local".into(),
             direct_path: "/mnt/ignore".into(),
-            ..EmbyServer::default()
+            ..MediaServer::default()
         });
         assert!(mapping.is_local("/mnt/local/a.mkv"));
         assert!(mapping.is_ignored("/mnt/ignore/b.mkv"));

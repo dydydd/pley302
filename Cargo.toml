@@ -1,17 +1,19 @@
 [package]
-name = "pley302"
+name = "yingdu"
 version = "2.0.0"
 edition = "2024"
-description = "302 redirects for an Emby-compatible library kept in 115, with an admin panel"
+description = "Media gateway for Emby and Jellyfin, with personal 115 links and a user portal"
 license = "AGPL-3.0-only"
 repository = "https://github.com/dydydd/pley302"
 readme = "README.md"
-keywords = ["115", "emby", "302", "streaming"]
+keywords = ["emby", "jellyfin", "115", "streaming"]
 categories = ["web-programming::http-server"]
 
 [dependencies]
 aes = "0.8"
 axum = "0.8.9"
+hyper = "1.13.0"
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 base64 = "0.23.1"
 cbc = "0.1"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }

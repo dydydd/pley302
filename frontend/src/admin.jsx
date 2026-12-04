@@ -59,7 +59,7 @@ export function AdminApp() {
 const probeClock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 const defaultProbeTargets = [
   { id: 'tmdb', kind: 'tmdb', name: 'TMDB', status: 'idle', detail: '片库元数据与搜片服务' },
-  { id: 'emby', kind: 'emby', name: 'Emby / Pley', status: 'idle', detail: '已启用的媒体服务器' },
+  { id: 'emby', kind: 'emby', name: 'Emby / Jellyfin', status: 'idle', detail: '已启用的媒体服务器' },
   { id: 'moviepilot', kind: 'moviepilot', name: 'MoviePilot', status: 'idle', detail: '求片与自动补集服务' },
 ];
 
@@ -148,7 +148,7 @@ function NetworkProbe() {
       <div className="network-popover-head">
         <div>
           <strong>上游网络诊断</strong>
-          <small className="muted">TMDB · Emby · MoviePilot</small>
+          <small className="muted">TMDB · 媒体服务器 · MoviePilot</small>
         </div>
         <Button variant="primary" icon={RefreshCw} disabled={Boolean(busy)} onClick={() => run('all')}>
           {busy === 'all' ? '测速中…' : '全部测速'}

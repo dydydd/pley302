@@ -18,11 +18,11 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use crate::cache::{Redirects, Ttl};
-use crate::config::{Config, EmbyServer, mask_cookie};
-use crate::emby_admin::EmbyAdmin;
+use crate::config::{Config, MediaServer, MediaServerKind, env_setting, mask_cookie};
 use crate::geoip::GeoIp;
 use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
+use crate::media_admin::MediaAdmin;
 use crate::moviepilot::MoviePilot;
 use crate::portal::{self, ApiError, ApiResult};
 use crate::portal_store::WatchDashboard;
@@ -110,14 +110,11 @@ impl Runtime {
     }
 
     pub(crate) fn tmdb(&self) -> Tmdb<'_> {
-        let token = std::env::var("PLEY302_TMDB_TOKEN")
-            .ok()
-            .filter(|token| !token.trim().is_empty())
-            .unwrap_or_else(|| self.config().tmdb_token);
+        let token = env_setting("TMDB_TOKEN").unwrap_or_else(|| self.config().tmdb_token);
         Tmdb::new(&self.http, token, &self.tmdb_throttle)
     }
 
-    pub(crate) fn management_key(&self, server: &EmbyServer) -> ApiResult<String> {
+    pub(crate) fn management_key(&self, server: &MediaServer) -> ApiResult<String> {
         match &server.management_api_key {
             Some(key) => Ok(key.trim().into()),
             None => self
@@ -133,7 +130,7 @@ impl Runtime {
         let server = next
             .emby_servers
             .iter_mut()
-            .find(|item| item.proxy_port == port && item.switch)
+            .find(|item| item.proxy_port == port && item.is_enabled())
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "找不到启用中的媒体服务器"))?;
         server.management_api_key = Some(key);
         next.save(&self.config_path).map_err(ApiError::storage)?;
@@ -176,7 +173,7 @@ impl Runtime {
         Ok(library)
     }
 
-    fn build_proxy(&self, config: &Config, server: &EmbyServer, v115: V115) -> Proxy {
+    fn build_proxy(&self, config: &Config, server: &MediaServer, v115: V115) -> Proxy {
         let shared = &config.server;
         let mut index = StrmIndex::new(&server.roots());
         let count = index.refresh();
@@ -207,7 +204,7 @@ impl Runtime {
     async fn start_port(
         self: &Arc<Self>,
         config: &Config,
-        server: &EmbyServer,
+        server: &MediaServer,
         v115: V115,
     ) -> Result<(), String> {
         let proxy = Arc::new(self.build_proxy(config, server, v115));
@@ -452,7 +449,8 @@ pub fn settings_view(config: &Config) -> Value {
                 "host": item.host,
                 "public_address": item.public_address,
                 "proxy_port": item.proxy_port,
-                "switch": item.switch,
+                "switch": item.is_enabled(),
+                "kind": item.kind(),
                 "filepath_mapping": item.filepath_mapping,
                 "local_filepath": item.local_filepath,
                 "direct_path": item.direct_path,
@@ -489,7 +487,7 @@ pub fn settings_view(config: &Config) -> Value {
             "auto_repair": false,
         },
         "tmdb_token_set": !config.tmdb_token.trim().is_empty()
-            || std::env::var("PLEY302_TMDB_TOKEN").is_ok_and(|value| !value.trim().is_empty()),
+            || env_setting("TMDB_TOKEN").is_some(),
     })
 }
 
@@ -615,6 +613,12 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                     item.host.trim_end_matches('/') == host && item.proxy_port == proxy_port
                 })
             });
+            let kind = match entry.get("kind") {
+                Some(kind) => {
+                    serde_json::from_value(kind.clone()).map_err(|_| "无效的媒体服务器类型")?
+                }
+                None => previous.map_or(MediaServerKind::Emby, MediaServer::kind),
+            };
             let portal_admins = match entry.get("portal_admins") {
                 Some(values) => values
                     .as_array()
@@ -628,6 +632,7 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                     })
                     .collect::<Result<Vec<_>, _>>()?,
                 None => previous
+                    .filter(|server| server.kind() == kind)
                     .map(|server| server.portal_admins.clone())
                     .unwrap_or_default(),
             };
@@ -639,14 +644,29 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                     .map(str::trim)
                     .filter(|key| !key.is_empty())
                     .map(str::to_owned)
-                    .or_else(|| previous.and_then(|server| server.management_api_key.clone()))
+                    .or_else(|| {
+                        previous.and_then(|server| {
+                            if server.kind() == kind {
+                                server.management_api_key.clone()
+                            } else {
+                                // Prevent the old host-scoped SQLite key from being used with the new kind.
+                                Some(String::new())
+                            }
+                        })
+                    })
             };
-            parsed.push(EmbyServer {
-                name: if name.is_empty() { "emby".into() } else { name },
+            parsed.push(MediaServer {
+                name: if name.is_empty() {
+                    kind.name().into()
+                } else {
+                    name
+                },
+                kind: Some(kind),
                 host,
                 public_address: text("public_address").trim_end_matches('/').to_string(),
                 proxy_port,
-                switch: entry.get("switch").and_then(Value::as_bool).unwrap_or(true),
+                switch: kind != MediaServerKind::RetiredPley
+                    && entry.get("switch").and_then(Value::as_bool).unwrap_or(true),
                 filepath_mapping: text("filepath_mapping"),
                 local_filepath: text("local_filepath"),
                 direct_path: text("direct_path"),
@@ -654,9 +674,6 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                 portal_admins,
                 management_api_key,
             });
-        }
-        if parsed.is_empty() {
-            return Err("至少需要一台 Emby/Pley 服务器".into());
         }
         next.emby_servers = parsed;
     }
@@ -753,7 +770,7 @@ async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
     let servers: Vec<Value> = config
         .emby_servers
         .iter()
-        .filter(|item| item.switch)
+        .filter(|item| item.is_enabled())
         .map(|item| {
             let redirects = runtime
                 .proxy_for(item.proxy_port)
@@ -854,9 +871,7 @@ async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> 
             .management_api_key
             .as_deref()
             .filter(|key| !key.is_empty())
-            && let Err(err) = EmbyAdmin::new(server.host.trim_end_matches('/'), key)
-                .validate_key()
-                .await
+            && let Err(err) = MediaAdmin::new(server, key).validate_key().await
         {
             return ApiError::from(err).into_response();
         }
@@ -975,17 +990,17 @@ async fn probe_tmdb(runtime: &Runtime) -> ProbeResult {
     }
 }
 
-async fn probe_emby_servers(config: &Config) -> Vec<ProbeResult> {
-    let enabled: Vec<&EmbyServer> = config
+async fn probe_media_servers(config: &Config) -> Vec<ProbeResult> {
+    let enabled: Vec<&MediaServer> = config
         .emby_servers
         .iter()
-        .filter(|server| server.switch)
+        .filter(|server| server.is_enabled())
         .collect();
     if enabled.is_empty() {
         return vec![ProbeResult {
             id: "emby".into(),
             kind: "emby",
-            name: "Emby".into(),
+            name: "媒体服务器".into(),
             status: ProbeStatus::Unconfigured,
             latency_ms: None,
             detail: "未启用媒体服务器".into(),
@@ -993,12 +1008,12 @@ async fn probe_emby_servers(config: &Config) -> Vec<ProbeResult> {
     }
     join_all(enabled.into_iter().map(|server| async move {
         let name = if server.name.trim().is_empty() {
-            format!("Emby :{}", server.proxy_port)
+            format!("{} :{}", server.kind().name(), server.proxy_port)
         } else {
             server.name.clone()
         };
         let id = format!("emby:{}", server.proxy_port);
-        let url = format!("{}/System/Info/Public", server.host.trim_end_matches('/'));
+        let url = server.upstream_url("/System/Info/Public");
         let started = Instant::now();
         match portal::MEDIA_HTTP
             .get(url)
@@ -1084,7 +1099,7 @@ async fn network_probe(State(runtime): State<Arc<Runtime>>, request: Request) ->
         ProbeTarget::All => {
             let (tmdb, emby, mp) = tokio::join!(
                 probe_tmdb(&runtime),
-                probe_emby_servers(&config),
+                probe_media_servers(&config),
                 probe_moviepilot(&config),
             );
             let mut items = Vec::with_capacity(emby.len() + 2);
@@ -1094,7 +1109,7 @@ async fn network_probe(State(runtime): State<Arc<Runtime>>, request: Request) ->
             items
         }
         ProbeTarget::Tmdb => vec![probe_tmdb(&runtime).await],
-        ProbeTarget::Emby => probe_emby_servers(&config).await,
+        ProbeTarget::Emby => probe_media_servers(&config).await,
         ProbeTarget::Moviepilot => vec![probe_moviepilot(&config).await],
     };
     let checked_at = SystemTime::now()
@@ -1152,7 +1167,7 @@ async fn url_cache(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
     let ttl = config.server.redirect_cache_ttl.max(1);
     let mut cache = serde_json::Map::new();
     let mut sequence = 0usize;
-    for server in config.emby_servers.iter().filter(|item| item.switch) {
+    for server in config.emby_servers.iter().filter(|item| item.is_enabled()) {
         let Some(proxy) = runtime.proxy_for(server.proxy_port) else {
             continue;
         };
@@ -1191,7 +1206,7 @@ async fn clear_one(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
         .config()
         .emby_servers
         .iter()
-        .filter(|item| item.switch)
+        .filter(|item| item.is_enabled())
     {
         if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
             removed |= proxy.redirects.drop_key(key);
@@ -1210,7 +1225,7 @@ async fn clear_index(State(runtime): State<Arc<Runtime>>, request: Request) -> R
         .config()
         .emby_servers
         .iter()
-        .filter(|item| item.switch)
+        .filter(|item| item.is_enabled())
     {
         if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
             proxy.v115.clear_index();
@@ -1227,7 +1242,7 @@ async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
         .config()
         .emby_servers
         .iter()
-        .filter(|item| item.switch)
+        .filter(|item| item.is_enabled())
     {
         if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
             proxy.redirects.clear();
@@ -1243,11 +1258,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_credentials_are_masked_and_only_reused_for_the_same_host() {
+    fn server_credentials_are_masked_and_only_reused_for_the_same_upstream() {
         let config = Config {
-            emby_servers: vec![EmbyServer {
+            emby_servers: vec![MediaServer {
                 management_api_key: Some("test-fixture-key".into()),
-                ..EmbyServer::default()
+                ..MediaServer::default()
             }],
             ..Config::default()
         };
@@ -1264,6 +1279,13 @@ mod tests {
         assert_eq!(different_host.emby_servers[0].management_api_key, None);
 
         payload["emby_servers"][0]["host"] = json!(config.emby_servers[0].host);
+        payload["emby_servers"][0]["kind"] = json!("jellyfin");
+        let changed = config_from_payload(&payload, &config).unwrap();
+        assert_eq!(
+            changed.emby_servers[0].management_api_key.as_deref(),
+            Some("")
+        );
+        payload["emby_servers"][0]["kind"] = json!("emby");
         payload["emby_servers"][0]["clear_management_api_key"] = json!(true);
         let cleared = config_from_payload(&payload, &config).unwrap();
         assert_eq!(

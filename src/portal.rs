@@ -14,11 +14,13 @@ use sha1::{Digest, Sha1};
 
 use crate::account_store::EXPIRED_MESSAGE;
 use crate::admin::Runtime;
-use crate::config::{Config, EmbyServer, Server, normalize_user_id, normalize_username};
+use crate::config::{
+    Config, MediaServer, MediaServerKind, Server, normalize_user_id, normalize_username,
+};
 
-use crate::emby::{PLEY_COMPAT_TOKEN_PREFIX, PlaybackLogins};
 use crate::portal_store::WatchDashboard;
 use crate::tmdb::TmdbError;
+use crate::upstream;
 use crate::watch;
 
 mod folders;
@@ -80,6 +82,7 @@ pub(crate) type ApiResult<T> = Result<T, ApiError>;
 #[derive(Clone)]
 pub(crate) struct Session {
     pub server: String,
+    pub server_kind: MediaServerKind,
     pub id: String,
     pub username: String,
     principal: Principal,
@@ -106,12 +109,14 @@ impl Session {
         }
     }
 
-    fn media_server<'a>(&self, config: &'a Config) -> Option<&'a EmbyServer> {
+    fn media_server<'a>(&self, config: &'a Config) -> Option<&'a MediaServer> {
         let Principal::Media { port, .. } = &self.principal else {
             return None;
         };
         config.enabled().find(|server| {
-            server.host.trim_end_matches('/') == self.server && server.proxy_port == *port
+            server.host.trim_end_matches('/') == self.server
+                && server.proxy_port == *port
+                && server.kind() == self.server_kind
         })
     }
 }
@@ -272,7 +277,9 @@ async fn servers(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
     let config = runtime.config();
     let servers: Vec<_> = config
         .enabled()
-        .map(|server| json!({"name": server.name, "port": server.proxy_port}))
+        .map(
+            |server| json!({"name": server.name, "port": server.proxy_port, "kind": server.kind()}),
+        )
         .collect();
     Json(json!({"servers": servers, "local_login": local_credential(&config.server).is_some()}))
 }
@@ -305,6 +312,7 @@ async fn login(
         }
         Session {
             server: String::new(),
+            server_kind: MediaServerKind::Emby,
             id: String::new(),
             username: config.server.admin_username.trim().into(),
             principal: Principal::Local(proof),
@@ -339,18 +347,24 @@ async fn login(
 
 async fn authenticate_media(
     runtime: &Runtime,
-    server: &EmbyServer,
+    server: &MediaServer,
     input: Login,
     username: String,
 ) -> ApiResult<Session> {
     let host = server.host.trim_end_matches('/');
     let device = Sha1::digest(format!("{host}\n{username}"));
+    let (header, scheme) = if server.kind() == MediaServerKind::Jellyfin {
+        ("Authorization", "MediaBrowser")
+    } else {
+        ("X-Emby-Authorization", "Emby")
+    };
     let authorization = format!(
-        r#"Emby Client="pley302", Device="Portal", DeviceId="pley302-{device:x}", Version="2.0""#
+        r#"{scheme} Client="Yingdu", Device="Portal", DeviceId="yingdu-{device:x}", Version="{}""#,
+        env!("CARGO_PKG_VERSION"),
     );
     let reply = MEDIA_HTTP
         .post(format!("{host}/Users/AuthenticateByName"))
-        .header("X-Emby-Authorization", authorization)
+        .header(header, authorization)
         .json(&json!({"Username": input.username.trim(), "Pw": input.password}))
         .timeout(Duration::from_secs(15))
         .send()
@@ -388,21 +402,19 @@ async fn authenticate_media(
     {
         return Err(ApiError::new(StatusCode::FORBIDDEN, EXPIRED_MESSAGE));
     }
-    let authenticated_name = if token.starts_with(PLEY_COMPAT_TOKEN_PREFIX) {
-        runtime
-            .library()
-            .store_pley_username(host, &id, &username)
-            .map_err(ApiError::storage)?;
-        // Pley can return a profile display name here. Only its verified login name grants access.
-        Some(input.username.trim().to_string())
-    } else {
-        account["User"]["Name"]
-            .as_str()
-            .filter(|name| normalize_username(name).is_some())
-            .map(|name| name.trim().to_string())
-    };
+    if upstream::is_retired_token(token) {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "该上游是已停用的 Pley，请联系管理员替换线路",
+        ));
+    }
+    let authenticated_name = account["User"]["Name"]
+        .as_str()
+        .filter(|name| normalize_username(name).is_some())
+        .map(|name| name.trim().to_string());
     Ok(Session {
         server: host.into(),
+        server_kind: server.kind(),
         id,
         username,
         principal: Principal::Media {

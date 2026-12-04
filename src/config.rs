@@ -1,4 +1,4 @@
-//! The configuration file: one entry per Emby-compatible server, the 115
+//! The configuration file: one entry per media server, the 115
 //! account, and the cache knobs.
 
 use std::collections::HashSet;
@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
@@ -121,10 +122,33 @@ pub(crate) fn normalize_username(name: &str) -> Option<String> {
         .then(|| name.to_ascii_lowercase())
 }
 
+/// The upstream API and playback protocol selected for a proxy line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaServerKind {
+    Emby,
+    Jellyfin,
+    /// A retired configuration entry, kept visible so an administrator can replace it.
+    #[serde(rename = "pley")]
+    RetiredPley,
+}
+
+impl MediaServerKind {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Emby => "Emby",
+            Self::Jellyfin => "Jellyfin",
+            Self::RetiredPley => "Pley",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct EmbyServer {
+pub struct MediaServer {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MediaServerKind>,
     pub host: String,
     pub public_address: String,
     pub proxy_port: u16,
@@ -140,10 +164,11 @@ pub struct EmbyServer {
     pub management_api_key: Option<String>,
 }
 
-impl Default for EmbyServer {
+impl Default for MediaServer {
     fn default() -> Self {
         Self {
             name: "emby".into(),
+            kind: None,
             host: "http://127.0.0.1:8096".into(),
             public_address: String::new(),
             proxy_port: 8098,
@@ -192,7 +217,8 @@ pub struct Config {
     pub tmdb_token: String,
     pub media_automation: MediaAutomation,
     pub p115: P115,
-    pub emby_servers: Vec<EmbyServer>,
+    #[serde(rename = "media_servers", alias = "emby_servers")]
+    pub emby_servers: Vec<MediaServer>,
 }
 
 fn lines(text: &str) -> Vec<String> {
@@ -203,7 +229,37 @@ fn lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-impl EmbyServer {
+impl MediaServer {
+    pub fn kind(&self) -> MediaServerKind {
+        self.kind.unwrap_or_else(|| {
+            if self.name.trim().eq_ignore_ascii_case("pley") {
+                MediaServerKind::RetiredPley
+            } else {
+                MediaServerKind::Emby
+            }
+        })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.switch && self.kind() != MediaServerKind::RetiredPley
+    }
+
+    pub(crate) fn upstream_url(&self, path: &str) -> String {
+        format!("{}{path}", self.host.trim_end_matches('/'))
+    }
+
+    pub(crate) fn upstream_base_path(&self) -> String {
+        base_path(&self.host)
+    }
+
+    pub(crate) fn public_base_path(&self) -> String {
+        if self.public_address.is_empty() {
+            self.upstream_base_path()
+        } else {
+            base_path(&self.public_address)
+        }
+    }
+
     pub fn local_paths(&self) -> Vec<String> {
         lines(&self.local_filepath)
             .into_iter()
@@ -238,7 +294,7 @@ impl Config {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let body = serde_yaml::to_string(self).map_err(|err| err.to_string())?;
-        let text = format!("# written by the pley302 admin panel\n{body}");
+        let text = format!("# written by the Yingdu admin panel\n{body}");
         let directory = path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(directory).map_err(|err| err.to_string())?;
         let temporary = directory.join(format!(".config-{}.yaml", std::process::id()));
@@ -261,10 +317,10 @@ impl Config {
         if normalize_username(&self.server.admin_username).is_none() {
             return Err("本地管理员用户名无效".into());
         }
-        if self.emby_servers.is_empty() {
-            return Err("至少需要一台 Emby/Pley 服务器".into());
-        }
         for item in &self.emby_servers {
+            if item.kind() == MediaServerKind::RetiredPley {
+                continue;
+            }
             if !(item.host.starts_with("http://") || item.host.starts_with("https://")) {
                 return Err(format!("{}: host 要以 http:// 或 https:// 开头", item.name));
             }
@@ -278,24 +334,31 @@ impl Config {
                 }
             }
         }
-        let mut ports: Vec<u16> = self
-            .emby_servers
-            .iter()
-            .filter(|item| item.switch)
-            .map(|item| item.proxy_port)
-            .collect();
-        ports.sort_unstable();
-        ports.dedup();
-        let enabled = self.emby_servers.iter().filter(|item| item.switch).count();
-        if ports.len() != enabled {
+        let mut ports = HashSet::new();
+        if self.enabled().any(|item| !ports.insert(item.proxy_port)) {
             return Err("两台启用中的服务器用了同一个反代端口".into());
         }
         Ok(())
     }
 
-    pub fn enabled(&self) -> impl Iterator<Item = &EmbyServer> {
-        self.emby_servers.iter().filter(|item| item.switch)
+    pub fn enabled(&self) -> impl Iterator<Item = &MediaServer> {
+        self.emby_servers.iter().filter(|item| item.is_enabled())
     }
+}
+
+fn base_path(address: &str) -> String {
+    Url::parse(address)
+        .map(|url| url.path().trim_end_matches('/').to_owned())
+        .unwrap_or_default()
+}
+
+/// Environment variable names from before the rename are accepted during upgrades.
+pub fn env_setting(name: &str) -> Option<String> {
+    ["YINGDU", "PLEY302"].into_iter().find_map(|prefix| {
+        std::env::var(format!("{prefix}_{name}"))
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    })
 }
 
 /// Enough of the cookie to recognise it, never enough to use it.
@@ -330,6 +393,45 @@ pub fn mask_cookie(cookie: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_legacy_servers_and_keeps_retired_pley_disabled() {
+        let config: Config = serde_yaml::from_str(
+            r#"
+server:
+  file_id_cache_file: /data/existing.sqlite3
+emby_servers:
+  - name: pley
+    host: http://old.example
+    proxy_port: 8098
+  - name: Existing Emby
+    host: http://emby.example
+    proxy_port: 8098
+    management_api_key: fixture-key
+  - name: New Jellyfin
+    kind: jellyfin
+    host: http://jellyfin.example/jellyfin
+    proxy_port: 8099
+"#,
+        )
+        .unwrap();
+        config.check().unwrap();
+        assert_eq!(config.emby_servers[0].kind(), MediaServerKind::RetiredPley);
+        assert_eq!(
+            config.enabled().map(MediaServer::kind).collect::<Vec<_>>(),
+            [MediaServerKind::Emby, MediaServerKind::Jellyfin],
+        );
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(yaml.contains("media_servers:"));
+        let restored: Config = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(restored.server.file_id_cache_file, "/data/existing.sqlite3");
+        assert_eq!(
+            restored.emby_servers[1].management_api_key.as_deref(),
+            Some("fixture-key")
+        );
+        assert_eq!(restored.emby_servers[2].upstream_base_path(), "/jellyfin");
+        assert_eq!(restored.enabled().count(), 2);
+    }
 
     #[test]
     fn legacy_shared_and_assigned_playback_settings_are_ignored() {
