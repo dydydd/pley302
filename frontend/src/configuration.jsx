@@ -221,7 +221,7 @@ function Settings({ settings, onEdit, canManageCredentials }) {
     {canManageCredentials && <section className="settings-row">
       <div className="settings-row-info">
         <h2>MoviePilot 自动化</h2>
-        <p className="muted">对接 MoviePilot v3，用于求片自动下载与连载剧缺集补全。</p>
+        <p className="muted">对接 MoviePilot v3，处理审批通过的求片并提供下载进度。</p>
       </div>
       <div className="panel"><div className="panel-body form-stack">
         <div className="form-grid">
@@ -233,12 +233,6 @@ function Settings({ settings, onEdit, canManageCredentials }) {
             <input type="password" autoComplete="new-password" value={automation.moviepilot_key ?? ''}
               onChange={(event) => setAutomation('moviepilot_key', event.target.value)} />
           </Field>
-        </div>
-        <div className="settings-toggle-block">
-          <Check checked={Boolean(automation.auto_repair)} onChange={(event) => setAutomation('auto_repair', event.target.checked)}>
-            自动补全扫描到的缺集
-          </Check>
-          <p className="muted">开启后，扫描发现的缺集会自动按季交给 MoviePilot。求片仍需要管理员审批。</p>
         </div>
       </div></div>
     </section>}

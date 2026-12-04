@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Activity, ArrowUpRight, Bell, ChartNoAxesColumn, Cloud, Film, Gauge, LayoutGrid, Link2,
-  ListVideo, RefreshCw, ScanSearch, Server, Settings2, Terminal, Users, Wifi,
+  ListVideo, RefreshCw, Server, Settings2, Terminal, Users, Wifi,
 } from 'lucide-react';
 import {
   Badge, Button, Empty, Feedback, Metric, PageHeading, Panel, ResourceState, Shell,
@@ -11,7 +11,6 @@ import { Announcements, Cache, Requests, WatchStatistics, cacheEntries, redirect
 import { Logs } from './logs.jsx';
 import { Configuration, savePayload } from './configuration.jsx';
 import { adminApi, returnToPortal } from './admin-api.js';
-import { MissingEpisodes } from './media-automation.jsx';
 import { UserManagement } from './user-management.jsx';
 
 const settingsPath = '/api/v1/settings';
@@ -24,7 +23,6 @@ const groups = [
     { id: 'overview', label: '概览', icon: LayoutGrid },
     { id: 'activity', label: '观影统计', icon: ChartNoAxesColumn },
     { id: 'requests', label: '求片管理', icon: ListVideo },
-    { id: 'missing', label: '缺集工单', icon: ScanSearch, localOnly: true },
     { id: 'announcements', label: '全站公告', icon: Bell },
     { id: 'logs', label: '实时日志', icon: Terminal },
   ] },
@@ -274,7 +272,6 @@ function AdminWorkspace({ user, theme }) {
     {page === 'overview' && <Overview health={health} cache={cache} config={config} onRefresh={refresh} onNavigate={navigate} />}
     {page === 'activity' && <WatchStatistics local={!user.media} theme={theme.theme} />}
     {page === 'requests' && <Requests />}
-    {page === 'missing' && !user.media && <MissingEpisodes onSettings={() => navigate('settings')} onServers={() => navigate('servers')} />}
     {page === 'users' && !user.media && <UserManagement onServers={() => navigate('servers')} onSettings={() => navigate('settings')} />}
     {page === 'announcements' && <Announcements />}
     <Logs active={page === 'logs'} />

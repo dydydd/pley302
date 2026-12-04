@@ -164,7 +164,6 @@ impl Default for EmbyServer {
 pub struct MediaAutomation {
     pub moviepilot_url: String,
     pub moviepilot_key: String,
-    pub auto_repair: bool,
 }
 
 impl MediaAutomation {

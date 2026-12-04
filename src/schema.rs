@@ -243,3 +243,39 @@ diesel::table! {
 }
 
 diesel::allow_tables_to_appear_in_same_query!(tracked_episodes, portal_favorites);
+
+diesel::table! {
+    media_archive_history (id) {
+        id -> Text,
+        batch -> Text,
+        action -> Text,
+        status -> Text,
+        title -> Text,
+        kind -> Nullable<Text>,
+        tmdb_id -> Nullable<BigInt>,
+        source -> Text,
+        mount -> Text,
+        target -> Text,
+        strm -> Nullable<Text>,
+        strm_status -> Nullable<Text>,
+        moved -> Bool,
+        error -> Nullable<Text>,
+        started_at -> BigInt,
+        finished_at -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
+    media_archive_queue (id) {
+        id -> Text,
+        scope -> Text,
+        path -> Text,
+        fingerprint -> Text,
+        phase -> Text,
+        reason -> Text,
+        attempts -> Integer,
+        due_at -> BigInt,
+        updated_at -> BigInt,
+        checkpoint -> Nullable<Text>,
+    }
+}

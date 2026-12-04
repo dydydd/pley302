@@ -486,7 +486,7 @@ pub fn settings_view(config: &Config) -> Value {
         "media_automation": {
             "moviepilot_url": config.media_automation.moviepilot_url,
             "moviepilot_key_set": !config.media_automation.moviepilot_key.trim().is_empty(),
-            "auto_repair": config.media_automation.auto_repair,
+            "auto_repair": false,
         },
         "tmdb_token_set": !config.tmdb_token.trim().is_empty()
             || std::env::var("PLEY302_TMDB_TOKEN").is_ok_and(|value| !value.trim().is_empty()),
@@ -524,9 +524,6 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                 return Err("MoviePilot API Key 格式无效".into());
             }
             settings.moviepilot_key = key.into();
-        }
-        if let Some(enabled) = automation.get("auto_repair").and_then(Value::as_bool) {
-            settings.auto_repair = enabled;
         }
     }
     if let Some(server) = payload.get("server").and_then(Value::as_object) {

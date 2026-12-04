@@ -1,11 +1,11 @@
-//! Connect approved requests and missing episodes to MoviePilot and verify local inventory.
+//! Connect approved requests to MoviePilot and synchronize the favorites calendar.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -93,7 +93,7 @@ impl Coordinator {
 
 pub(crate) fn spawn(runtime: &Arc<Runtime>) {
     spawn_downloads(runtime);
-    spawn_scans(runtime);
+    spawn_calendar_sync(runtime);
     let runtime = Arc::downgrade(runtime);
     tokio::spawn(async move {
         let mut interval = time::interval(Duration::from_millis(TICK_MS as u64));
@@ -118,7 +118,7 @@ pub(crate) fn spawn(runtime: &Arc<Runtime>) {
     });
 }
 
-fn spawn_scans(runtime: &Arc<Runtime>) {
+fn spawn_calendar_sync(runtime: &Arc<Runtime>) {
     let runtime = Arc::downgrade(runtime);
     tokio::spawn(async move {
         let mut interval = time::interval(Duration::from_millis(TICK_MS as u64));
@@ -144,9 +144,9 @@ fn spawn_scans(runtime: &Arc<Runtime>) {
                     continue;
                 }
                 let emby = LibraryFeed::new(host, &token);
-                if let Err(err) = scan_library(&runtime.library(), host, &emby, &tmdb, force).await
+                if let Err(err) = sync_calendar(&runtime.library(), host, &emby, &tmdb, force).await
                 {
-                    tracing::warn!(port = server.proxy_port, %err, "missing episode scan");
+                    tracing::warn!(port = server.proxy_port, %err, "favorites calendar sync");
                 }
             }
         }
@@ -205,17 +205,6 @@ async fn sync_server(
             )
         });
         db.note_automation(&job, state, &message, target.as_ref(), watch::now_ms())?;
-    }
-    verify_repairs(&db, host, &emby).await?;
-    if let Some(pilot) = pilot {
-        repair(
-            &db,
-            host,
-            &emby,
-            &pilot,
-            config.media_automation.auto_repair,
-        )
-        .await?;
     }
     Ok(())
 }
@@ -342,7 +331,7 @@ async fn dispatch(
     Ok(())
 }
 
-async fn scan_library(
+async fn sync_calendar(
     db: &Library,
     host: &str,
     emby: &LibraryFeed<'_>,
@@ -408,65 +397,18 @@ async fn scan_library(
     }
 }
 
-async fn verify_repairs(db: &Library, host: &str, emby: &LibraryFeed<'_>) -> Result<(), String> {
-    for repair in db.submitted_repairs(host)? {
-        match emby.episodes(&repair.series_id, repair.season).await {
-            Ok(episodes) => db.confirm_repair(host, &repair, &episodes, watch::now_ms())?,
-            Err(err) => {
-                tracing::warn!(tmdb_id = repair.tmdb_id, %err, "episode inventory check");
-                db.confirm_repair(host, &repair, &HashSet::new(), watch::now_ms())?;
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn repair(
-    db: &Library,
-    host: &str,
-    emby: &LibraryFeed<'_>,
-    pilot: &MoviePilot<'_>,
-    automatic: bool,
-) -> Result<(), String> {
-    let date = today();
-    for target in db.repair_targets(host, date, automatic, watch::now_ms() - 24 * HOUR_MS)? {
-        let numbers = match emby.episodes(&target.series_id, target.season).await {
-            Ok(numbers) => numbers,
-            Err(err) => {
-                tracing::warn!(tmdb_id = target.tmdb_id, %err, "episode inventory check before dispatch");
-                continue;
-            }
-        };
-        db.confirm_repair(host, &target, &numbers, watch::now_ms())?;
-        if !db.has_missing_episodes(host, &target, date)? {
-            continue;
-        }
-        let submission = Subscription {
-            kind: MediaKind::Tv,
-            tmdb_id: target.tmdb_id,
-            season: Some(target.season),
-        };
-        let state = match dispatch(db, pilot, submission).await {
-            Ok(()) => JobState::Submitted,
-            Err(err) => {
-                tracing::warn!(tmdb_id = target.tmdb_id, season = target.season, %err, "MoviePilot episode dispatch");
-                JobState::Error
-            }
-        };
-        db.mark_repair(host, (target.tmdb_id, target.season), date, state)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn routes() -> Router<Arc<Runtime>> {
     Router::new()
         .route("/api/v1/media-automation/servers", get(servers))
         .route("/api/v1/media-automation/check", post(check))
         .route("/api/v1/media-automation/scan", post(scan))
-        .route("/api/v1/media-automation/missing/{port}", get(missing))
+        .route(
+            "/api/v1/media-automation/missing/{port}",
+            get(retired_repairs),
+        )
         .route(
             "/api/v1/media-automation/repair/{port}/{tmdb}/{season}",
-            post(queue),
+            post(retired_repairs),
         )
         .route("/api/portal/calendar", get(calendar))
 }
@@ -491,7 +433,7 @@ async fn servers(
     Ok(Json(json!({
         "items": items, "tmdb_configured": runtime.tmdb().is_configured(),
         "moviepilot_configured": MoviePilot::configured(&config.media_automation).is_some(),
-        "auto_repair": config.media_automation.auto_repair
+        "auto_repair": false
     })))
 }
 
@@ -512,67 +454,9 @@ async fn scan(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiRes
     Ok(Json(json!({"queued": true})))
 }
 
-fn server_for_port(config: &Config, port: u16) -> ApiResult<&EmbyServer> {
-    config
-        .enabled()
-        .find(|server| server.proxy_port == port)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "找不到启用中的媒体服务器"))
-}
-
-#[derive(Deserialize)]
-struct MissingQuery {
-    page: Option<i64>,
-    resolved: Option<bool>,
-}
-
-async fn missing(
-    State(runtime): State<Arc<Runtime>>,
-    headers: HeaderMap,
-    Path(port): Path<u16>,
-    Query(query): Query<MissingQuery>,
-) -> ApiResult<Json<Value>> {
+async fn retired_repairs(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResult<()> {
     require_local_admin(&runtime, &headers)?;
-    let config = runtime.config();
-    let host = server_for_port(&config, port)?.host.trim_end_matches('/');
-    let page = query.page.unwrap_or(1).clamp(1, 10000);
-    let (total, items) = runtime
-        .library()
-        .missing_page(host, today(), page, query.resolved.unwrap_or(false))
-        .map_err(ApiError::storage)?;
-    Ok(Json(json!({"items": items, "total": total, "page": page})))
-}
-
-async fn queue(
-    State(runtime): State<Arc<Runtime>>,
-    headers: HeaderMap,
-    Path((port, tmdb, season)): Path<(u16, i64, i32)>,
-) -> ApiResult<Json<Value>> {
-    require_local_admin(&runtime, &headers)?;
-    let config = runtime.config();
-    let server = server_for_port(&config, port)?;
-    if runtime.management_key(server)?.is_empty() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, NO_EMBY_KEY));
-    }
-    if MoviePilot::configured(&config.media_automation).is_none() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, NO_MOVIEPILOT));
-    }
-    let changed = runtime
-        .library()
-        .mark_repair(
-            server.host.trim_end_matches('/'),
-            (tmdb, season),
-            today(),
-            JobState::Queued,
-        )
-        .map_err(ApiError::storage)?;
-    if changed == 0 {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "本季没有可以提交的缺集",
-        ));
-    }
-    runtime.media_sync.wake();
-    Ok(Json(json!({"queued": changed})))
+    Err(ApiError::new(StatusCode::GONE, "缺集管理已下线"))
 }
 
 #[derive(Deserialize)]
@@ -639,13 +523,14 @@ mod tests {
     use axum::http::header;
     use axum::response::{IntoResponse, Response};
     use axum::routing::any;
-    use diesel::RunQueryDsl;
+    use diesel::prelude::*;
     use diesel::sql_types::Text;
     use tokio::net::TcpListener;
     use tower::ServiceExt;
 
     use super::*;
     use crate::admin;
+    use crate::schema::tracked_episodes;
 
     const ADMIN: &str = "automation-test-admin";
 
@@ -684,18 +569,12 @@ mod tests {
                 let body = to_bytes(request.into_body(), 2048).await.unwrap();
                 let data: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(data["media_source"], "themoviedb");
-                match data["media_id"].as_str() {
-                    Some("19") => assert_eq!(data["type"], "电影"),
-                    Some("42") => {
-                        assert_eq!(data["type"], "电视剧");
-                        assert_eq!(data["season"], 2);
-                    }
-                    _ => panic!("unexpected subscription"),
-                }
+                assert_eq!(data["media_id"], "19");
+                assert_eq!(data["type"], "电影");
                 let id = state.added.fetch_add(1, Ordering::Relaxed) + 1;
                 json!({"success":true,"data":{"id":id}})
             }
-            "/api/v1/subscribe/search/1" | "/api/v1/subscribe/search/2" => {
+            "/api/v1/subscribe/search/1" => {
                 assert_eq!(request.method(), "POST");
                 assert_eq!(request.headers()["X-API-KEY"], "pilot-test");
                 state.searched.fetch_add(1, Ordering::Relaxed);
@@ -793,7 +672,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approved_downloads_and_missing_episodes_close_only_after_emby_import() {
+    async fn approved_downloads_and_calendar_follow_emby_without_missing_repairs() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Upstream::default());
@@ -827,11 +706,17 @@ mod tests {
         let missing = format!("/api/v1/media-automation/missing/{port}");
         let repair = format!("/api/v1/media-automation/repair/{port}/42/2");
         let emby = LibraryFeed::new(&host, "emby-test");
-        scan_library(&db, &host, &emby, &tmdb, true).await.unwrap();
+        sync_calendar(&db, &host, &emby, &tmdb, true).await.unwrap();
         assert_eq!(state.added.load(Ordering::Relaxed), 0);
-        let data = call(&app, "GET", &missing, ADMIN, Value::Null).await.2;
-        assert_eq!(data["total"], 1);
-        assert_eq!(data["items"][0]["episode"], 2);
+        let legacy_repair = tracked_episodes::table.find((&host, 42_i64, 2_i32, 2_i32));
+        diesel::update(legacy_repair)
+            .set(tracked_episodes::repair_state.eq("queued"))
+            .execute(&mut *db.lock().unwrap())
+            .unwrap();
+        assert_eq!(
+            call(&app, "GET", &missing, ADMIN, Value::Null).await.0,
+            StatusCode::GONE
+        );
         assert_eq!(
             call(
                 &app,
@@ -855,21 +740,19 @@ mod tests {
         .await;
         assert_eq!(approval.2["automation_status"], "queued");
         assert_eq!(
-            call(&app, "POST", &repair, ADMIN, Value::Null).await.2["queued"],
-            1
+            call(&app, "POST", &repair, ADMIN, Value::Null).await.0,
+            StatusCode::GONE
         );
         for _ in 0..2 {
             sync_server(&runtime, &config, server, &tmdb).await.unwrap();
         }
-        assert_eq!(state.added.load(Ordering::Relaxed), 2);
-        assert_eq!(state.searched.load(Ordering::Relaxed), 2);
+        assert_eq!(state.added.load(Ordering::Relaxed), 1);
+        assert_eq!(state.searched.load(Ordering::Relaxed), 1);
         let queue = call(&app, "GET", "/api/v1/requests", ADMIN, Value::Null)
             .await
             .2;
         assert_eq!(queue["items"][1]["status"], "approved");
         assert_eq!(queue["items"][1]["automation_status"], "submitted");
-        let data = call(&app, "GET", &missing, ADMIN, Value::Null).await.2;
-        assert_eq!(data["items"][0]["repair_state"], "submitted");
 
         let login = call(
             &app,
@@ -949,17 +832,13 @@ mod tests {
             .2;
         assert_eq!(personal["items"][1]["downloads"], json!([]));
         assert!(!db.watches_downloads().unwrap());
-        let data = call(
-            &app,
-            "GET",
-            &format!("{missing}?resolved=true"),
-            ADMIN,
-            Value::Null,
-        )
-        .await
-        .2;
-        assert_eq!(data["total"], 1);
-        assert_eq!(data["items"][0]["repair_state"], "fulfilled");
+        sync_calendar(&db, &host, &emby, &tmdb, true).await.unwrap();
+        let episode = legacy_repair
+            .select((tracked_episodes::available, tracked_episodes::repair_state))
+            .first::<(bool, String)>(&mut *db.lock().unwrap())
+            .unwrap();
+        assert_eq!(episode, (true, "queued".into()));
+        assert_eq!(state.added.load(Ordering::Relaxed), 1);
 
         let calendar_path = "/api/portal/calendar";
         let before = call(&app, "GET", calendar_path, alice, Value::Null).await;
@@ -1128,7 +1007,9 @@ mod tests {
         let throttle = TmdbThrottle::default();
         let tmdb = Tmdb::new(&http, "fake-token".into(), &throttle).with_origin(&host);
         let emby = LibraryFeed::new(&host, "fake-emby");
-        scan_library(&db, &host, &emby, &tmdb, false).await.unwrap();
+        sync_calendar(&db, &host, &emby, &tmdb, false)
+            .await
+            .unwrap();
 
         let paused = db.scan_progress(&host).unwrap().unwrap();
         assert_eq!(paused.next_offset, 1);
@@ -1141,7 +1022,7 @@ mod tests {
 
         let restarted = TmdbThrottle::default();
         let tmdb = Tmdb::new(&http, "fake-token".into(), &restarted).with_origin(&host);
-        scan_library(&db, &host, &emby, &tmdb, true).await.unwrap();
+        sync_calendar(&db, &host, &emby, &tmdb, true).await.unwrap();
         assert_eq!(&*state.offsets.lock().await, &[0]);
         {
             let paths = state.paths.lock().await;
@@ -1162,14 +1043,21 @@ mod tests {
         )
         .unwrap();
         state.rate_limited.store(false, Ordering::Relaxed);
-        scan_library(&db, &host, &emby, &tmdb, false).await.unwrap();
+        sync_calendar(&db, &host, &emby, &tmdb, false)
+            .await
+            .unwrap();
         assert_eq!(&*state.offsets.lock().await, &[0, 1]);
         let complete = db.scan_progress(&host).unwrap().unwrap();
         assert_ne!(complete.last_scan, 0);
         assert_eq!(complete.next_offset, 0);
         assert!(complete.error.is_empty());
-        let (count, _) = db.missing_page(&host, today(), 1, false).unwrap();
-        assert_eq!(count, 1);
+        let (available, state) = tracked_episodes::table
+            .find((&host, 42_i64, 2_i32, 1_i32))
+            .select((tracked_episodes::available, tracked_episodes::repair_state))
+            .first::<(bool, String)>(&mut *db.lock().unwrap())
+            .unwrap();
+        assert!(!available);
+        assert!(state.is_empty());
         task.abort();
     }
 }

@@ -5,6 +5,7 @@ use diesel::dsl::sql;
 use diesel::prelude::*;
 use diesel::result::Error as DbError;
 use diesel::sql_types::{Nullable, Text};
+use diesel::upsert::excluded;
 use serde::{Deserialize, Serialize};
 
 use crate::library::Library;
@@ -88,13 +89,6 @@ pub(crate) struct ScanProgress {
     pub next_at: i64,
     pub last_scan: i64,
     pub error: String,
-}
-
-#[derive(Queryable)]
-pub(crate) struct RepairTarget {
-    pub tmdb_id: i64,
-    pub season: i32,
-    pub series_id: String,
 }
 
 impl Library {
@@ -293,21 +287,8 @@ impl Library {
         let mut conn = self.lock()?;
         conn.immediate_transaction(|conn| {
             for item in &season.episodes {
-                let key = (server, series.tmdb_id, season.number, item.number);
                 let present = available.contains(&item.number);
-                let previous = episodes::table
-                    .find(key)
-                    .select((episodes::available, episodes::repair_state))
-                    .first::<(bool, String)>(conn)
-                    .optional()?;
-                let state = match previous {
-                    Some((false, state)) if present && !state.is_empty() => {
-                        JobState::Fulfilled.value().to_owned()
-                    }
-                    Some((old, state)) if old == present => state,
-                    _ => String::new(),
-                };
-                diesel::replace_into(episodes::table)
+                diesel::insert_into(episodes::table)
                     .values((
                         episodes::server.eq(server),
                         episodes::tmdb_id.eq(series.tmdb_id),
@@ -318,8 +299,22 @@ impl Library {
                         episodes::episode_title.eq(&item.title),
                         episodes::air_date.eq(item.date.to_string()),
                         episodes::available.eq(present),
-                        episodes::repair_state.eq(state),
                         episodes::checked_at.eq(now),
+                    ))
+                    .on_conflict((
+                        episodes::server,
+                        episodes::tmdb_id,
+                        episodes::season,
+                        episodes::episode,
+                    ))
+                    .do_update()
+                    .set((
+                        episodes::series_id.eq(excluded(episodes::series_id)),
+                        episodes::series_title.eq(excluded(episodes::series_title)),
+                        episodes::episode_title.eq(excluded(episodes::episode_title)),
+                        episodes::air_date.eq(excluded(episodes::air_date)),
+                        episodes::available.eq(excluded(episodes::available)),
+                        episodes::checked_at.eq(excluded(episodes::checked_at)),
                     ))
                     .execute(conn)?;
             }
@@ -383,174 +378,5 @@ impl Library {
                 })
             })
             .collect())
-    }
-
-    pub(crate) fn missing_page(
-        &self,
-        server: &str,
-        today: NaiveDate,
-        page: i64,
-        resolved: bool,
-    ) -> Result<(i64, Vec<EpisodeRow>), String> {
-        let mut conn = self.lock()?;
-        let date = today.to_string();
-        let query = || {
-            let filter = episodes::table
-                .filter(episodes::server.eq(server))
-                .filter(episodes::air_date.lt(&date))
-                .into_boxed();
-            if resolved {
-                filter
-                    .filter(episodes::available.eq(true))
-                    .filter(episodes::repair_state.eq(JobState::Fulfilled.value()))
-            } else {
-                filter.filter(episodes::available.eq(false))
-            }
-        };
-        let total = query()
-            .count()
-            .get_result(&mut *conn)
-            .map_err(|err| err.to_string())?;
-        let rows = query()
-            .select((
-                episodes::tmdb_id,
-                episodes::season,
-                episodes::episode,
-                episodes::series_id,
-                episodes::series_title,
-                episodes::episode_title,
-                episodes::air_date,
-                episodes::available,
-                episodes::repair_state,
-            ))
-            .order((
-                episodes::air_date.desc(),
-                episodes::series_title.asc(),
-                episodes::episode.asc(),
-            ))
-            .limit(30)
-            .offset((page - 1) * 30)
-            .load(&mut *conn)
-            .map_err(|err| err.to_string())?;
-        Ok((total, rows))
-    }
-
-    pub(crate) fn repair_targets(
-        &self,
-        server: &str,
-        today: NaiveDate,
-        automatic: bool,
-        freshness: i64,
-    ) -> Result<Vec<RepairTarget>, String> {
-        let mut conn = self.lock()?;
-        let rows = episodes::table
-            .filter(episodes::server.eq(server))
-            .filter(episodes::available.eq(false))
-            .filter(episodes::air_date.lt(today.to_string()))
-            .into_boxed();
-        let rows = if automatic {
-            rows.filter(
-                episodes::repair_state
-                    .eq(JobState::Queued.value())
-                    .or(episodes::repair_state
-                        .eq("")
-                        .and(episodes::checked_at.ge(freshness))),
-            )
-        } else {
-            rows.filter(episodes::repair_state.eq(JobState::Queued.value()))
-        };
-        rows.select((episodes::tmdb_id, episodes::season, episodes::series_id))
-            .distinct()
-            .order((episodes::tmdb_id, episodes::season))
-            .limit(8)
-            .load(&mut *conn)
-            .map_err(|err| err.to_string())
-    }
-
-    pub(crate) fn submitted_repairs(&self, server: &str) -> Result<Vec<RepairTarget>, String> {
-        let mut conn = self.lock()?;
-        episodes::table
-            .filter(episodes::server.eq(server))
-            .filter(episodes::available.eq(false))
-            .filter(episodes::repair_state.eq(JobState::Submitted.value()))
-            .group_by((episodes::tmdb_id, episodes::season, episodes::series_id))
-            .select((episodes::tmdb_id, episodes::season, episodes::series_id))
-            .order(diesel::dsl::min(episodes::checked_at).asc())
-            .limit(8)
-            .load(&mut *conn)
-            .map_err(|err| err.to_string())
-    }
-
-    pub(crate) fn confirm_repair(
-        &self,
-        server: &str,
-        target: &RepairTarget,
-        available: &HashSet<i32>,
-        now: i64,
-    ) -> Result<(), String> {
-        let mut conn = self.lock()?;
-        conn.immediate_transaction(|conn| {
-            let rows = || {
-                episodes::table
-                    .filter(episodes::server.eq(server))
-                    .filter(episodes::tmdb_id.eq(target.tmdb_id))
-                    .filter(episodes::season.eq(target.season))
-                    .filter(episodes::series_id.eq(&target.series_id))
-                    .filter(episodes::available.eq(false))
-            };
-            diesel::update(rows().filter(episodes::episode.eq_any(available)))
-                .set((
-                    episodes::available.eq(true),
-                    episodes::repair_state.eq(JobState::Fulfilled.value()),
-                    episodes::checked_at.eq(now),
-                ))
-                .execute(conn)?;
-            diesel::update(rows().filter(episodes::repair_state.eq(JobState::Submitted.value())))
-                .set(episodes::checked_at.eq(now))
-                .execute(conn)?;
-            Ok::<_, DbError>(())
-        })
-        .map_err(|err| err.to_string())
-    }
-
-    pub(crate) fn has_missing_episodes(
-        &self,
-        server: &str,
-        target: &RepairTarget,
-        today: NaiveDate,
-    ) -> Result<bool, String> {
-        let mut conn = self.lock()?;
-        diesel::select(diesel::dsl::exists(
-            episodes::table
-                .filter(episodes::server.eq(server))
-                .filter(episodes::tmdb_id.eq(target.tmdb_id))
-                .filter(episodes::season.eq(target.season))
-                .filter(episodes::series_id.eq(&target.series_id))
-                .filter(episodes::available.eq(false))
-                .filter(episodes::air_date.lt(today.to_string())),
-        ))
-        .get_result(&mut *conn)
-        .map_err(|err| err.to_string())
-    }
-
-    pub(crate) fn mark_repair(
-        &self,
-        server: &str,
-        target: (i64, i32),
-        today: NaiveDate,
-        state: JobState,
-    ) -> Result<usize, String> {
-        let mut conn = self.lock()?;
-        diesel::update(
-            episodes::table
-                .filter(episodes::server.eq(server))
-                .filter(episodes::tmdb_id.eq(target.0))
-                .filter(episodes::season.eq(target.1))
-                .filter(episodes::available.eq(false))
-                .filter(episodes::air_date.lt(today.to_string())),
-        )
-        .set(episodes::repair_state.eq(state.value()))
-        .execute(&mut *conn)
-        .map_err(|err| err.to_string())
     }
 }
