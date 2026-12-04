@@ -1,9 +1,20 @@
-name: tests
+name: CI and Docker image
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/115-user-portal]
   pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   rust:
@@ -17,9 +28,9 @@ jobs:
       - name: format
         run: cargo fmt --all --check
       - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
   frontend:
     runs-on: ubuntu-latest
@@ -31,8 +42,84 @@ jobs:
       - name: Install pnpm
         run: npm install --global pnpm@11.25.0
       - name: Check embedded frontend
-        working-directory: frontend
         run: |
-          pnpm install --frozen-lockfile
-          pnpm run build
-          git diff --exit-code -- ../assets/app.js
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend run build
+          git diff --exit-code -- assets/app.js
+
+  image:
+    name: Build and test Linux ${{ matrix.arch }} image
+    if: github.event_name == 'push'
+    needs: [rust, frontend]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker build --platform "linux/$ARCH" --tag yingdu:ci \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+      - name: Check container health
+        run: |
+          container=$(docker run --detach --publish 127.0.0.1::15896 \
+            --mount "type=bind,source=$PWD/config.example.yaml,target=/data/config.yaml,readonly" yingdu:ci)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          if ! address=$(docker port "$container" 15896/tcp) ||
+            ! curl --fail --silent --show-error --max-time 3 --retry 15 \
+              --retry-delay 1 --retry-connrefused "http://$address/api/v1/health"; then
+            docker logs "$container"
+            exit 1
+          fi
+      - name: Push platform image
+        env:
+          ARCH: ${{ matrix.arch }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/yingdu:sha-$GITHUB_SHA-$ARCH"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag yingdu:ci "$image"
+          docker push "$image"
+
+  publish:
+    name: Publish multi-platform image
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Publish image index to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/yingdu"
+          tag="sha-$GITHUB_SHA"
+          channel=preview
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            channel=latest
+          fi
+
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create --tag "$image:$tag" --tag "$image:$channel" \
+            "$image:$tag-amd64" "$image:$tag-arm64"
+          docker buildx imagetools inspect --raw "$image:$tag" | jq -e \
+            '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
+          docker buildx imagetools inspect "$image:$tag" | tee "$RUNNER_TEMP/yingdu-image.txt"
+          {
+            printf '```text\n'
+            cat "$RUNNER_TEMP/yingdu-image.txt"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"

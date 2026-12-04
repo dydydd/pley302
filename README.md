@@ -83,6 +83,17 @@ cargo build --release
 
 systemd 单元见 `deploy/yingdu.service`。
 
+### Docker 镜像
+
+GitHub Actions 在检查 Rust 和前端产物后，将 `linux/amd64` 和 `linux/arm64` 镜像发布到 GHCR。
+`main` 更新 `latest`，`codex/115-user-portal` 更新 `preview`。每次发布也提供 `sha-<完整提交 ID>` 标签。
+
+```bash
+docker pull ghcr.io/dydydd/yingdu:preview
+```
+
+运行镜像时将现有数据目录挂载到 `/data`，其中需包含 `config.yaml`。容器默认管理端口为 `15896`，示例配置的反代端口为 `8096`。
+
 ## 从 pley302 升级
 
 - 直接使用旧配置和原数据库路径。旧的 `emby_servers`、`PLEY302_CONFIG`、`PLEY302_TMDB_TOKEN` 仍可读取，新配置使用 `media_servers` 和 `YINGDU_*`。Docker 沿用原 `/data` 挂载。

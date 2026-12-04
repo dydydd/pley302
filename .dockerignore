@@ -1,3 +1,7 @@
-target
-.git
-media
+*
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!src/
+!assets/
+!migrations/
