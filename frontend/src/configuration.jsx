@@ -21,7 +21,7 @@ const toggles = {
 };
 
 export function savePayload(settings) {
-  const { server, p115 } = settings;
+  const { server, p115, guangya } = settings;
   const numbers = Object.fromEntries(numericFields.map(({ key, label, min = 0 }) => {
     const value = Number(server[key] || min);
     if (!Number.isSafeInteger(value) || value < min) throw new Error(label + '需要填写不小于 ' + min + ' 的整数。');
@@ -29,6 +29,7 @@ export function savePayload(settings) {
   }));
   return {
     tmdb_token: settings.tmdb_token?.trim() ?? '',
+    provider: settings.provider || '115',
     server: {
       admin_token: server.admin_token?.trim() ?? '',
       admin_username: server.admin_username?.trim() ?? '',
@@ -48,13 +49,22 @@ export function savePayload(settings) {
         enabled: Boolean(p115.rapid_upload?.enabled),
       },
     },
+    guangya: {
+      refresh_token: guangya?.refresh_token?.trim() ?? '',
+      access_token: guangya?.access_token?.trim() ?? '',
+      client_id: guangya?.client_id?.trim() ?? '',
+      user_agent: guangya?.user_agent?.trim() ?? '',
+      api: guangya?.api?.trim() ?? '',
+      account_api: guangya?.account_api?.trim() ?? '',
+      timeout: Number(guangya?.timeout || 20),
+    },
     emby_servers: settings.emby_servers,
   };
 }
 
 const pages = {
   servers: ['服务器', '管理媒体服务器、反代端口和路径规则。更改在「保存并应用」后生效。'],
-  p115: ['115 网盘', '配置共用账号、秒传小号及个人绑定。更改在「保存并应用」后生效。'],
+  p115: ['网盘', '115 与光鸭网盘二选一；切换后保存并应用即可生效。'],
   settings: ['设置', '管理控制台访问、TMDB 读取令牌与缓存参数。'],
 };
 
@@ -71,7 +81,7 @@ export function Configuration({ page, settings, resource, onEdit, saving, childr
   </>;
 }
 
-const defaultServer = { name: 'emby', host: 'http://127.0.0.1:8096', proxy_port: 8098, switch: true };
+const defaultServer = { name: 'emby', host: 'http://127.0.0.1:8096', proxy_port: 8098, strm_link: true, switch: true };
 
 function Servers({ servers, onEdit }) {
   const [editing, setEditing] = useState(null);
@@ -128,6 +138,7 @@ function ServerEditor({ server, isNew, onClose, onSave }) {
       local_filepath: fields.get('local_filepath'),
       direct_path: fields.get('direct_path'),
       library_roots: fields.get('library_roots'),
+      strm_link: fields.has('strm_link'),
       portal_admins: fields.get('portal_admins').split('\n').map((name) => name.trim()).filter(Boolean),
       switch: fields.has('switch'),
     });
@@ -154,6 +165,7 @@ function ServerEditor({ server, isNew, onClose, onSave }) {
         <Field label="strm 库目录" hint="扫描 .strm 文件，按文件名还原路径。">
           <textarea name="library_roots" rows={2} defaultValue={server.library_roots} />
         </Field>
+        <Check name="strm_link" defaultChecked={server.strm_link !== false}>读取 .strm 里的地址（关闭后只按普通路径处理）</Check>
         <Field label="面板管理员用户名" hint="每行填一个媒体服务器用户名，需与该账号的大小写一致。">
           <textarea name="portal_admins" rows={2} spellCheck={false} defaultValue={server.portal_admins?.join('\n')} />
         </Field>
@@ -208,6 +220,8 @@ function Settings({ settings, onEdit }) {
 
 function Drive({ settings, onEdit }) {
   const p115 = settings.p115;
+  const guangya = settings.guangya ?? {};
+  const provider = settings.provider || '115';
   const rapid = p115.rapid_upload ?? {};
   const update = (key, value, secondary = false) => onEdit((next) => {
     if (secondary) {
@@ -217,6 +231,25 @@ function Drive({ settings, onEdit }) {
   });
 
   return <div className="settings-stack">
+    <Panel title="网盘来源">
+      <div className="panel-body form-stack">
+        <Field label="同一时间启用的网盘" hint="切换来源会重建该网盘的目录索引，另一份配置会保留。">
+          <select value={provider} onChange={(event) => {
+            const value = event.target.value;
+            onEdit((next) => { next.provider = value; });
+          }}>
+            <option value="115">115 网盘</option>
+            <option value="guangya">光鸭网盘</option>
+          </select>
+        </Field>
+        <Feedback tone="info">
+          {provider === '115'
+            ? '当前使用 115：支持共用账号、秒传小号与按用户绑定。'
+            : '当前使用光鸭：使用 refresh_token 自动续期并获取直链；115 的秒传和按用户绑定暂不参与。'}
+        </Feedback>
+      </div>
+    </Panel>
+    {provider === '115' ? <div className="settings-stack">
     <div className="split-grid">
       <Panel title="115 主号" actions={<Configured status={p115.cookie_set} />}>
         <div className="panel-body form-stack">
@@ -249,6 +282,85 @@ function Drive({ settings, onEdit }) {
       </Panel>
     </div>
     <UserAccounts servers={settings.emby_servers} onEdit={onEdit} />
+    </div> : <GuangyaSettings guangya={guangya} onEdit={onEdit} />}
+  </div>;
+}
+
+function GuangyaSettings({ guangya, onEdit }) {
+  const update = (key, value) => onEdit((next) => {
+    next.guangya ??= {};
+    next.guangya[key] = value;
+  });
+
+  return <div className="settings-stack">
+    <div className="split-grid">
+      <Panel title="光鸭账号" actions={<Configured status={guangya.token_set} />}>
+        <div className="panel-body form-stack">
+          <Field label="刷新令牌（refresh_token）" hint={guangya.token_hint || '留空保留当前配置。'}>
+            <textarea value={guangya.refresh_token ?? ''} autoComplete="off" spellCheck={false} rows={3}
+              placeholder="从光鸭登录态中取得 refresh_token"
+              onChange={(event) => update('refresh_token', event.target.value)} />
+          </Field>
+          <Field label="访问令牌（access_token，可选）" hint={guangya.access_token_hint || '通常留空，服务会用刷新令牌自动换取。'}>
+            <textarea value={guangya.access_token ?? ''} autoComplete="off" spellCheck={false} rows={2}
+              onChange={(event) => update('access_token', event.target.value)} />
+          </Field>
+          <GuangyaConnectionTest guangya={guangya} />
+        </div>
+      </Panel>
+      <Panel title="接口">
+        <div className="panel-body form-stack">
+          <Field label="Client ID" hint="光鸭开放接口使用的客户端标识。">
+            <input value={guangya.client_id ?? ''} spellCheck={false} onChange={(event) => update('client_id', event.target.value)} />
+          </Field>
+          <Field label="API 地址">
+            <input value={guangya.api ?? ''} spellCheck={false} onChange={(event) => update('api', event.target.value)} />
+          </Field>
+          <Field label="账号 API 地址" hint="用于刷新 access_token。">
+            <input value={guangya.account_api ?? ''} spellCheck={false} onChange={(event) => update('account_api', event.target.value)} />
+          </Field>
+          <Field label="接口 User-Agent">
+            <textarea value={guangya.user_agent ?? ''} rows={2} onChange={(event) => update('user_agent', event.target.value)} />
+          </Field>
+          <Field label="请求超时（秒）">
+            <input type="number" min={1} value={guangya.timeout ?? 20}
+              onChange={(event) => update('timeout', Number(event.target.value))} />
+          </Field>
+        </div>
+      </Panel>
+    </div>
+    <Feedback>
+      路径替换与 115 相同：把媒体库路径映射到光鸭中的目录。切换网盘后旧索引会自动清空并重建。
+    </Feedback>
+  </div>;
+}
+
+function GuangyaConnectionTest({ guangya }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);
+
+  async function test() {
+    setBusy(true);
+    setResult(null);
+    try {
+      const { data } = await adminApi('/api/v1/guangya/test', { method: 'POST', body: {
+        refresh_token: guangya.refresh_token?.trim() ?? '',
+        access_token: guangya.access_token?.trim() ?? '',
+      } });
+      const roots = data.roots ?? [];
+      setResult(data.ok
+        ? { tone: 'success', message: '已连通' + (roots.length ? ' · 根目录 ' + roots.join(' / ') : '') }
+        : { tone: 'error', message: data.error || '未能连接光鸭。' });
+    } catch (error) {
+      setResult({ tone: 'error', message: error.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="connection-test">
+    <Button onClick={test} disabled={busy}>{busy ? '测试中…' : '测试连通'}</Button>
+    <Feedback tone={result?.tone}>{result?.message}</Feedback>
   </div>;
 }
 

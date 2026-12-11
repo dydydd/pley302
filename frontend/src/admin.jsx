@@ -25,7 +25,7 @@ const groups = [
   ] },
   { label: '配置', items: [
     { id: 'servers', label: '服务器', icon: Server },
-    { id: 'p115', label: '115 网盘', icon: Cloud },
+    { id: 'p115', label: '网盘', icon: Cloud },
     { id: 'cache', label: '直链缓存', icon: Link2 },
     { id: 'settings', label: '设置', icon: Settings2 },
   ] },
@@ -149,11 +149,14 @@ function AdminWorkspace({ user, theme }) {
 function Overview({ health, cache, config, onRefresh, onNavigate }) {
   const servers = health.data?.servers ?? [];
   const entries = cacheEntries(cache.data);
-  const cookieSet = config.data?.p115.cookie_set;
+  const provider = config.data?.provider || '115';
+  const driveReady = provider === 'guangya'
+    ? config.data?.guangya?.token_set
+    : config.data?.p115?.cookie_set;
   const uptime = health.data?.uptime_seconds;
 
   return <>
-    <PageHeading title="概览" description="监控反代服务、115 网盘和直链缓存的运行状态。"
+    <PageHeading title="概览" description="监控反代服务、网盘和直链缓存的运行状态。"
       actions={<Button icon={RefreshCw} onClick={onRefresh} disabled={health.loading}>刷新</Button>} />
     <div className="status-banner">
       <div className="status-copy">
@@ -169,7 +172,8 @@ function Overview({ health, cache, config, onRefresh, onNavigate }) {
     <div className="metric-row">
       <Metric label="监听端口" value={servers.map((server) => server.proxy_port).join(' / ') || '—'} icon={Server} />
       <Metric label="直链缓存" value={cache.data ? entries.length.toLocaleString() : '—'} icon={Link2} />
-      <Metric label="115 主号" value={cookieSet == null ? '—' : cookieSet ? '已配置' : '未配置'} icon={Cloud} />
+      <Metric label={provider === 'guangya' ? '光鸭账号' : '115 主号'}
+        value={driveReady == null ? '—' : driveReady ? '已配置' : '未配置'} icon={Cloud} />
     </div>
     {config.error && <Feedback>{config.error}</Feedback>}
     <div className="split-grid">

@@ -96,3 +96,20 @@ diesel::table! {
         updated_at -> BigInt,
     }
 }
+
+diesel::table! {
+    index_meta (key) {
+        key -> Text,
+        value -> Text,
+    }
+}
+
+diesel::table! {
+    drive_tokens (provider) {
+        provider -> Text,
+        seed -> Text,
+        access_token -> Text,
+        refresh_token -> Text,
+        updated_at -> BigInt,
+    }
+}

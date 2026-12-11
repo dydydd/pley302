@@ -16,13 +16,15 @@ use tokio::sync::oneshot;
 
 use crate::cache::{Redirects, Ttl};
 use crate::config::{
-    Config, EmbyServer, User115, mask_cookie, normalize_user_id, normalize_username,
+    Config, EmbyServer, Provider, User115, mask_cookie, normalize_user_id, normalize_username,
 };
+use crate::guangya::Guangya;
 use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
 use crate::portal;
 use crate::proxy::{self, Proxy};
 use crate::rapid115::Rapid115;
+use crate::resolver::Resolver;
 use crate::v115::V115;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -41,6 +43,7 @@ pub struct Runtime {
     library: RwLock<Arc<Library>>,
     settings_update: tokio::sync::Mutex<()>,
     pub(crate) http: reqwest::Client,
+    upstream_http: reqwest::Client,
     pub(crate) sessions: portal::Sessions,
     started: Instant,
 }
@@ -62,7 +65,12 @@ impl Runtime {
             library: RwLock::new(library),
             settings_update: tokio::sync::Mutex::new(()),
             http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_default(),
+            upstream_http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             started: Instant::now(),
@@ -106,6 +114,12 @@ impl Runtime {
             PathBuf::from(&shared.file_id_cache_file)
         };
         let library = Arc::new(Library::open(&library_path, shared.file_id_ttl)?);
+        if library.ensure_provider(config.provider().as_str())? {
+            tracing::info!(
+                "index cleared because the active drive changed to {}",
+                config.provider().as_str()
+            );
+        }
         let stats = library.stats();
         tracing::info!(
             "index: {} 目录 / {} 文件 / {} 旧记录",
@@ -116,11 +130,20 @@ impl Runtime {
         Ok(library)
     }
 
-    fn build_proxy(&self, config: &Config, server: &EmbyServer, v115: V115) -> Proxy {
+    fn build_proxy(
+        &self,
+        config: &Config,
+        server: &EmbyServer,
+        drive: Arc<dyn Resolver>,
+        login_library: Option<Arc<Library>>,
+    ) -> Proxy {
         let shared = &config.server;
-        let prefetch =
-            shared.prefetch && !config.p115.rapid_upload.enabled && !server.uses_user_115();
+        let private_115 = config.provider() == Provider::P115 && server.uses_user_115();
+        let prefetch = shared.prefetch
+            && !(config.provider() == Provider::P115 && config.p115.rapid_upload.enabled)
+            && !private_115;
         let mut index = StrmIndex::new(&server.roots());
+        index.set_enabled(server.strm_link);
         let count = index.refresh();
         tracing::info!("indexed {count} .strm files for {}", server.name);
         Proxy {
@@ -133,9 +156,11 @@ impl Runtime {
                 shared.max_cache_entries,
             ),
             playback: Ttl::new(shared.mediasources_cache_ttl),
-            login_names: Some(v115.library().clone()),
-            v115: Arc::new(v115),
+            login_names: login_library,
+            drive,
+            provider_115: config.provider() == Provider::P115,
             http: self.http.clone(),
+            upstream_http: self.upstream_http.clone(),
             rewrite_cors_js: shared.rewrite_cors_js,
             prefetch,
             verify: shared.verify_redirect,
@@ -146,9 +171,10 @@ impl Runtime {
         self: &Arc<Self>,
         config: &Config,
         server: &EmbyServer,
-        v115: V115,
+        drive: Arc<dyn Resolver>,
+        login_library: Option<Arc<Library>>,
     ) -> Result<(), String> {
-        let proxy = Arc::new(self.build_proxy(config, server, v115));
+        let proxy = Arc::new(self.build_proxy(config, server, drive, login_library));
         let app = proxy::app(proxy.clone());
         let address = format!("{}:{}", config.server.host, server.proxy_port);
         let socket: SocketAddr = address.parse().map_err(|err| format!("{address}: {err}"))?;
@@ -227,50 +253,65 @@ impl Runtime {
         if config.enabled().next().is_none() {
             return Ok(());
         }
-        let p115 = &config.p115;
         let shared = &config.server;
-        let rapid = p115.rapid_upload_scope()?.map(|scope| {
-            Arc::new(Rapid115::new(
-                &p115.rapid_upload.cookie,
-                &p115.rapid_upload.target_cid,
-                scope,
-            ))
-        });
-        for server in config.enabled() {
-            let accounts_by_id = server.user_115.iter().flatten().map(|(key, account)| {
-                (normalize_user_id(key).map(|id| format!("id:{id}")), account)
-            });
-            let accounts_by_name =
-                server
-                    .user_115_by_name
-                    .iter()
-                    .flatten()
-                    .map(|(key, account)| {
-                        (
-                            normalize_username(key).map(|name| format!("name:{name}")),
-                            account,
-                        )
-                    });
-            let mut users = HashMap::new();
-            for (key, account) in accounts_by_id.chain(accounts_by_name) {
-                let key = key.ok_or("Emby/Pley 用户绑定无效")?;
-                let scope = p115.copy_scope(&account.cookie, &account.target_cid)?;
-                users.insert(
-                    key,
-                    Arc::new(Rapid115::new(&account.cookie, &account.target_cid, scope)),
-                );
-            }
-            let v115 = V115::new(
-                &p115.cookie,
-                &p115.user_agent,
-                library.clone(),
+        if config.provider() == Provider::Guangya {
+            let drive: Arc<dyn Resolver> = Arc::new(Guangya::new(
+                &config.guangya,
+                library,
                 shared.url_reuse_seconds,
                 shared.url_share_limit,
                 shared.relist_guard_seconds,
-            )
-            .with_rapid_accounts(rapid.clone(), server.uses_user_115().then_some(users))
-            .with_personal_accounts(server.host.trim_end_matches('/'));
-            self.start_port(config, server, v115).await?;
+            ));
+            for server in config.enabled() {
+                self.start_port(config, server, drive.clone(), None).await?;
+            }
+        } else {
+            let p115 = &config.p115;
+            let rapid = p115.rapid_upload_scope()?.map(|scope| {
+                Arc::new(Rapid115::new(
+                    &p115.rapid_upload.cookie,
+                    &p115.rapid_upload.target_cid,
+                    scope,
+                ))
+            });
+            for server in config.enabled() {
+                let accounts_by_id = server.user_115.iter().flatten().map(|(key, account)| {
+                    (normalize_user_id(key).map(|id| format!("id:{id}")), account)
+                });
+                let accounts_by_name =
+                    server
+                        .user_115_by_name
+                        .iter()
+                        .flatten()
+                        .map(|(key, account)| {
+                            (
+                                normalize_username(key).map(|name| format!("name:{name}")),
+                                account,
+                            )
+                        });
+                let mut users = HashMap::new();
+                for (key, account) in accounts_by_id.chain(accounts_by_name) {
+                    let key = key.ok_or("Emby/Pley 用户绑定无效")?;
+                    let scope = p115.copy_scope(&account.cookie, &account.target_cid)?;
+                    users.insert(
+                        key,
+                        Arc::new(Rapid115::new(&account.cookie, &account.target_cid, scope)),
+                    );
+                }
+                let v115 = V115::new(
+                    &p115.cookie,
+                    &p115.user_agent,
+                    library.clone(),
+                    shared.url_reuse_seconds,
+                    shared.url_share_limit,
+                    shared.relist_guard_seconds,
+                )
+                .with_rapid_accounts(rapid.clone(), server.uses_user_115().then_some(users))
+                .with_personal_accounts(server.host.trim_end_matches('/'));
+                let login = v115.library().clone();
+                self.start_port(config, server, Arc::new(v115), Some(login))
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -287,6 +328,12 @@ impl Runtime {
         } else {
             Self::build_library(&new_config)?
         };
+        if library.ensure_provider(new_config.provider().as_str())? {
+            tracing::info!(
+                "index cleared because the active drive changed to {}",
+                new_config.provider().as_str()
+            );
+        }
         self.stop_all().await;
         if let Err(err) = self
             .start_with(&new_config, library.clone())
@@ -295,6 +342,9 @@ impl Runtime {
         {
             tracing::error!("could not apply the new configuration: {err}");
             self.stop_all().await;
+            if let Err(err) = library.ensure_provider(previous.provider().as_str()) {
+                tracing::error!("could not restore the previous drive index: {err}");
+            }
             if let Err(rollback) = self.start_with(&previous, previous_library).await {
                 tracing::error!("could not restore the previous configuration: {rollback}");
             }
@@ -394,6 +444,7 @@ pub fn settings_view(config: &Config) -> Value {
                 "local_filepath": item.local_filepath,
                 "direct_path": item.direct_path,
                 "library_roots": item.library_roots,
+                "strm_link": item.strm_link,
                 "portal_admins": item.portal_admins,
                 "user_115": user_accounts_view(item.user_115.as_ref()),
                 "user_115_by_name": user_accounts_view(item.user_115_by_name.as_ref()),
@@ -428,10 +479,30 @@ pub fn settings_view(config: &Config) -> Value {
                 "cookie_hint": mask_cookie(&config.p115.rapid_upload.cookie),
             },
         },
+        "provider": config.provider(),
+        "guangya": {
+            "token_set": config.guangya.configured(),
+            "token_hint": mask_secret(&config.guangya.refresh_token),
+            "access_token_set": !config.guangya.access_token.is_empty(),
+            "access_token_hint": mask_secret(&config.guangya.access_token),
+            "client_id": config.guangya.client_id,
+            "user_agent": config.guangya.user_agent,
+            "api": config.guangya.api,
+            "account_api": config.guangya.account_api,
+            "timeout": config.guangya.timeout,
+        },
         "emby_servers": servers,
         "tmdb_token_set": !config.tmdb_token.trim().is_empty()
             || std::env::var("PLEY302_TMDB_TOKEN").is_ok_and(|value| !value.trim().is_empty()),
     })
+}
+
+fn mask_secret(secret: &str) -> String {
+    if secret.is_empty() {
+        String::new()
+    } else {
+        format!("已设置（{} 字符）", secret.chars().count())
+    }
 }
 
 fn user_accounts_view(
@@ -600,6 +671,44 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
             }
         }
     }
+    if let Some(provider) = payload.get("provider").and_then(Value::as_str) {
+        next.provider = match provider.trim().to_ascii_lowercase().as_str() {
+            "115" | "p115" => Provider::P115,
+            "guangya" | "gyp" => Provider::Guangya,
+            other => return Err(format!("未知的网盘来源 {other:?}")),
+        };
+    }
+    if let Some(guangya) = payload.get("guangya").and_then(Value::as_object) {
+        if let Some(token) = guangya.get("refresh_token").and_then(Value::as_str) {
+            let token = token.trim();
+            if !token.is_empty() && token != "__keep__" {
+                next.guangya.refresh_token = token.to_string();
+            }
+        }
+        if let Some(token) = guangya.get("access_token").and_then(Value::as_str) {
+            let token = token.trim();
+            if token == "__clear__" {
+                next.guangya.access_token.clear();
+            } else if !token.is_empty() && token != "__keep__" {
+                next.guangya.access_token = token.to_string();
+            }
+        }
+        for (key, target) in [
+            ("client_id", &mut next.guangya.client_id),
+            ("user_agent", &mut next.guangya.user_agent),
+            ("api", &mut next.guangya.api),
+            ("account_api", &mut next.guangya.account_api),
+        ] {
+            if let Some(value) = guangya.get(key).and_then(Value::as_str)
+                && !value.trim().is_empty()
+            {
+                *target = value.trim().to_string();
+            }
+        }
+        if let Some(timeout) = guangya.get("timeout").and_then(Value::as_f64) {
+            next.guangya.timeout = timeout.max(1.0);
+        }
+    }
     if let Some(servers) = payload.get("emby_servers").and_then(Value::as_array) {
         let mut parsed = Vec::new();
         for entry in servers {
@@ -667,6 +776,10 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                 local_filepath: text("local_filepath"),
                 direct_path: text("direct_path"),
                 library_roots: text("library_roots"),
+                strm_link: entry
+                    .get("strm_link")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
                 portal_admins,
                 user_115,
                 user_115_by_name,
@@ -716,6 +829,7 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/settings", get(get_settings).post(put_settings))
         .route("/api/v1/p115/test", post(p115_test))
+        .route("/api/v1/guangya/test", post(guangya_test))
         .route("/api/v1/reverse/cache/url_cache", get(url_cache))
         .route("/api/v1/reverse/cache/clear_url_cache", post(clear_one))
         .route("/api/v1/reverse/cache/clear_all_url_cache", post(clear_all))
@@ -760,7 +874,7 @@ async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
                 .unwrap_or(0);
             let index = runtime
                 .proxy_for(item.proxy_port)
-                .map(|proxy| proxy.v115.stats());
+                .map(|proxy| proxy.drive.stats());
             json!({
                 "name": item.name,
                 "host": item.host,
@@ -898,6 +1012,44 @@ async fn p115_test(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
     Json(json!({"success": true, "data": runtime.test_cookie(&cookie).await})).into_response()
 }
 
+async fn guangya_test(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
+    }
+    let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let mut config = runtime.config().guangya;
+    if let Some(token) = payload.get("refresh_token").and_then(Value::as_str) {
+        let token = token.trim();
+        if !token.is_empty() && token != "__keep__" {
+            config.refresh_token = token.to_string();
+        }
+    }
+    if let Some(token) = payload.get("access_token").and_then(Value::as_str) {
+        let token = token.trim();
+        if !token.is_empty() && token != "__keep__" {
+            config.access_token = token.to_string();
+        }
+    }
+    if !config.configured() {
+        return Json(json!({
+            "success": true,
+            "data": {"ok": false, "error": "还没有配置光鸭令牌"}
+        }))
+        .into_response();
+    }
+    let probe = Guangya::new(
+        &config,
+        Arc::new(Library::memory(0).expect("memory index")),
+        runtime.config().server.url_reuse_seconds,
+        runtime.config().server.url_share_limit,
+        runtime.config().server.relist_guard_seconds,
+    );
+    Json(json!({"success": true, "data": probe.test().await})).into_response()
+}
+
 async fn url_cache(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
     if let Err(error) = authorize_request(&runtime, &request) {
         return error.into_response();
@@ -971,7 +1123,7 @@ async fn clear_index(State(runtime): State<Arc<Runtime>>, request: Request) -> R
         .filter(|item| item.switch)
     {
         if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
-            proxy.v115.clear_index();
+            proxy.drive.clear_index();
         }
     }
     Json(json!({"success": true, "message": "索引已清空"})).into_response()
@@ -990,7 +1142,7 @@ async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
         if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
             proxy.redirects.clear();
             proxy.playback.clear();
-            proxy.v115.clear();
+            proxy.drive.clear();
         }
     }
     Json(json!({"success": true, "message": "已清空所有缓存"})).into_response()
@@ -999,6 +1151,29 @@ async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_drive_choice_round_trips_and_hides_its_tokens() {
+        let mut config = Config::default();
+        config.emby_servers.push(EmbyServer::default());
+        config.guangya.refresh_token = "refresh-fixture".into();
+        let view = settings_view(&config);
+        assert_eq!(view["provider"], "115");
+        assert_eq!(view["guangya"]["token_set"], true);
+        assert!(!view["guangya"].to_string().contains("refresh-fixture"));
+
+        let next = config_from_payload(
+            &json!({
+                "provider": "guangya",
+                "guangya": {"client_id": "client-fixture"}
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(next.provider(), Provider::Guangya);
+        assert_eq!(next.guangya.client_id, "client-fixture");
+        assert_eq!(next.guangya.refresh_token, "refresh-fixture");
+    }
 
     #[test]
     fn per_user_cookie_stays_secret_and_survives_saving_a_masked_view() {

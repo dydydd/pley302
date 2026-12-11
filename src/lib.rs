@@ -1,4 +1,4 @@
-//! pley302: 302 redirects for a media library kept in 115.
+//! pley302: 302 redirects for a media library kept in 115 or Guangya.
 //!
 //! The Emby-compatible server keeps answering metadata; this service answers
 //! the play requests instead, with a redirect to the 115 edge, and the panel
@@ -8,6 +8,7 @@ pub mod admin;
 pub mod cache;
 pub mod config;
 pub mod emby;
+pub mod guangya;
 pub mod library;
 pub mod logs;
 pub mod mapping;

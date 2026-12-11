@@ -75,3 +75,27 @@ impl Resolver for crate::v115::V115 {
         crate::v115::V115::library(self).stats()
     }
 }
+
+#[async_trait]
+impl Resolver for crate::guangya::Guangya {
+    async fn resolve(
+        &self,
+        target: &Target,
+        user_agent: &str,
+        fresh: bool,
+    ) -> Result<String, String> {
+        crate::guangya::Guangya::resolve(self, target, user_agent, fresh).await
+    }
+
+    fn clear(&self) {
+        crate::guangya::Guangya::clear(self)
+    }
+
+    fn clear_index(&self) {
+        crate::guangya::Guangya::clear_index(self)
+    }
+
+    fn stats(&self) -> crate::library::Stats {
+        crate::guangya::Guangya::library(self).stats()
+    }
+}

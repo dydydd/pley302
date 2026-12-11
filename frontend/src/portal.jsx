@@ -130,8 +130,11 @@ export function PortalApp() {
 
   if (profile === undefined) return <p className="boot" role="status">正在检查登录状态…</p>;
   if (!profile) return <Login onLogin={() => enter(true)} theme={theme} />;
+  const groups = profile.provider === 'guangya'
+    ? [{ items: navigation[0].items.filter((item) => item.id !== 'account') }]
+    : navigation;
 
-  return <Shell label="用户面板" groups={navigation} page={page} onNavigate={(next) => { setError(''); setPage(next); }}
+  return <Shell label="用户面板" groups={groups} page={page} onNavigate={(next) => { setError(''); setPage(next); }}
     profile={profile} theme={theme} link={profile.role === 'admin' ? adminLink : undefined} onLogout={logout}>
     <Feedback>{error}</Feedback>
     {page === 'watch' && <Watch load={load} />}

@@ -62,8 +62,11 @@ pub struct Proxy {
     pub redirects: Redirects,
     pub playback: Ttl<Value>,
     pub login_names: Option<Arc<Library>>,
-    pub v115: Arc<dyn Resolver>,
+    pub drive: Arc<dyn Resolver>,
+    /// Whether 115 is the active drive, so its per-user bindings may apply.
+    pub provider_115: bool,
     pub http: reqwest::Client,
+    pub upstream_http: reqwest::Client,
     pub rewrite_cors_js: bool,
     pub prefetch: bool,
     pub verify: bool,
@@ -72,6 +75,10 @@ pub struct Proxy {
 impl Proxy {
     pub fn resolve(&self, path: &str) -> Target {
         mapping::resolve_media(&self.index, &self.mapping, path)
+    }
+
+    fn private_mode(&self) -> bool {
+        self.provider_115 && self.server.uses_user_115()
     }
 }
 
@@ -249,14 +256,14 @@ async fn playback_info(
     base.hash(&mut hasher);
     body.hash(&mut hasher);
     let key = format!("playback:{}:{:x}", item, hasher.finish());
-    let cacheable = !proxy.server.uses_user_115();
+    let cacheable = !proxy.private_mode();
     if cacheable && let Some(cached) = proxy.playback.get(&key) {
         return axum::Json(cached).into_response();
     }
 
     let payload: Option<Value> = body.and_then(|bytes| serde_json::from_slice(bytes).ok());
     let answer = match emby::playback_info(
-        &proxy.http,
+        &proxy.upstream_http,
         &proxy.server.host,
         item,
         query,
@@ -293,7 +300,7 @@ async fn playback_info(
             tokio::spawn(async move {
                 let target = proxy.resolve(&path);
                 if target.needs_115() {
-                    let _ = proxy.v115.resolve(&target, &agent, false).await;
+                    let _ = proxy.drive.resolve(&target, &agent, false).await;
                 }
             });
         }
@@ -330,7 +337,7 @@ async fn play(
     let wanted = query.get("MediaSourceId").cloned().unwrap_or_default();
     let token = api_key_from(query, headers);
     let pley_login = token.starts_with(PLEY_COMPAT_TOKEN_PREFIX);
-    let private = proxy.server.uses_user_115();
+    let private = proxy.private_mode();
     let has_personal = !token.is_empty()
         && proxy.login_names.as_ref().is_some_and(|library| {
             library.has_personal_accounts(proxy.server.host.trim_end_matches('/'))
@@ -398,7 +405,7 @@ async fn play(
         (query, headers)
     };
     let answer = match emby::playback_info(
-        &proxy.http,
+        &proxy.upstream_http,
         &proxy.server.host,
         item,
         upstream_query,
@@ -433,16 +440,16 @@ async fn play(
     let target = proxy.resolve(&path);
     let account_key = user.as_ref().and_then(|user| {
         let personal = format!("personal:{}", user.id);
-        if proxy.v115.has_user_account(&personal) {
+        if proxy.drive.has_user_account(&personal) {
             return Some(personal);
         }
         user.username
             .as_ref()
             .map(|name| format!("name:{name}"))
-            .filter(|key| proxy.v115.has_user_account(key))
+            .filter(|key| proxy.drive.has_user_account(key))
             .or_else(|| {
                 let key = format!("id:{}", user.id);
-                proxy.v115.has_user_account(&key).then_some(key)
+                proxy.drive.has_user_account(&key).then_some(key)
             })
     });
     if let Some(user) = &user {
@@ -470,7 +477,7 @@ async fn play(
         }
     }
     let mut url = match proxy
-        .v115
+        .drive
         .resolve_for_user(&target, &agent, false, account_key.as_deref())
         .await
     {
@@ -483,7 +490,7 @@ async fn play(
     if proxy.verify && !reachable(&proxy.http, &url, &agent).await {
         tracing::info!("the link for {item} did not answer; minting another");
         url = match proxy
-            .v115
+            .drive
             .resolve_for_user(&target, &agent, true, account_key.as_deref())
             .await
         {
@@ -492,7 +499,7 @@ async fn play(
         };
     }
     if !url.starts_with("http") {
-        return error(StatusCode::BAD_GATEWAY, "115 gave no URL");
+        return error(StatusCode::BAD_GATEWAY, "the drive gave no URL");
     }
     tracing::info!("302 for {item}");
     proxy.redirects.put(&cache_key, &agent, &device, &url);
@@ -528,7 +535,7 @@ async fn direct(
         return error(StatusCode::NOT_FOUND, "this path is left to the server");
     }
     let target = proxy.resolve(path);
-    if proxy.server.uses_user_115() && target.needs_115() {
+    if proxy.private_mode() && target.needs_115() {
         return error(
             StatusCode::FORBIDDEN,
             "按用户播放时，请通过 Emby/Pley 媒体条目获取直链",
@@ -549,7 +556,7 @@ async fn direct(
     }
     // `resolve` refreshes the index itself when a link turns out stale, so a
     // failure here is final: asking a second time would only list again.
-    match proxy.v115.resolve(&target, &agent, false).await {
+    match proxy.drive.resolve(&target, &agent, false).await {
         Ok(url) if relay.is_some() => relay_bytes(proxy, &url, headers).await,
         Ok(url) => {
             proxy.redirects.put(&cache_key, &agent, "", &url);
@@ -675,16 +682,18 @@ async fn passthrough(
         target.push('?');
         target.push_str(query);
     }
-    let mut request = proxy.http.request(method.clone(), &target);
+    let mut request = proxy.upstream_http.request(method.clone(), &target);
     for (name, value) in headers {
         let lowered = name.to_ascii_lowercase();
-        if lowered == "host"
-            || lowered == "content-length"
-            || HOP_HEADERS.contains(&lowered.as_str())
-        {
+        if lowered == "content-length" || HOP_HEADERS.contains(&lowered.as_str()) {
             continue;
         }
         request = request.header(name, value);
+    }
+    if !headers.contains_key("host")
+        && let Some(authority) = uri.authority()
+    {
+        request = request.header("host", authority.as_str());
     }
     if let Some(bytes) = body {
         request = request.body(bytes.to_vec());
@@ -740,14 +749,23 @@ async fn passthrough(
 async fn stream_upstream(upstream: reqwest::Response, buffer: bool) -> Response {
     let status = upstream.status();
     let headers = upstream.headers().clone();
-    let body = if buffer {
+    let mut response = if buffer {
         let bytes = upstream.bytes().await.unwrap_or_default();
         let patched = patch_cors(&bytes);
-        Body::from(patched)
+        Response::new(Body::from(patched))
     } else {
-        Body::from_stream(upstream.bytes_stream())
+        Response::new(Body::from_stream(upstream.bytes_stream()))
     };
-    upstream_response(status, headers, body)
+    *response.status_mut() = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
+    let head = response.headers_mut();
+    for (name, value) in headers.iter() {
+        let lowered = name.as_str();
+        if HOP_HEADERS.contains(&lowered) || (buffer && lowered == "content-length") {
+            continue;
+        }
+        head.append(name.clone(), value.clone());
+    }
+    response
 }
 
 fn upstream_response(status: StatusCode, headers: axum::http::HeaderMap, body: Body) -> Response {

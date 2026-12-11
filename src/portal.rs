@@ -377,6 +377,7 @@ async fn me(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResul
         "username": user.username, "server": user.server_name,
         "role": if access.is_admin() { "admin" } else { "user" },
         "media": access.has_media(),
+        "provider": runtime.config().provider(),
         "account": profile.map(|profile| json!({
             "folder": if !profile.folder.is_empty() { profile.folder.as_str() }
                 else if profile.cid == "0" { "根目录" }

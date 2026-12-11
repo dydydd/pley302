@@ -1,5 +1,5 @@
-//! The configuration file: one entry per Emby-compatible server, the 115
-//! account, and the cache knobs.
+//! The configuration file: one entry per Emby-compatible server, the selected
+//! cloud drive account, and the cache knobs.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
@@ -8,6 +8,27 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+
+/// Only one drive is active at a time: keep both configurations so switching
+/// back and forth does not ask the user to paste the credentials again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    #[serde(rename = "115", alias = "p115")]
+    P115,
+    #[serde(rename = "guangya")]
+    Guangya,
+}
+
+impl Provider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::P115 => "115",
+            Self::Guangya => "guangya",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +95,40 @@ impl Default for P115 {
             timeout: 20.0,
             rapid_upload: RapidUpload::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Guangya {
+    /// A refresh token is enough: a fresh access token is minted on demand.
+    pub refresh_token: String,
+    /// Optional shortcut for an access token that has not expired yet.
+    pub access_token: String,
+    pub client_id: String,
+    pub user_agent: String,
+    pub api: String,
+    pub account_api: String,
+    pub timeout: f64,
+}
+
+impl Default for Guangya {
+    fn default() -> Self {
+        Self {
+            refresh_token: String::new(),
+            access_token: String::new(),
+            client_id: "aMe-8VSlkrbQXpUR".into(),
+            user_agent: DEFAULT_UA.into(),
+            api: "https://api.guangyapan.com".into(),
+            account_api: "https://account.guangyapan.com".into(),
+            timeout: 20.0,
+        }
+    }
+}
+
+impl Guangya {
+    pub(crate) fn configured(&self) -> bool {
+        !self.refresh_token.trim().is_empty() || !self.access_token.trim().is_empty()
     }
 }
 
@@ -178,6 +233,8 @@ pub struct EmbyServer {
     pub local_filepath: String,
     pub direct_path: String,
     pub library_roots: String,
+    /// Read a `.strm` file and answer with the address it names.
+    pub strm_link: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub portal_admins: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +255,7 @@ impl Default for EmbyServer {
             local_filepath: String::new(),
             direct_path: String::new(),
             library_roots: String::new(),
+            strm_link: true,
             portal_admins: Vec::new(),
             user_115: None,
             user_115_by_name: None,
@@ -210,7 +268,9 @@ impl Default for EmbyServer {
 pub struct Config {
     pub server: Server,
     pub tmdb_token: String,
+    pub provider: Provider,
     pub p115: P115,
+    pub guangya: Guangya,
     pub emby_servers: Vec<EmbyServer>,
 }
 
@@ -280,7 +340,9 @@ impl Config {
     }
 
     pub fn check(&self) -> Result<(), String> {
-        self.p115.rapid_upload_scope()?;
+        if self.provider == Provider::P115 {
+            self.p115.rapid_upload_scope()?;
+        }
         if normalize_username(&self.server.admin_username).is_none() {
             return Err("本地管理员用户名无效".into());
         }
@@ -294,7 +356,10 @@ impl Config {
             if item.proxy_port == 0 {
                 return Err(format!("{}: 端口不合法", item.name));
             }
-            if item.uses_user_115() && self.server.admin_token.trim().is_empty() {
+            if self.provider == Provider::P115
+                && item.uses_user_115()
+                && self.server.admin_token.trim().is_empty()
+            {
                 return Err("配置用户 115 账号前，请设置管理令牌 server.admin_token".into());
             }
             let mut admins = HashSet::new();
@@ -304,22 +369,24 @@ impl Config {
                 }
             }
             let mut ids = HashSet::new();
-            for (id, account) in item.user_115.iter().flatten() {
-                if !normalize_user_id(id).is_some_and(|id| ids.insert(id)) {
-                    return Err(format!("{}: Emby/Pley 用户 ID 无效或重复", item.name));
+            if self.provider == Provider::P115 {
+                for (id, account) in item.user_115.iter().flatten() {
+                    if !normalize_user_id(id).is_some_and(|id| ids.insert(id)) {
+                        return Err(format!("{}: Emby/Pley 用户 ID 无效或重复", item.name));
+                    }
+                    self.p115
+                        .copy_scope(&account.cookie, &account.target_cid)
+                        .map_err(|err| format!("{} 的用户 {id}: {err}", item.name))?;
                 }
-                self.p115
-                    .copy_scope(&account.cookie, &account.target_cid)
-                    .map_err(|err| format!("{} 的用户 {id}: {err}", item.name))?;
-            }
-            let mut names = HashSet::new();
-            for (name, account) in item.user_115_by_name.iter().flatten() {
-                if !normalize_username(name).is_some_and(|name| names.insert(name)) {
-                    return Err(format!("{}: Emby/Pley 用户名无效或重复", item.name));
+                let mut names = HashSet::new();
+                for (name, account) in item.user_115_by_name.iter().flatten() {
+                    if !normalize_username(name).is_some_and(|name| names.insert(name)) {
+                        return Err(format!("{}: Emby/Pley 用户名无效或重复", item.name));
+                    }
+                    self.p115
+                        .copy_scope(&account.cookie, &account.target_cid)
+                        .map_err(|err| format!("{} 的用户 {name}: {err}", item.name))?;
                 }
-                self.p115
-                    .copy_scope(&account.cookie, &account.target_cid)
-                    .map_err(|err| format!("{} 的用户 {name}: {err}", item.name))?;
             }
         }
         let mut ports: Vec<u16> = self
@@ -339,6 +406,10 @@ impl Config {
 
     pub fn enabled(&self) -> impl Iterator<Item = &EmbyServer> {
         self.emby_servers.iter().filter(|item| item.switch)
+    }
+
+    pub fn provider(&self) -> Provider {
+        self.provider
     }
 }
 
@@ -369,4 +440,20 @@ pub fn mask_cookie(cookie: &str) -> String {
         cookie.chars().count(),
         parts.len()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_example_configuration_loads() {
+        let config: Config = serde_yaml::from_str(include_str!("../config.example.yaml")).unwrap();
+        assert_eq!(config.provider(), Provider::P115);
+        config.check().unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&Provider::Guangya).unwrap().trim(),
+            "guangya"
+        );
+    }
 }

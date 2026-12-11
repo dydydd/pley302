@@ -1,4 +1,4 @@
-//! pley302: 302 redirects for a media library kept in 115.
+//! pley302: 302 redirects for a media library kept in 115 or Guangya.
 
 use std::path::PathBuf;
 use std::sync::Arc;

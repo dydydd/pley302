@@ -2,11 +2,11 @@
 name = "pley302"
 version = "2.0.0"
 edition = "2024"
-description = "302 redirects for an Emby-compatible library kept in 115, with an admin panel"
+description = "302 redirects for an Emby-compatible library kept in 115 or Guangya, with an admin panel"
 license = "AGPL-3.0-only"
 repository = "https://github.com/dydydd/pley302"
 readme = "README.md"
-keywords = ["115", "emby", "302", "streaming"]
+keywords = ["115", "guangyapan", "emby", "302", "streaming"]
 categories = ["web-programming::http-server"]
 
 [dependencies]
