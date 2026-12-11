@@ -1,9 +1,11 @@
 # 映渡 Yingdu
 
-映渡是面向 Emby 和 Jellyfin 的播放网关与用户面板。播放命中 115 路径映射时，映渡核验媒体访问权限，
-使用用户绑定的 115 账号生成直链，播放器随后直连 115。用户面板还提供观影历史、收藏、求片和追剧日历。
+映渡是面向 Emby 和 Jellyfin 的播放网关与用户面板。播放命中网盘路径映射时，映渡核验媒体访问权限并生成直链，
+播放器随后直连网盘。播放源可选 115 或光鸭网盘，同一时间启用一个，另一份配置会保留。
+用户面板还提供观影历史、收藏、求片和追剧日历。
 
-项目源码和镜像工作流维护在 `yingdu` 分支。后端使用 Rust，通过 `driver115` 接入 115，并兼容旧版配置和 SQLite 数据。
+项目源码和镜像工作流维护在 `yingdu` 分支。后端使用 Rust，通过 `driver115` 接入 115，光鸭按其 HTTP 接口接入，
+并兼容旧版配置和 SQLite 数据。
 
 ## Docker 快速开始
 
@@ -24,7 +26,7 @@ docker logs yingdu
 
 首次启动会在 `data/` 生成 `config.yaml` 和 `library.sqlite3`，并在启动日志输出初始管理员账号和随机密码。
 打开 `http://<部署主机>:15896/admin/login` 登录，在「服务器」添加容器可访问的 Emby 或 Jellyfin，然后保存并应用。
-管理密码、115 主号、TMDB 和 MoviePilot 等配置都可以在后台填写，保存后自动写回配置文件。
+管理密码、网盘凭据、TMDB 和 MoviePilot 等配置都可以在后台填写，保存后自动写回配置文件。
 
 Compose 启动、同机访问上游、端口映射和升级步骤见 [Docker 部署指南](docs/docker.md)。
 
@@ -45,11 +47,11 @@ Compose 启动、同机访问上游、端口映射和升级步骤见 [Docker 部
    `DirectStreamUrl`、`DirectPlayUrl` 改成指向本服务的 `/videos/{id}/stream`，
    `Protocol=Http`、`IsRemote=true`。
 2. `GET /videos|audio/{id}/stream[.ext]|original`、`GET /Items/{id}/Download`：
-   取到源路径，映射成 115 的路径，换一个直链，回 302。
+   取到源路径，映射成当前网盘的路径，换一个直链，回 302。
 3. Jellyfin 保留原生 `PlaybackInfo`、会话 ID、字幕和转码决定。只有命中配置的直放或下载才由映渡接管。普通本地媒体、转码、字幕和 WebSocket 交给 Jellyfin。
 4. 其它请求转发给上游，响应体流式回传。
 
-映渡还提供 `/d/<path>` 直链和 `/r/<path>` 字节中转。用于 115 的播放需要通过媒体条目校验个人账号。
+映渡还提供 `/d/<path>` 直链和 `/r/<path>` 字节中转。115 模式下播放需要通过媒体条目校验个人账号。
 
 ## 配置文件示例
 
@@ -74,6 +76,17 @@ p115:
   cookie: "UID=...; CID=...; SEID=...; KID=..."
   user_agent: "..."            # 换直链时用的 UA；播放器的 UA 逐请求透传
 
+provider: 115                  # 115 或 guangya，二选一
+
+guangya:
+  refresh_token: ""            # 光鸭刷新令牌，服务自动续期
+  access_token: ""             # 可选，通常留空
+  client_id: aMe-8VSlkrbQXpUR
+  user_agent: "..."
+  api: https://api.guangyapan.com
+  account_api: https://account.guangyapan.com
+  timeout: 20
+
 media_servers:
   - name: Emby
     kind: emby
@@ -89,6 +102,7 @@ media_servers:
     local_filepath: ""
     direct_path: ""
     library_roots: /root/media   # 扫这里的 .strm，按文件名还原路径
+    strm_link: true              # 读 .strm 里那一行地址；false 则 .strm 当普通路径
   - name: Jellyfin
     kind: jellyfin
     host: http://127.0.0.1:8097/jellyfin    # 保留 Jellyfin 设置的基础 URL，可省略子路径
@@ -97,12 +111,12 @@ media_servers:
     filepath_mapping: /mnt/cloud/115 => /emby
 ```
 
-`filepath_mapping` 一行一个 `a => b`，按最长前缀匹配。`a` 取上游 `PlaybackInfo` 返回的媒体源路径前缀，`b` 可以是 115 里的路径、
+`filepath_mapping` 一行一个 `a => b`，按最长前缀匹配。`a` 取上游 `PlaybackInfo` 返回的媒体源路径前缀，`b` 可以是当前网盘里的路径、
 `pickcode:xxx`，或者一个 `https://` 地址（如 OpenList），后者直接 302 过去。
 
 ## 使用个人 115 播放
 
-在管理控制台「115 网盘」配置提供片源的 115 主号 Cookie，并把 Emby 或 Jellyfin 媒体路径映射到主号目录。
+在管理控制台「网盘」把来源选为 115，配置提供片源的 115 主号 Cookie，并把 Emby 或 Jellyfin 媒体路径映射到主号目录。
 每位用户进入用户面板「我的」，用 115 App 扫码绑定自己的账号并选择播放目录。
 切换目录时，从同一页重新选择即可。个人 Cookie 和目录保存在服务端 SQLite。
 
@@ -212,7 +226,7 @@ pnpm --dir frontend run build
 
 ## 管理面板
 
-管理后台支持服务器、播放线路、115 主号、媒体账号和缓存等配置。点击「保存并应用」会写回 YAML，
+管理后台支持服务器、播放线路、115 / 光鸭网盘、媒体账号和缓存等配置。点击「保存并应用」会写回 YAML，
 并重新加载媒体代理监听。后台监听地址、管理端口和终端日志级别的变更在服务重启后生效。
 
 ```text
@@ -223,13 +237,14 @@ GET  /api/v1/health                        未登录时只返回基本运行状�
 GET  /api/v1/settings                      除密钥之外的全部配置
 POST /api/v1/settings                      写文件并生效
 POST /api/v1/p115/test                     {"cookie": "…"} 或测试已保存的
+POST /api/v1/guangya/test                  {"refresh_token": "…"} 或测试已保存的
 GET  /api/v1/reverse/cache/url_cache        Authorization: Bearer <admin_token>
 POST /api/v1/reverse/cache/clear_url_cache  {"key": "…"}
 POST /api/v1/reverse/cache/clear_all_url_cache
 POST /api/v1/reverse/cache/clear_index       忘掉索引，下次重新列目录
 ```
 
-115 Cookie 在接口中以 `cookie_set` 和脱敏提示展示。填入新 Cookie 并保存即可更新。
+115 Cookie 和光鸭令牌在接口中只以 `*_set` 与脱敏提示展示。填入新值并保存即可更新。
 脚本调用管理 API 时可使用 `Authorization: Bearer <admin_token>`。
 
 ## 115 直链怎么来的

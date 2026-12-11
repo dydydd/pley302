@@ -393,16 +393,21 @@ impl PlaybackRequest<'_> {
             request.query(query)
         } else {
             request.query(&params)
-        };
+        }
+        .timeout(std::time::Duration::from_secs(60));
         for (name, value) in headers {
             let lowered = name.to_ascii_lowercase();
             if matches!(
                 lowered.as_str(),
-                "host"
-                    | "content-length"
+                "content-length"
                     | "content-type"
-                    | "transfer-encoding"
                     | "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailers"
+                    | "transfer-encoding"
                     | "upgrade"
             ) {
                 continue;

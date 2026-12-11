@@ -18,7 +18,9 @@ use sha1::{Digest, Sha1};
 
 use crate::geoip::GeoIp;
 use crate::playback::LivePlayback;
-use crate::schema::{absent, flat, listings, nodes, playback_logins, rapid_copies};
+use crate::schema::{
+    absent, drive_tokens, flat, index_meta, listings, nodes, playback_logins, rapid_copies,
+};
 use crate::upstream::PlaybackLogins;
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
@@ -30,6 +32,17 @@ pub const ROOT: i64 = 0;
 pub struct FileId {
     pub id: String,
     pub pickcode: String,
+}
+
+/// A folder entry in the neutral shape both drives can produce.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub id: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: i64,
+    /// The 115 pickcode, or the Guangya gcid used for the VOD fallback.
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Clone, Queryable, Selectable)]
@@ -134,6 +147,46 @@ impl Library {
 
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, SqliteConnection>, String> {
         self.conn.lock().map_err(|_| "索引库被锁死".to_string())
+    }
+
+    /// The tree is keyed by provider so switching drives cannot hand a 115
+    /// file id to Guangya (or the other way around).
+    pub fn ensure_provider(&self, provider: &str) -> Result<bool, String> {
+        let mut conn = self.lock()?;
+        let current = index_meta::table
+            .find("provider")
+            .select(index_meta::value)
+            .first::<String>(&mut *conn)
+            .optional()
+            .map_err(|err| err.to_string())?;
+        if current.as_deref() == Some(provider) {
+            return Ok(false);
+        }
+        if current.is_none() && provider == "115" {
+            diesel::replace_into(index_meta::table)
+                .values((
+                    index_meta::key.eq("provider"),
+                    index_meta::value.eq(provider),
+                ))
+                .execute(&mut *conn)
+                .map_err(|err| err.to_string())?;
+            return Ok(false);
+        }
+        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            diesel::delete(nodes::table.filter(nodes::row.ne(ROOT))).execute(conn)?;
+            diesel::delete(flat::table).execute(conn)?;
+            diesel::delete(listings::table).execute(conn)?;
+            diesel::delete(absent::table).execute(conn)?;
+            diesel::replace_into(index_meta::table)
+                .values((
+                    index_meta::key.eq("provider"),
+                    index_meta::value.eq(provider),
+                ))
+                .execute(conn)?;
+            Ok(())
+        })
+        .map_err(|err| err.to_string())?;
+        Ok(true)
     }
 
     fn import_legacy_json(&self) -> Result<(), String> {
@@ -258,6 +311,20 @@ impl Library {
         cid: &str,
         items: &[driver115::driver::Item115],
     ) -> Result<(), String> {
+        let entries: Vec<Entry> = items
+            .iter()
+            .map(|item| Entry {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                is_dir: item.is_dir,
+                size: item.size as i64,
+                token: item.pickcode.clone(),
+            })
+            .collect();
+        self.store_entries(parent, cid, &entries)
+    }
+
+    pub fn store_entries(&self, parent: i64, cid: &str, items: &[Entry]) -> Result<(), String> {
         let mut conn = self.lock()?;
         let seen = now_epoch() as i64;
         let incoming: HashSet<&str> = items.iter().map(|item| item.name.as_str()).collect();
@@ -277,8 +344,8 @@ impl Library {
                         nodes::name.eq(&item.name),
                         nodes::is_dir.eq(item.is_dir),
                         nodes::cid.eq(&item.id),
-                        nodes::pickcode.eq(item.pickcode.as_deref()),
-                        nodes::size.eq(item.size as i64),
+                        nodes::pickcode.eq(item.token.as_deref()),
+                        nodes::size.eq(item.size),
                         nodes::seen_at.eq(seen),
                     ))
                     .on_conflict((nodes::parent, nodes::name))
@@ -378,6 +445,50 @@ impl Library {
                 rapid_copies::scope.eq(scope),
                 rapid_copies::source_pickcode.eq(source),
                 rapid_copies::destination_pickcode.eq(destination),
+            ))
+            .execute(&mut *conn)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn drive_tokens(
+        &self,
+        provider: &str,
+        seed: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let mut conn = self.lock()?;
+        let (stored_seed, access, refresh) = drive_tokens::table
+            .find(provider)
+            .select((
+                drive_tokens::seed,
+                drive_tokens::access_token,
+                drive_tokens::refresh_token,
+            ))
+            .first::<(String, String, String)>(&mut *conn)
+            .optional()
+            .map_err(|err| err.to_string())?
+            .unwrap_or_default();
+        if stored_seed != seed || (access.is_empty() && refresh.is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some((access, refresh)))
+    }
+
+    pub(crate) fn store_drive_tokens(
+        &self,
+        provider: &str,
+        seed: &str,
+        access: &str,
+        refresh: &str,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        diesel::replace_into(drive_tokens::table)
+            .values((
+                drive_tokens::provider.eq(provider),
+                drive_tokens::seed.eq(seed),
+                drive_tokens::access_token.eq(access),
+                drive_tokens::refresh_token.eq(refresh),
+                drive_tokens::updated_at.eq(now_epoch() as i64),
             ))
             .execute(&mut *conn)
             .map(|_| ())
@@ -501,6 +612,19 @@ mod tests {
         let films = library.child(ROOT, "电影").unwrap().unwrap();
         assert_eq!(library.listing_id(films.row), "c2");
         assert_eq!(library.listing_id(ROOT), "0");
+    }
+
+    #[test]
+    fn a_drive_switch_drops_the_old_file_ids() {
+        let library = Library::memory(3600).unwrap();
+        library
+            .store(ROOT, "0", &[item("片.mkv", "f1", false, Some("pc1"))])
+            .unwrap();
+        assert!(!library.ensure_provider("115").unwrap());
+        assert!(library.find("/片.mkv").unwrap().is_some());
+        assert!(library.ensure_provider("guangya").unwrap());
+        assert!(library.find("/片.mkv").unwrap().is_none());
+        assert!(!library.ensure_provider("guangya").unwrap());
     }
 
     #[test]

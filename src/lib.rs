@@ -11,6 +11,7 @@ mod automation_store;
 pub mod cache;
 pub mod config;
 mod geoip;
+pub mod guangya;
 pub mod library;
 pub mod logs;
 pub mod mapping;

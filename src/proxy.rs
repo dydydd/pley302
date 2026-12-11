@@ -52,14 +52,6 @@ static BASEHTML: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)basehtmlpla
 static SIGN_IN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^/(?:emby/)?users/authenticatebyname$").unwrap());
 
-static PASSTHROUGH_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(60))
-        .build()
-        .expect("media proxy HTTP client")
-});
-
 const HOP_HEADERS: [&str; 8] = [
     "connection",
     "keep-alive",
@@ -79,8 +71,9 @@ pub struct Proxy {
     pub redirects: Redirects,
     pub playback: Ttl<Value>,
     pub login_names: Option<Arc<Library>>,
-    pub v115: Arc<dyn Resolver>,
+    pub drive: Arc<dyn Resolver>,
     pub http: reqwest::Client,
+    pub upstream_http: reqwest::Client,
     pub rewrite_cors_js: bool,
     pub verify: bool,
     pub trusted_proxies: Vec<IpAddr>,
@@ -101,6 +94,7 @@ struct ForwardPath<'a> {
     path: &'a str,
     query: Option<&'a str>,
     prefix: &'a str,
+    authority: Option<&'a str>,
 }
 
 fn prefixed_path<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
@@ -301,6 +295,7 @@ impl Proxy {
                 path,
                 query: parts.uri.query(),
                 prefix: &endpoint.prefix,
+                authority: parts.uri.authority().map(|value| value.as_str()),
             },
             &headers,
             body.as_deref(),
@@ -451,17 +446,23 @@ impl Proxy {
         path: &str,
         query: Option<&str>,
         headers: &HashMap<String, String>,
+        authority: Option<&str>,
     ) -> reqwest::RequestBuilder {
         let mut target = self.server.upstream_url(path);
         if let Some(query) = query {
             target.push('?');
             target.push_str(query);
         }
-        let mut request = PASSTHROUGH_HTTP.request(method, target);
+        let mut request = self.upstream_http.request(method, target);
         for (name, value) in headers {
-            if name != "host" && name != "content-length" && !HOP_HEADERS.contains(&name.as_str()) {
+            if name != "content-length" && !HOP_HEADERS.contains(&name.as_str()) {
                 request = request.header(name, value);
             }
+        }
+        if !headers.contains_key("host")
+            && let Some(authority) = authority
+        {
+            request = request.header("host", authority);
         }
         request
     }
@@ -474,7 +475,13 @@ impl Proxy {
     ) -> Response {
         let path = self.server_path(request.uri().path(), prefix);
         let forward = self
-            .forward(Method::GET, path, request.uri().query(), headers)
+            .forward(
+                Method::GET,
+                path,
+                request.uri().query(),
+                headers,
+                request.uri().authority().map(|value| value.as_str()),
+            )
             .header(header::CONNECTION, "Upgrade")
             .header(header::UPGRADE, "websocket");
         let upstream = match forward.send().await {
@@ -582,7 +589,7 @@ impl Proxy {
                 headers,
                 body,
             }
-            .send(&self.http, &self.server)
+            .send(&self.upstream_http, &self.server)
             .await;
             return match result {
                 Ok(answer) => axum::Json(answer).into_response(),
@@ -616,7 +623,7 @@ impl Proxy {
             headers,
             body,
         })
-        .send(&self.http, &self.server)
+        .send(&self.upstream_http, &self.server)
         .await
         {
             Ok(value) => value,
@@ -710,7 +717,7 @@ impl Proxy {
             headers: upstream_headers,
             body: None,
         })
-        .send(&self.http, &self.server)
+        .send(&self.upstream_http, &self.server)
         .await
         {
             Ok(value) => value,
@@ -793,7 +800,10 @@ impl Proxy {
                 return Some(playback_error(&err));
             }
         };
-        let resolve = |fresh| self.v115.resolve_for_user(&target, &agent, fresh, &user.id);
+        let resolve = |fresh| {
+            self.drive
+                .resolve_for_user(&target, &agent, fresh, &user.id)
+        };
         let result = match resolve(false).await {
             Ok(Some(url)) if self.verify && !self.reachable(&url, &agent).await => {
                 tracing::info!("the link for {item} did not answer; minting another");
@@ -888,6 +898,7 @@ impl Proxy {
             path,
             query: raw_query,
             prefix,
+            authority,
         }: ForwardPath<'_>,
         headers: &HashMap<String, String>,
         body: Option<&[u8]>,
@@ -895,7 +906,7 @@ impl Proxy {
         ip: Option<IpAddr>,
     ) -> Response {
         let observed_at = watch::now_ms();
-        let mut request = self.forward(method.clone(), path, raw_query, headers);
+        let mut request = self.forward(method.clone(), path, raw_query, headers, authority);
         if let Some(bytes) = body {
             request = request.body(bytes.to_vec());
         }
@@ -1160,14 +1171,23 @@ fn mime_for(path: &str) -> String {
 async fn stream_upstream(upstream: reqwest::Response, buffer: bool) -> Response {
     let status = upstream.status();
     let headers = upstream.headers().clone();
-    let body = if buffer {
+    let mut response = if buffer {
         let bytes = upstream.bytes().await.unwrap_or_default();
         let patched = patch_cors(&bytes);
-        Body::from(patched)
+        Response::new(Body::from(patched))
     } else {
-        Body::from_stream(upstream.bytes_stream())
+        Response::new(Body::from_stream(upstream.bytes_stream()))
     };
-    upstream_response(status, headers, body)
+    *response.status_mut() = status;
+    let head = response.headers_mut();
+    for (name, value) in headers.iter() {
+        let lowered = name.as_str();
+        if HOP_HEADERS.contains(&lowered) || (buffer && lowered == "content-length") {
+            continue;
+        }
+        head.append(name.clone(), value.clone());
+    }
+    response
 }
 
 fn upstream_response(status: StatusCode, headers: HeaderMap, body: Body) -> Response {

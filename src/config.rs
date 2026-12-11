@@ -1,5 +1,5 @@
-//! The configuration file: one entry per media server, the 115
-//! account, and the cache knobs.
+//! The configuration file: one entry per media server, the selected cloud
+//! drive account, and the cache knobs.
 
 use std::collections::HashSet;
 use std::fs;
@@ -11,6 +11,27 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+
+/// Only one drive is active at a time: keep both configurations so switching
+/// back and forth does not ask the user to paste the credentials again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    #[serde(rename = "115", alias = "p115")]
+    P115,
+    #[serde(rename = "guangya")]
+    Guangya,
+}
+
+impl Provider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::P115 => "115",
+            Self::Guangya => "guangya",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -85,6 +106,40 @@ impl Default for P115 {
             user_agent: DEFAULT_UA.into(),
             timeout: 20.0,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Guangya {
+    /// A refresh token is enough: a fresh access token is minted on demand.
+    pub refresh_token: String,
+    /// Optional shortcut for an access token that has not expired yet.
+    pub access_token: String,
+    pub client_id: String,
+    pub user_agent: String,
+    pub api: String,
+    pub account_api: String,
+    pub timeout: f64,
+}
+
+impl Default for Guangya {
+    fn default() -> Self {
+        Self {
+            refresh_token: String::new(),
+            access_token: String::new(),
+            client_id: "aMe-8VSlkrbQXpUR".into(),
+            user_agent: DEFAULT_UA.into(),
+            api: "https://api.guangyapan.com".into(),
+            account_api: "https://account.guangyapan.com".into(),
+            timeout: 20.0,
+        }
+    }
+}
+
+impl Guangya {
+    pub(crate) fn configured(&self) -> bool {
+        !self.refresh_token.trim().is_empty() || !self.access_token.trim().is_empty()
     }
 }
 
@@ -171,6 +226,8 @@ pub struct MediaServer {
     pub local_filepath: String,
     pub direct_path: String,
     pub library_roots: String,
+    /// Read a `.strm` file and answer with the address it names.
+    pub strm_link: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub portal_admins: Vec<String>,
     /// An empty value explicitly clears any management key saved before this field existed.
@@ -192,6 +249,7 @@ impl Default for MediaServer {
             local_filepath: String::new(),
             direct_path: String::new(),
             library_roots: String::new(),
+            strm_link: true,
             portal_admins: Vec::new(),
             management_api_key: None,
         }
@@ -257,7 +315,9 @@ pub struct Config {
     pub server: Server,
     pub tmdb_token: String,
     pub media_automation: MediaAutomation,
+    pub provider: Provider,
     pub p115: P115,
+    pub guangya: Guangya,
     #[serde(rename = "media_servers", alias = "emby_servers")]
     pub emby_servers: Vec<MediaServer>,
 }
@@ -478,6 +538,10 @@ impl Config {
     pub fn enabled(&self) -> impl Iterator<Item = &MediaServer> {
         self.emby_servers.iter().filter(|item| item.is_enabled())
     }
+
+    pub fn provider(&self) -> Provider {
+        self.provider
+    }
 }
 
 fn base_path(address: &str) -> String {
@@ -609,5 +673,16 @@ emby_servers:
         assert!(!saved.contains("rapid_upload"));
         assert!(!saved.contains("user_115"));
         assert!(!saved.contains("old-"));
+    }
+
+    #[test]
+    fn the_example_configuration_loads() {
+        let config: Config = serde_yaml::from_str(include_str!("../config.example.yaml")).unwrap();
+        assert_eq!(config.provider(), Provider::P115);
+        config.check().unwrap();
+        assert_eq!(
+            serde_yaml::to_string(&Provider::Guangya).unwrap().trim(),
+            "guangya"
+        );
     }
 }

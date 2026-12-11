@@ -66,6 +66,27 @@ async fn upstream() -> String {
             }))
             .into_response(),
             "/System/Info" => axum::Json(serde_json::json!({"ServerName": "stub"})).into_response(),
+            "/.well-known/oauth-authorization-server" => {
+                let host = request
+                    .headers()
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let proto = request
+                    .headers()
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("http");
+                axum::Json(serde_json::json!({
+                    "issuer": format!("{proto}://{host}")
+                }))
+                .into_response()
+            }
+            "/oauth/authorize" => (
+                StatusCode::FOUND,
+                [("location", "pley://callback?code=abc")],
+            )
+                .into_response(),
             _ => (StatusCode::NOT_FOUND, "no").into_response(),
         }
     }));
@@ -466,8 +487,12 @@ fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>
         redirects: Redirects::new(60, 2, 64),
         playback: Ttl::new(60),
         login_names: None,
-        v115: stub.clone(),
+        drive: stub.clone(),
         http: reqwest::Client::new(),
+        upstream_http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
         rewrite_cors_js: false,
         verify: false,
         trusted_proxies: Vec::new(),
@@ -675,4 +700,37 @@ async fn a_failed_upstream_is_reported_as_it_answered() {
     let (status, _, body) = call(proxy, "GET", "/videos/999/stream?MediaSourceId=src-1").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("404"), "{body}");
+}
+
+#[tokio::test]
+async fn host_and_x_forwarded_proto_are_forwarded_upstream() {
+    let host = upstream().await;
+    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", "https://cdn.example/x.mkv");
+    let app = proxy::app(proxy);
+    let request = Request::builder()
+        .method("GET")
+        .uri("/.well-known/oauth-authorization-server")
+        .header("host", "media.example.com")
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
+        .unwrap();
+    let response = ServiceExt::<Request<Body>>::oneshot(app, request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["issuer"], "https://media.example.com");
+}
+
+#[tokio::test]
+async fn upstream_redirects_in_passthrough_are_not_followed() {
+    let host = upstream().await;
+    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", "https://cdn.example/x.mkv");
+    let (status, headers, _) = call(proxy, "GET", "/oauth/authorize").await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(
+        headers.get("location").map(String::as_str),
+        Some("pley://callback?code=abc")
+    );
 }

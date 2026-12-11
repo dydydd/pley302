@@ -27,3 +27,30 @@ pub trait Resolver: Send + Sync {
 
     fn stats(&self) -> Stats;
 }
+
+#[async_trait]
+impl Resolver for crate::guangya::Guangya {
+    async fn resolve_for_user(
+        &self,
+        target: &Target,
+        user_agent: &str,
+        fresh: bool,
+        _user_id: &str,
+    ) -> Result<Option<String>, String> {
+        crate::guangya::Guangya::resolve(self, target, user_agent, fresh)
+            .await
+            .map(Some)
+    }
+
+    fn clear(&self) {
+        crate::guangya::Guangya::clear(self)
+    }
+
+    fn clear_index(&self) {
+        crate::guangya::Guangya::clear_index(self)
+    }
+
+    fn stats(&self) -> crate::library::Stats {
+        crate::guangya::Guangya::library(self).stats()
+    }
+}

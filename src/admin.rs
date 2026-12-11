@@ -18,8 +18,9 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use crate::cache::{Redirects, Ttl};
-use crate::config::{Config, MediaServer, MediaServerKind, env_setting, mask_cookie};
+use crate::config::{Config, MediaServer, MediaServerKind, Provider, env_setting, mask_cookie};
 use crate::geoip::GeoIp;
+use crate::guangya::Guangya;
 use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
 use crate::media_admin::MediaAdmin;
@@ -27,6 +28,7 @@ use crate::moviepilot::MoviePilot;
 use crate::portal::{self, ApiError, ApiResult};
 use crate::portal_store::WatchDashboard;
 use crate::proxy::{self, Proxy};
+use crate::resolver::Resolver;
 use crate::tmdb::{Tmdb, TmdbThrottle};
 use crate::v115::V115;
 use crate::watch_analytics;
@@ -54,6 +56,7 @@ pub struct Runtime {
     pub(crate) media_sync: media_automation::Coordinator,
     pub(crate) http: reqwest::Client,
     tmdb_throttle: TmdbThrottle,
+    upstream_http: reqwest::Client,
     pub(crate) sessions: portal::Sessions,
     started: Instant,
 }
@@ -83,7 +86,12 @@ impl Runtime {
             media_sync: media_automation::Coordinator::default(),
             tmdb_throttle: TmdbThrottle::default(),
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
+                .connect_timeout(Duration::from_secs(15))
+                .build()
+                .unwrap_or_default(),
+            upstream_http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             started: Instant::now(),
@@ -164,6 +172,12 @@ impl Runtime {
             PathBuf::from(&shared.file_id_cache_file)
         };
         let library = Arc::new(Library::open(&library_path, shared.file_id_ttl)?);
+        if library.ensure_provider(config.provider().as_str())? {
+            tracing::info!(
+                "index cleared because the active drive changed to {}",
+                config.provider().as_str()
+            );
+        }
         let stats = library.stats();
         tracing::info!(
             "index: {} 目录 / {} 文件 / {} 旧记录",
@@ -174,9 +188,16 @@ impl Runtime {
         Ok(library)
     }
 
-    fn build_proxy(&self, config: &Config, server: &MediaServer, v115: V115) -> Proxy {
+    fn build_proxy(
+        &self,
+        config: &Config,
+        server: &MediaServer,
+        drive: Arc<dyn Resolver>,
+        login_library: Option<Arc<Library>>,
+    ) -> Proxy {
         let shared = &config.server;
         let mut index = StrmIndex::new(&server.roots());
+        index.set_enabled(server.strm_link);
         let count = index.refresh();
         tracing::info!("indexed {count} .strm files for {}", server.name);
         Proxy {
@@ -189,9 +210,10 @@ impl Runtime {
                 shared.max_cache_entries,
             ),
             playback: Ttl::new(shared.mediasources_cache_ttl),
-            login_names: Some(v115.library().clone()),
-            v115: Arc::new(v115),
+            login_names: login_library,
+            drive,
             http: self.http.clone(),
+            upstream_http: self.upstream_http.clone(),
             rewrite_cors_js: shared.rewrite_cors_js,
             verify: shared.verify_redirect,
             trusted_proxies: shared
@@ -206,9 +228,10 @@ impl Runtime {
         self: &Arc<Self>,
         config: &Config,
         server: &MediaServer,
-        v115: V115,
+        drive: Arc<dyn Resolver>,
+        login_library: Option<Arc<Library>>,
     ) -> Result<(), String> {
-        let proxy = Arc::new(self.build_proxy(config, server, v115));
+        let proxy = Arc::new(self.build_proxy(config, server, drive, login_library));
         let app = proxy::app(proxy.clone());
         let address = config.server.bind_address(server.proxy_port);
         let socket: SocketAddr = address.parse().map_err(|err| format!("{address}: {err}"))?;
@@ -290,19 +313,33 @@ impl Runtime {
         if config.enabled().next().is_none() {
             return Ok(());
         }
-        let p115 = &config.p115;
         let shared = &config.server;
+        let guangya: Arc<dyn Resolver> = Arc::new(Guangya::new(
+            &config.guangya,
+            library.clone(),
+            shared.url_reuse_seconds,
+            shared.url_share_limit,
+            shared.relist_guard_seconds,
+        ));
         for server in config.enabled() {
-            let v115 = V115::new(
-                &p115.cookie,
-                &p115.user_agent,
-                library.clone(),
-                shared.url_reuse_seconds,
-                shared.url_share_limit,
-                shared.relist_guard_seconds,
-            )
-            .with_personal_accounts(server.host.trim_end_matches('/'));
-            self.start_port(config, server, v115).await?;
+            let (drive, login): (Arc<dyn Resolver>, Option<Arc<Library>>) =
+                if config.provider() == Provider::Guangya {
+                    (guangya.clone(), Some(library.clone()))
+                } else {
+                    let p115 = &config.p115;
+                    let v115 = V115::new(
+                        &p115.cookie,
+                        &p115.user_agent,
+                        library.clone(),
+                        shared.url_reuse_seconds,
+                        shared.url_share_limit,
+                        shared.relist_guard_seconds,
+                    )
+                    .with_personal_accounts(server.host.trim_end_matches('/'));
+                    let login = v115.library().clone();
+                    (Arc::new(v115), Some(login))
+                };
+            self.start_port(config, server, drive, login).await?;
         }
         Ok(())
     }
@@ -327,6 +364,12 @@ impl Runtime {
         } else {
             Self::build_library(&new_config)?
         };
+        if library.ensure_provider(new_config.provider().as_str())? {
+            tracing::info!(
+                "index cleared because the active drive changed to {}",
+                new_config.provider().as_str()
+            );
+        }
         self.stop_all().await;
         if let Err(err) = self
             .start_with(&new_config, library.clone())
@@ -335,8 +378,11 @@ impl Runtime {
         {
             tracing::error!(%err, "could not apply the new configuration");
             self.stop_all().await;
-            if let Err(rollback_err) = self.start_with(&previous, previous_library).await {
-                tracing::error!(%rollback_err, "could not restore the previous configuration");
+            if let Err(err) = library.ensure_provider(previous.provider().as_str()) {
+                tracing::error!("could not restore the previous drive index: {err}");
+            }
+            if let Err(rollback) = self.start_with(&previous, previous_library).await {
+                tracing::error!("could not restore the previous configuration: {rollback}");
             }
             return Err(err);
         }
@@ -461,6 +507,7 @@ pub fn settings_view(config: &Config) -> Value {
                 "local_filepath": item.local_filepath,
                 "direct_path": item.direct_path,
                 "library_roots": item.library_roots,
+                "strm_link": item.strm_link,
                 "portal_admins": item.portal_admins,
             })
         })
@@ -490,6 +537,18 @@ pub fn settings_view(config: &Config) -> Value {
             "cookie_hint": mask_cookie(&config.p115.cookie),
             "user_agent": config.p115.user_agent,
         },
+        "provider": config.provider(),
+        "guangya": {
+            "token_set": config.guangya.configured(),
+            "token_hint": mask_secret(&config.guangya.refresh_token),
+            "access_token_set": !config.guangya.access_token.is_empty(),
+            "access_token_hint": mask_secret(&config.guangya.access_token),
+            "client_id": config.guangya.client_id,
+            "user_agent": config.guangya.user_agent,
+            "api": config.guangya.api,
+            "account_api": config.guangya.account_api,
+            "timeout": config.guangya.timeout,
+        },
         "emby_servers": servers,
         "media_automation": {
             "moviepilot_url": config.media_automation.moviepilot_url,
@@ -499,6 +558,14 @@ pub fn settings_view(config: &Config) -> Value {
         "tmdb_token_set": !config.tmdb_token.trim().is_empty()
             || env_setting("TMDB_TOKEN").is_some(),
     })
+}
+
+fn mask_secret(secret: &str) -> String {
+    if secret.is_empty() {
+        String::new()
+    } else {
+        format!("已设置（{} 字符）", secret.chars().count())
+    }
 }
 
 /// What the panel sent, folded onto what is running: blank fields keep their
@@ -616,6 +683,44 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
             next.p115.user_agent = agent.to_string();
         }
     }
+    if let Some(provider) = payload.get("provider").and_then(Value::as_str) {
+        next.provider = match provider.trim().to_ascii_lowercase().as_str() {
+            "115" | "p115" => Provider::P115,
+            "guangya" | "gyp" => Provider::Guangya,
+            other => return Err(format!("未知的网盘来源 {other:?}")),
+        };
+    }
+    if let Some(guangya) = payload.get("guangya").and_then(Value::as_object) {
+        if let Some(token) = guangya.get("refresh_token").and_then(Value::as_str) {
+            let token = token.trim();
+            if !token.is_empty() && token != "__keep__" {
+                next.guangya.refresh_token = token.to_string();
+            }
+        }
+        if let Some(token) = guangya.get("access_token").and_then(Value::as_str) {
+            let token = token.trim();
+            if token == "__clear__" {
+                next.guangya.access_token.clear();
+            } else if !token.is_empty() && token != "__keep__" {
+                next.guangya.access_token = token.to_string();
+            }
+        }
+        for (key, target) in [
+            ("client_id", &mut next.guangya.client_id),
+            ("user_agent", &mut next.guangya.user_agent),
+            ("api", &mut next.guangya.api),
+            ("account_api", &mut next.guangya.account_api),
+        ] {
+            if let Some(value) = guangya.get(key).and_then(Value::as_str)
+                && !value.trim().is_empty()
+            {
+                *target = value.trim().to_string();
+            }
+        }
+        if let Some(timeout) = guangya.get("timeout").and_then(Value::as_f64) {
+            next.guangya.timeout = timeout.max(1.0);
+        }
+    }
     if let Some(servers) = payload.get("emby_servers").and_then(Value::as_array) {
         let mut parsed = Vec::new();
         for entry in servers {
@@ -719,6 +824,10 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                 local_filepath: text("local_filepath"),
                 direct_path: text("direct_path"),
                 library_roots: text("library_roots"),
+                strm_link: entry
+                    .get("strm_link")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
                 portal_admins,
                 management_api_key,
             });
@@ -794,6 +903,7 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
         .route("/api/v1/settings", get(get_settings).post(put_settings))
         .route("/api/v1/network/probe", post(network_probe))
         .route("/api/v1/p115/test", post(p115_test))
+        .route("/api/v1/guangya/test", post(guangya_test))
         .route("/api/v1/reverse/cache/url_cache", get(url_cache))
         .route("/api/v1/reverse/cache/clear_url_cache", post(clear_one))
         .route("/api/v1/reverse/cache/clear_all_url_cache", post(clear_all))
@@ -838,7 +948,7 @@ async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
                 .unwrap_or(0);
             let index = runtime
                 .proxy_for(item.proxy_port)
-                .map(|proxy| proxy.v115.stats());
+                .map(|proxy| proxy.drive.stats());
             json!({
                 "name": item.name,
                 "host": item.host,
@@ -1220,6 +1330,44 @@ async fn p115_test(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
     Json(json!({"success": true, "data": runtime.test_cookie(&cookie).await})).into_response()
 }
 
+async fn guangya_test(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
+    }
+    let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let mut config = runtime.config().guangya;
+    if let Some(token) = payload.get("refresh_token").and_then(Value::as_str) {
+        let token = token.trim();
+        if !token.is_empty() && token != "__keep__" {
+            config.refresh_token = token.to_string();
+        }
+    }
+    if let Some(token) = payload.get("access_token").and_then(Value::as_str) {
+        let token = token.trim();
+        if !token.is_empty() && token != "__keep__" {
+            config.access_token = token.to_string();
+        }
+    }
+    if !config.configured() {
+        return Json(json!({
+            "success": true,
+            "data": {"ok": false, "error": "还没有配置光鸭令牌"}
+        }))
+        .into_response();
+    }
+    let probe = Guangya::new(
+        &config,
+        Arc::new(Library::memory(0).expect("memory index")),
+        runtime.config().server.url_reuse_seconds,
+        runtime.config().server.url_share_limit,
+        runtime.config().server.relist_guard_seconds,
+    );
+    Json(json!({"success": true, "data": probe.test().await})).into_response()
+}
+
 async fn url_cache(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
     if let Err(err) = authorize_request(&runtime, &request) {
         return err.into_response();
@@ -1293,7 +1441,7 @@ async fn clear_index(State(runtime): State<Arc<Runtime>>, request: Request) -> R
         .filter(|item| item.is_enabled())
     {
         if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
-            proxy.v115.clear_index();
+            proxy.drive.clear_index();
         }
     }
     Json(json!({"success": true, "message": "索引已清空"})).into_response()
@@ -1312,7 +1460,7 @@ async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
         if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
             proxy.redirects.clear();
             proxy.playback.clear();
-            proxy.v115.clear();
+            proxy.drive.clear();
         }
     }
     Json(json!({"success": true, "message": "已清空所有缓存"})).into_response()
@@ -1357,6 +1505,29 @@ mod tests {
             cleared.emby_servers[0].management_api_key.as_deref(),
             Some("")
         );
+    }
+
+    #[test]
+    fn the_drive_choice_round_trips_and_hides_its_tokens() {
+        let mut config = Config::default();
+        config.emby_servers.push(MediaServer::default());
+        config.guangya.refresh_token = "refresh-fixture".into();
+        let view = settings_view(&config);
+        assert_eq!(view["provider"], "115");
+        assert_eq!(view["guangya"]["token_set"], true);
+        assert!(!view["guangya"].to_string().contains("refresh-fixture"));
+
+        let next = config_from_payload(
+            &json!({
+                "provider": "guangya",
+                "guangya": {"client_id": "client-fixture"}
+            }),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(next.provider(), Provider::Guangya);
+        assert_eq!(next.guangya.client_id, "client-fixture");
+        assert_eq!(next.guangya.refresh_token, "refresh-fixture");
     }
 
     #[test]

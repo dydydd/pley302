@@ -28,7 +28,7 @@ const groups = [
   ] },
   { label: '账号与网盘', items: [
     { id: 'users', label: '用户管理', icon: Users, localOnly: true },
-    { id: 'p115', label: '115 网盘', icon: Cloud },
+    { id: 'p115', label: '网盘', icon: Cloud },
   ] },
   { label: '配置', items: [
     { id: 'servers', label: '服务器', icon: Server },
@@ -293,7 +293,10 @@ function AdminWorkspace({ user, theme }) {
 function Overview({ health, cache, config, onRefresh, onNavigate }) {
   const servers = health.data?.servers ?? [];
   const entries = cacheEntries(cache.data);
-  const cookieSet = config.data?.p115.cookie_set;
+  const provider = config.data?.provider || '115';
+  const driveReady = provider === 'guangya'
+    ? config.data?.guangya?.token_set
+    : config.data?.p115?.cookie_set;
   const uptime = health.data?.uptime_seconds;
   const uptimeText = uptime == null ? '—'
     : uptime >= 86400 ? Math.floor(uptime / 86400) + ' 天 ' + duration(uptime % 86400) : duration(uptime);
@@ -302,7 +305,7 @@ function Overview({ health, cache, config, onRefresh, onNavigate }) {
 
   const quickItems = [
     { id: 'servers', label: '服务器管理', icon: Server, tone: 'sky' },
-    { id: 'p115', label: '115 网盘', icon: Cloud, tone: 'violet' },
+    { id: 'p115', label: '网盘', icon: Cloud, tone: 'violet' },
     { id: 'requests', label: '求片管理', icon: ListVideo, tone: 'amber' },
     { id: 'logs', label: '实时日志', icon: Terminal, tone: 'emerald' },
     { id: 'cache', label: '直链缓存', icon: Link2, tone: 'amber' },
@@ -310,13 +313,14 @@ function Overview({ health, cache, config, onRefresh, onNavigate }) {
   ];
 
   return <>
-    <PageHeading eyebrow="DASHBOARD" title="概览" description="监控反代服务、115 网盘与直链缓存的实时运行状态。"
+    <PageHeading eyebrow="DASHBOARD" title="概览" description="监控反代服务、网盘与直链缓存的实时运行状态。"
       actions={<Button variant="primary" icon={RefreshCw} onClick={onRefresh} disabled={health.loading}>刷新状态</Button>} />
     <div className="metric-row metric-row--4">
       <Metric label="服务状态" value={statusText} sub={`运行 ${uptimeText}`} icon={Activity} tone={health.error ? 'amber' : 'emerald'} />
       <Metric label="启用服务器" value={health.data ? servers.length + ' 台' : '—'} sub={`端口 ${portsText}`} icon={Server} tone="sky" />
       <Metric label="活跃直链缓存" value={cache.data ? entries.length.toLocaleString() : '—'} sub="302 实时缓存条目" icon={Link2} tone="amber" />
-      <Metric label="115 主号" value={cookieSet == null ? '—' : cookieSet ? '已连接' : '未配置'} sub={cookieSet ? '主号 Cookie 已就绪' : '请前往网盘页配置'} icon={Cloud} tone="violet" />
+      <Metric label={provider === 'guangya' ? '光鸭账号' : '115 主号'} value={driveReady == null ? '—' : driveReady ? '已连接' : '未配置'}
+        sub={driveReady ? '当前网盘已就绪' : '请前往网盘页配置'} icon={Cloud} tone="violet" />
     </div>
     {config.error && <Feedback>{config.error}</Feedback>}
     <nav className="quick-strip" aria-label="快捷入口">

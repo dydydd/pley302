@@ -195,8 +195,11 @@ export function PortalApp() {
 
   if (profile === undefined) return <p className="boot" role="status">正在检查登录状态…</p>;
   if (!profile) return <Login onLogin={() => enter(true)} theme={theme} adminOnly={adminOnly} />;
+  const groups = profile.provider === 'guangya'
+    ? navigation.map((group) => ({ ...group, items: group.items.filter((item) => item.id !== 'account') }))
+    : navigation;
 
-  return <PortalCache><Shell layout="topnav" label="用户面板" groups={navigation} page={page} onNavigate={(next) => { setError(''); setPage(next); }}
+  return <PortalCache><Shell layout="topnav" label="用户面板" groups={groups} page={page} onNavigate={(next) => { setError(''); setPage(next); }}
     profile={profile} theme={theme} tools={<Notifications load={load} onRequests={() => setPage('requests')} />}
     link={profile.role === 'admin' ? adminLink : undefined} onLogout={logout}>
     <Feedback>{error}</Feedback>
@@ -256,7 +259,9 @@ function Home({ profile, load, requestVersion, remember, onNavigate, onSelect })
           <Badge tone={library.error ? 'warning' : library.data ? 'success' : 'neutral'}>
             {profile.server || '媒体库'}{library.error ? ' 暂不可用' : library.data ? ' 在线' : ''}
           </Badge>
-          <Badge tone={account ? 'info' : 'warning'}>{account ? '115 已绑定' : '待绑定 115'}</Badge>
+          {profile.provider === 'guangya'
+            ? <Badge tone="info">光鸭直链</Badge>
+            : <Badge tone={account ? 'info' : 'warning'}>{account ? '115 已绑定' : '待绑定 115'}</Badge>}
         </div>
         <h1>你好，{profile.username}</h1>
       </div>
@@ -277,10 +282,10 @@ function Home({ profile, load, requestVersion, remember, onNavigate, onSelect })
 
     <section className="home-footer-strip" aria-label="账号与快捷入口">
       <div className="home-meta-group">
-        <div>
+        {profile.provider !== 'guangya' && <div>
           <span className="muted"><Cloud size={13} aria-hidden="true" /> 115 播放目录</span>
           <strong title={account?.folder}>{account?.folder || '未配置'}</strong>
-        </div>
+        </div>}
         <div>
           <span className="muted"><Play size={13} aria-hidden="true" /> 上次播放</span>
           <strong className="tabular">{lastPlay}</strong>
@@ -289,7 +294,7 @@ function Home({ profile, load, requestVersion, remember, onNavigate, onSelect })
       <div className="actions">
         <Button variant="ghost" icon={Server} onClick={() => onNavigate('lines')}>播放线路</Button>
         <Button variant="ghost" icon={CalendarDays} onClick={() => onNavigate('calendar')}>追剧日历</Button>
-        <Button variant="ghost" icon={User} onClick={() => onNavigate('account')}>账户与 115</Button>
+        {profile.provider !== 'guangya' && <Button variant="ghost" icon={User} onClick={() => onNavigate('account')}>账户与 115</Button>}
       </div>
     </section>
   </>;

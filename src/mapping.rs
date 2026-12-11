@@ -105,7 +105,13 @@ impl Mapping {
             let lowered = target.to_ascii_lowercase();
             let kind = if lowered.starts_with("http://") || lowered.starts_with("https://") {
                 Kind::Http
-            } else if lowered.starts_with("pickcode:") || lowered.starts_with("115://") {
+            } else if lowered.starts_with("pickcode:")
+                || lowered.starts_with("115://")
+                || lowered.starts_with("guangya:")
+                || lowered.starts_with("guangya://")
+                || lowered.starts_with("gyp:")
+                || lowered.starts_with("gyp://")
+            {
                 Kind::Pickcode
             } else {
                 Kind::Path
@@ -180,6 +186,10 @@ impl Mapping {
                         .trim_start_matches("pickcode://")
                         .trim_start_matches("pickcode:")
                         .trim_start_matches("115://")
+                        .trim_start_matches("guangya://")
+                        .trim_start_matches("guangya:")
+                        .trim_start_matches("gyp://")
+                        .trim_start_matches("gyp:")
                         .trim_matches('/')
                         .to_string();
                     Target {
@@ -222,6 +232,9 @@ pub struct StrmIndex {
     built_at: Instant,
     map: HashMap<String, PathBuf>,
     filled: bool,
+    /// When off, a `.strm` path is a plain path: the file is never opened and
+    /// the address it names is never handed on.
+    enabled: bool,
 }
 
 impl StrmIndex {
@@ -232,7 +245,20 @@ impl StrmIndex {
             built_at: Instant::now() - Duration::from_secs(3600),
             map: HashMap::new(),
             filled: false,
+            enabled: true,
         }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.map.clear();
+            self.filled = false;
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
     }
 
     pub fn roots(&self) -> &[String] {
@@ -240,6 +266,11 @@ impl StrmIndex {
     }
 
     pub fn refresh(&mut self) -> usize {
+        if !self.enabled {
+            self.map.clear();
+            self.filled = false;
+            return 0;
+        }
         let mut map = HashMap::new();
         for root in &self.roots {
             let root = Path::new(root);
@@ -276,6 +307,9 @@ impl StrmIndex {
     }
 
     pub fn locate(&mut self, name: &str) -> Option<PathBuf> {
+        if !self.enabled {
+            return None;
+        }
         if !self.filled || self.built_at.elapsed() > self.ttl {
             self.refresh();
         }
@@ -435,6 +469,14 @@ mod tests {
     }
 
     #[test]
+    fn guangya_file_id_target() {
+        let mapping = Mapping::new(&server("/mnt/gyp => gyp:file-123"));
+        let target = mapping.map("/mnt/gyp/x.mkv");
+        assert_eq!(target.kind, Kind::Pickcode);
+        assert_eq!(target.value, "file-123");
+    }
+
+    #[test]
     fn local_and_ignored_prefixes() {
         let mapping = Mapping::new(&MediaServer {
             local_filepath: "/mnt/local".into(),
@@ -473,6 +515,39 @@ mod tests {
         let target = resolve_media(&index, &mapping, "/Film.strm");
         assert_eq!(target.kind, Kind::Path);
         assert_eq!(target.value, "/媒体库/x.mkv");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_strm_holding_an_address_is_redirected_to_it() {
+        let mapping = Mapping::new(&server(""));
+        let dir = std::env::temp_dir().join(format!("pley302-strm-http-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Film.strm"),
+            "#EXTM3U\nhttps://cdn.example.com/a.mkv|User-Agent=x\n",
+        )
+        .unwrap();
+        let mut index = Mutex::new(StrmIndex::new(&[dir.to_string_lossy().to_string()]));
+        index.get_mut().unwrap().refresh();
+        let target = resolve_media(&index, &mapping, "/Film.strm");
+        assert_eq!(target.kind, Kind::Http);
+        assert_eq!(target.value, "https://cdn.example.com/a.mkv");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strm_lookup_off_leaves_the_path_alone() {
+        let mapping = Mapping::new(&server("/mnt/lib => /lib"));
+        let dir = std::env::temp_dir().join(format!("pley302-strm-off-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Film.strm"), "https://cdn.example.com/a.mkv\n").unwrap();
+        let mut index = Mutex::new(StrmIndex::new(&[dir.to_string_lossy().to_string()]));
+        index.get_mut().unwrap().set_enabled(false);
+        assert_eq!(index.get_mut().unwrap().refresh(), 0);
+        let target = resolve_media(&index, &mapping, "/mnt/lib/Film.strm");
+        assert_eq!(target.kind, Kind::Path);
+        assert_eq!(target.value, "/lib/Film.strm");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
