@@ -299,6 +299,7 @@
         <label class="field"><span>忽略路径（命中后交给上游）</span><textarea id="f-direct"></textarea></label>
       </div>
       <label class="field"><span>strm 库目录（扫 .strm，按文件名还原路径）</span><textarea id="f-roots"></textarea></label>
+      <label class="switch"><input type="checkbox" id="f-strmlink"><span class="track"></span><span>读 .strm 里的地址（关掉则 .strm 只按普通路径走）</span></label>
       <label class="switch"><input type="checkbox" id="f-switch"><span class="track"></span><span>启用</span></label>
     </div>
     <footer><button class="btn" id="editor-cancel">取消</button><button class="btn primary" id="editor-save">确定</button></footer>
@@ -525,6 +526,7 @@ function openEditor(index) {
   el("f-local").value = item.local_filepath || "";
   el("f-direct").value = item.direct_path || "";
   el("f-roots").value = item.library_roots || "";
+  el("f-strmlink").checked = item.strm_link !== false;
   el("f-switch").checked = Boolean(item.switch);
   el("editor").hidden = false;
 }
@@ -539,6 +541,7 @@ function saveEditor() {
     local_filepath: el("f-local").value,
     direct_path: el("f-direct").value,
     library_roots: el("f-roots").value,
+    strm_link: el("f-strmlink").checked,
     switch: el("f-switch").checked,
   };
   if (state.editing < 0) state.settings.emby_servers.push(item);

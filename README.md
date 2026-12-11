@@ -50,6 +50,7 @@ emby_servers:
     local_filepath: ""
     direct_path: ""
     library_roots: /root/media   # 扫这里的 .strm，按文件名还原路径
+    strm_link: true              # 读 .strm 里那一行地址；false 则 .strm 当普通路径
 ```
 
 `filepath_mapping` 一行一个 `a => b`，按最长前缀匹配；`b` 可以是 115 里的路径、

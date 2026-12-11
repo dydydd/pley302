@@ -35,6 +35,7 @@ pub struct Runtime {
     pub config: RwLock<Config>,
     listeners: Mutex<HashMap<u16, Listener>>,
     http: reqwest::Client,
+    upstream_http: reqwest::Client,
     started: Instant,
 }
 
@@ -52,7 +53,12 @@ impl Runtime {
             config: RwLock::new(config),
             listeners: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_default(),
+            upstream_http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             started: Instant::now(),
@@ -108,6 +114,7 @@ impl Runtime {
             stats.legacy
         );
         let mut index = StrmIndex::new(&server.roots());
+        index.set_enabled(server.strm_link);
         let count = index.refresh();
         tracing::info!("indexed {count} .strm files for {}", server.name);
         Proxy {
@@ -129,6 +136,7 @@ impl Runtime {
                 shared.relist_guard_seconds,
             )),
             http: self.http.clone(),
+            upstream_http: self.upstream_http.clone(),
             rewrite_cors_js: shared.rewrite_cors_js,
             prefetch: shared.prefetch,
             verify: shared.verify_redirect,
@@ -304,6 +312,7 @@ pub fn settings_view(config: &Config) -> Value {
                 "local_filepath": item.local_filepath,
                 "direct_path": item.direct_path,
                 "library_roots": item.library_roots,
+                "strm_link": item.strm_link,
             })
         })
         .collect();
@@ -424,6 +433,10 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
                 local_filepath: text("local_filepath"),
                 direct_path: text("direct_path"),
                 library_roots: text("library_roots"),
+                strm_link: entry
+                    .get("strm_link")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
             });
         }
         if parsed.is_empty() {

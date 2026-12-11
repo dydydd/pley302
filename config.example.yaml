@@ -37,3 +37,4 @@ emby_servers:
     local_filepath: ""              # 这些前缀由本服务发字节
     direct_path: ""                 # 这些前缀直接交给上游
     library_roots: /media           # 扫这里的 .strm，按文件名还原路径
+    strm_link: true                 # 读 .strm 里那一行地址并 302 过去；false 则 .strm 当普通路径

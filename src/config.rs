@@ -83,6 +83,8 @@ pub struct EmbyServer {
     pub local_filepath: String,
     pub direct_path: String,
     pub library_roots: String,
+    /// Read a `.strm` file and answer with the address it names.
+    pub strm_link: bool,
 }
 
 impl Default for EmbyServer {
@@ -97,6 +99,7 @@ impl Default for EmbyServer {
             local_filepath: String::new(),
             direct_path: String::new(),
             library_roots: String::new(),
+            strm_link: true,
         }
     }
 }

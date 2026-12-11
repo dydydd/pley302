@@ -58,6 +58,7 @@ pub struct Proxy {
     pub playback: Ttl<Value>,
     pub v115: Arc<dyn Resolver>,
     pub http: reqwest::Client,
+    pub upstream_http: reqwest::Client,
     pub rewrite_cors_js: bool,
     pub prefetch: bool,
     pub verify: bool,
@@ -242,7 +243,7 @@ async fn playback_info(
 
     let payload: Option<Value> = body.and_then(|bytes| serde_json::from_slice(bytes).ok());
     let answer = match emby::playback_info(
-        &proxy.http,
+        &proxy.upstream_http,
         &proxy.server.host,
         item,
         query,
@@ -321,7 +322,7 @@ async fn play(
     }
 
     let answer = match emby::playback_info(
-        &proxy.http,
+        &proxy.upstream_http,
         &proxy.server.host,
         item,
         query,
@@ -548,16 +549,18 @@ async fn passthrough(
         target.push('?');
         target.push_str(query);
     }
-    let mut request = proxy.http.request(method.clone(), &target);
+    let mut request = proxy.upstream_http.request(method.clone(), &target);
     for (name, value) in headers {
         let lowered = name.to_ascii_lowercase();
-        if lowered == "host"
-            || lowered == "content-length"
-            || HOP_HEADERS.contains(&lowered.as_str())
-        {
+        if lowered == "content-length" || HOP_HEADERS.contains(&lowered.as_str()) {
             continue;
         }
         request = request.header(name, value);
+    }
+    if !headers.contains_key("host")
+        && let Some(authority) = uri.authority()
+    {
+        request = request.header("host", authority.as_str());
     }
     if let Some(bytes) = body {
         request = request.body(bytes.to_vec());
@@ -582,10 +585,11 @@ async fn stream_upstream(upstream: reqwest::Response, buffer: bool) -> Response 
     *response.status_mut() = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
     let head = response.headers_mut();
     for (name, value) in headers.iter() {
-        if HOP_HEADERS.contains(&name.as_str()) {
+        let lowered = name.as_str();
+        if HOP_HEADERS.contains(&lowered) || (buffer && lowered == "content-length") {
             continue;
         }
-        head.insert(name.clone(), value.clone());
+        head.append(name.clone(), value.clone());
     }
     response
 }

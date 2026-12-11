@@ -217,10 +217,24 @@ pub async fn playback_info(
         Some(payload) => http.post(&url).json(payload),
         None => http.get(&url),
     };
-    request = request.query(&params);
+    request = request
+        .query(&params)
+        .timeout(std::time::Duration::from_secs(60));
     for (name, value) in headers {
         let lowered = name.to_ascii_lowercase();
-        if lowered == "host" || lowered == "content-length" || lowered == "content-type" {
+        if matches!(
+            lowered.as_str(),
+            "content-length"
+                | "content-type"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailers"
+                | "transfer-encoding"
+                | "upgrade"
+        ) {
             continue;
         }
         request = request.header(name, value);
