@@ -4,8 +4,9 @@
 //! 115 only answers for its own view of the same file, so the user writes
 //! `a => b` rules, applied longest prefix first.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -126,7 +127,11 @@ impl Mapping {
         let local: Vec<String> = server
             .local_paths()
             .into_iter()
-            .map(|p| normalise(&p))
+            .filter(|path| {
+                let path = Path::new(path);
+                path.is_absolute() && path.parent().is_some()
+            })
+            .map(|path| normalise(&path))
             .collect();
         let direct: Vec<String> = server
             .direct_paths()
@@ -152,6 +157,31 @@ impl Mapping {
     pub fn is_local(&self, path: &str) -> bool {
         let path = normalise(path);
         self.local.iter().any(|prefix| Self::under(&path, prefix))
+    }
+
+    /// Open a regular file under a configured local media root.
+    pub(crate) async fn open_local(&self, path: &str) -> Option<tokio::fs::File> {
+        let root = self
+            .local
+            .iter()
+            .filter(|root| Self::under(path, root))
+            .max_by_key(|root| root.len())?;
+        let candidate = Path::new(path);
+        if candidate
+            .components()
+            .any(|part| part == Component::ParentDir)
+        {
+            return None;
+        }
+        let root = tokio::fs::canonicalize(root).await.ok()?;
+        let resolved = tokio::fs::canonicalize(candidate).await.ok()?;
+        if root.parent().is_none()
+            || !resolved.starts_with(&root)
+            || !tokio::fs::metadata(&resolved).await.ok()?.is_file()
+        {
+            return None;
+        }
+        tokio::fs::File::open(resolved).await.ok()
     }
 
     pub fn map(&self, path: &str) -> Target {
@@ -242,18 +272,23 @@ fn clouddrive_relative(path: &str) -> Option<String> {
     (!tail.is_empty()).then(|| format!("/{tail}"))
 }
 
-/// Name -> the address a `.strm` file names, so a PlaybackInfo that carries
-/// only the file name can still be turned into a path.
+/// Index local and upstream library paths, with a fallback for unique filenames.
 #[derive(Debug)]
 pub struct StrmIndex {
     roots: Vec<String>,
     ttl: Duration,
     built_at: Instant,
-    map: HashMap<String, PathBuf>,
+    map: HashMap<String, Vec<StrmFile>>,
     filled: bool,
-    /// When off, a `.strm` path is a plain path: the file is never opened and
-    /// the address it names is never handed on.
+    /// When disabled the directory tree and its files are never opened.
     enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+struct StrmFile {
+    path: PathBuf,
+    root: PathBuf,
+    relative: PathBuf,
 }
 
 impl StrmIndex {
@@ -261,7 +296,7 @@ impl StrmIndex {
         Self {
             roots: roots.to_vec(),
             ttl: Duration::from_secs(120),
-            built_at: Instant::now() - Duration::from_secs(3600),
+            built_at: Instant::now(),
             map: HashMap::new(),
             filled: false,
             enabled: true,
@@ -286,130 +321,193 @@ impl StrmIndex {
 
     pub fn refresh(&mut self) -> usize {
         if !self.enabled {
-            self.map.clear();
-            self.filled = false;
             return 0;
         }
-        let mut map = HashMap::new();
+
+        let mut map: HashMap<String, Vec<StrmFile>> = HashMap::new();
+        let mut visited = HashSet::new();
+        let mut count = 0;
         for root in &self.roots {
-            let root = Path::new(root);
-            if !root.is_dir() {
+            let Ok(canonical) = Path::new(root).canonicalize() else {
+                continue;
+            };
+            if canonical.parent().is_none() || !canonical.is_dir() {
                 continue;
             }
-            let mut stack = vec![root.to_path_buf()];
+            let mut stack = vec![PathBuf::from(root)];
             while let Some(directory) = stack.pop() {
-                let Ok(entries) = std::fs::read_dir(&directory) else {
+                if !visited.insert(directory.clone()) {
+                    continue;
+                }
+                let Ok(entries) = std::fs::read_dir(directory) else {
                     continue;
                 };
                 for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        stack.push(path);
-                        continue;
-                    }
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    let Ok(kind) = entry.file_type() else {
                         continue;
                     };
-                    if !name.to_ascii_lowercase().ends_with(".strm") {
-                        continue;
+                    let path = entry.path();
+                    if kind.is_dir() {
+                        stack.push(path);
+                    } else if kind.is_file() {
+                        let Some(extension) = path.extension().and_then(|value| value.to_str())
+                        else {
+                            continue;
+                        };
+                        if !extension.eq_ignore_ascii_case("strm") {
+                            continue;
+                        }
+                        let (Some(name), Some(stem)) = (
+                            path.file_name().and_then(|name| name.to_str()),
+                            path.file_stem().and_then(|stem| stem.to_str()),
+                        ) else {
+                            continue;
+                        };
+                        let Ok(relative) = path.strip_prefix(root) else {
+                            continue;
+                        };
+                        let file = StrmFile {
+                            path: path.clone(),
+                            root: canonical.clone(),
+                            relative: relative.to_owned(),
+                        };
+                        map.entry(name.into()).or_default().push(file.clone());
+                        map.entry(stem.into()).or_default().push(file);
+                        count += 1;
                     }
-                    map.entry(name.to_string()).or_insert_with(|| path.clone());
-                    map.entry(name.trim_end_matches(".strm").to_string())
-                        .or_insert(path);
                 }
             }
         }
         self.map = map;
         self.built_at = Instant::now();
         self.filled = true;
-        self.map.len() / 2
+        count
     }
 
-    pub fn locate(&mut self, name: &str) -> Option<PathBuf> {
+    fn locate_file(&mut self, name: &str) -> Option<&StrmFile> {
         if !self.enabled {
             return None;
         }
         if !self.filled || self.built_at.elapsed() > self.ttl {
             self.refresh();
         }
-        let base = name.rsplit('/').next().unwrap_or(name);
-        self.map
-            .get(base)
-            .or_else(|| self.map.get(base.trim_end_matches(".strm")))
-            .cloned()
+        // Full paths are preferred, including upstream mounts that share the directory suffix.
+        let name = name.replace('\\', "/");
+        let requested = Path::new(&name);
+        let base = requested.file_name()?.to_str()?;
+        let candidates = self.map.get(base)?;
+        if let Some(exact) = candidates.iter().find(|file| file.path == requested) {
+            return Some(exact);
+        }
+        if let [only] = candidates.as_slice() {
+            return Some(only);
+        }
+
+        // Compare the subdirectory under each configured root when absolute mount paths differ.
+        let mut matching = candidates.iter().filter(|file| {
+            file.relative.components().count() > 1 && requested.ends_with(&file.relative)
+        });
+        let first = matching.next()?;
+        matching.next().is_none().then_some(first)
     }
 
-    /// The first meaningful line of the `.strm` file `name` points at.
+    pub fn locate(&mut self, name: &str) -> Option<PathBuf> {
+        self.locate_file(name).map(|file| file.path.clone())
+    }
+
+    /// Read the first meaningful line of the `.strm` file `name` points at.
     pub fn target(&mut self, name: &str) -> Option<String> {
-        let path = self.locate(name)?;
-        let bytes = std::fs::read(&path).ok()?;
-        let text = match String::from_utf8(bytes.clone()) {
-            Ok(text) => text,
-            Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
-        };
-        text.lines()
+        const MAX_STRM_BYTES: u64 = 64 * 1024;
+        let file = self.locate_file(name)?;
+        let path = file.path.canonicalize().ok()?;
+        if !path.starts_with(&file.root) || !path.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(MAX_STRM_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_STRM_BYTES {
+            return None;
+        }
+        String::from_utf8_lossy(&bytes)
+            .lines()
             .map(str::trim)
             .find(|line| !line.is_empty() && !line.starts_with('#'))
             .map(str::to_string)
     }
 }
 
-/// A `.strm` entry resolved to what the service should do with it.
-pub fn resolve_media(index: &Mutex<StrmIndex>, mapping: &Mapping, path: &str) -> Target {
-    media_target(index, path, |path| Some(mapping.map(path)))
-        .expect("Emby accepts unmapped 115 paths")
-}
-
-/// Jellyfin can also serve ordinary local media directly from the upstream disk.
+/// Resolve a source that the gateway is configured to deliver.
 pub(crate) fn resolve_configured_media(
     index: &Mutex<StrmIndex>,
     mapping: &Mapping,
-    path: &str,
+    source: &str,
 ) -> Option<Target> {
-    if mapping.is_ignored(path) {
+    if mapping.is_ignored(source) {
         return None;
     }
-    media_target(index, path, |path| {
-        (!mapping.is_ignored(path))
-            .then(|| mapping.configured_target(path))
-            .flatten()
-    })
-}
-
-fn media_target(
-    index: &Mutex<StrmIndex>,
-    path: &str,
-    map: impl FnOnce(&str) -> Option<Target>,
-) -> Option<Target> {
-    let name_only = !path.trim_matches('/').contains('/');
-    let media = if (path.to_ascii_lowercase().ends_with(".strm") || name_only)
-        && let Ok(mut index) = index.lock()
-        && let Some(inner) = index.target(path)
-    {
-        inner
+    let source_url = web_url(source);
+    let source_path = source.replace('\\', "/");
+    let extension = Path::new(&source_path)
+        .extension()
+        .and_then(|value| value.to_str());
+    let is_strm = extension.is_some_and(|extension| extension.eq_ignore_ascii_case("strm"));
+    let name_only = !source_path.trim_matches('/').contains('/');
+    let from_strm = if source_url.is_none() && (is_strm || name_only) {
+        let mut index = index.lock().ok()?;
+        let target = index.target(source);
+        if is_strm && index.enabled() && target.is_none() {
+            return None;
+        }
+        target
     } else {
-        path.to_owned()
+        None
     };
-    let lowered = media.to_ascii_lowercase();
-    if lowered.starts_with("http://") || lowered.starts_with("https://") {
-        let address = media.split('|').next().unwrap_or(&media).trim();
+    let media = from_strm.as_deref().unwrap_or(source);
+    if mapping.is_ignored(media) {
+        return None;
+    }
+    let map = |path: &str| {
+        if mapping.is_ignored(path) {
+            None
+        } else if from_strm.is_some() {
+            // A local, explicitly indexed stream file can point directly into the drive.
+            Some(mapping.map(path))
+        } else {
+            mapping.configured_target(path)
+        }
+    };
+    if let Some(address) = web_url(media) {
         if let Some(file_id) = guangya_play_file(address) {
             return Some(Target {
                 kind: Kind::Pickcode,
                 value: file_id,
-                source: path.to_string(),
+                source: source.to_owned(),
             });
         }
-        if let Some(inner) = self_reference(address) {
-            return map(&inner);
+        if let Some(path) = self_reference(address) {
+            return map(&path);
         }
         return Some(Target {
             kind: Kind::Http,
             value: address.into(),
-            source: path.to_string(),
+            source: source.to_owned(),
         });
     }
-    map(&media)
+    map(media)
+}
+
+fn web_url(text: &str) -> Option<&str> {
+    let address = text.split('|').next()?.trim();
+    let url = url::Url::parse(address).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(address)
 }
 
 /// Existing Guangya `.strm` files often point at a local player route shaped
@@ -569,7 +667,7 @@ mod tests {
         )
         .unwrap();
         *index.get_mut().unwrap() = StrmIndex::new(&[dir.to_string_lossy().to_string()]);
-        let target = resolve_media(&index, &mapping, "/Film.strm");
+        let target = resolve_configured_media(&index, &mapping, "/Film.strm").unwrap();
         assert_eq!(target.kind, Kind::Path);
         assert_eq!(target.value, "/媒体库/x.mkv");
         let _ = std::fs::remove_dir_all(&dir);
@@ -587,7 +685,7 @@ mod tests {
         .unwrap();
         let mut index = Mutex::new(StrmIndex::new(&[dir.to_string_lossy().to_string()]));
         index.get_mut().unwrap().refresh();
-        let target = resolve_media(&index, &mapping, "/Film.strm");
+        let target = resolve_configured_media(&index, &mapping, "/Film.strm").unwrap();
         assert_eq!(target.kind, Kind::Http);
         assert_eq!(target.value, "https://cdn.example.com/a.mkv");
         let _ = std::fs::remove_dir_all(&dir);
@@ -597,20 +695,48 @@ mod tests {
     fn a_guangya_play_address_uses_the_embedded_file_id() {
         let index = Mutex::new(StrmIndex::new(&[]));
         let mapping = Mapping::new(&server(""));
-        let target = resolve_media(
+        let target = resolve_configured_media(
             &index,
             &mapping,
-            "http://127.0.0.1:12366/playgy/1978453338882474069/ADA9B2B9/17661107102/Movie.mkv",
-        );
+            "http://127.0.0.1:12366/playgy/1978453338882474069/example/17661107102/Movie.mkv",
+        )
+        .unwrap();
         assert_eq!(target.kind, Kind::Pickcode);
         assert_eq!(target.value, "1978453338882474069");
 
-        let other = resolve_media(
+        let other = resolve_configured_media(
             &index,
             &mapping,
             "http://127.0.0.1:12366/playgy/not-a-file/token/time/Movie.mkv",
-        );
+        )
+        .unwrap();
         assert_eq!(other.kind, Kind::Http);
+    }
+
+    #[test]
+    fn strm_uses_the_requested_directory_and_rejects_ambiguous_names() {
+        let dir = std::env::temp_dir().join(format!("yingdu-strm-name-{}", std::process::id()));
+        let drama = dir.join("Drama");
+        let comedy = dir.join("Comedy");
+        std::fs::create_dir_all(&drama).unwrap();
+        std::fs::create_dir_all(&comedy).unwrap();
+        std::fs::write(drama.join("Film.strm"), "https://cdn.example/drama").unwrap();
+        std::fs::write(comedy.join("Film.strm"), "https://cdn.example/comedy").unwrap();
+        let mut index = StrmIndex::new(&[dir.to_string_lossy().into_owned()]);
+        assert_eq!(index.refresh(), 2);
+        assert_eq!(
+            index
+                .target(drama.join("Film.strm").to_str().unwrap())
+                .as_deref(),
+            Some("https://cdn.example/drama")
+        );
+        assert_eq!(
+            index.target("/upstream/Comedy/Film.strm").as_deref(),
+            Some("https://cdn.example/comedy")
+        );
+        assert!(index.target("Film.strm").is_none());
+        assert!(index.target("Film").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -622,7 +748,7 @@ mod tests {
         let mut index = Mutex::new(StrmIndex::new(&[dir.to_string_lossy().to_string()]));
         index.get_mut().unwrap().set_enabled(false);
         assert_eq!(index.get_mut().unwrap().refresh(), 0);
-        let target = resolve_media(&index, &mapping, "/mnt/lib/Film.strm");
+        let target = resolve_configured_media(&index, &mapping, "/mnt/lib/Film.strm").unwrap();
         assert_eq!(target.kind, Kind::Path);
         assert_eq!(target.value, "/lib/Film.strm");
         let _ = std::fs::remove_dir_all(&dir);

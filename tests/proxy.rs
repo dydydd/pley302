@@ -484,7 +484,7 @@ fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>
     });
     let proxy = Arc::new(Proxy {
         mapping: Mapping::new(&server),
-        index: Mutex::new(StrmIndex::new(&[])),
+        index: Arc::new(Mutex::new(StrmIndex::new(&[]))),
         redirects: Redirects::new(60, 2, 64),
         playback: Ttl::new(60),
         login_names: None,
@@ -673,7 +673,7 @@ async fn playback_metadata_uses_the_public_line_that_received_the_request() {
     use std::net::SocketAddr;
 
     let host = upstream().await;
-    let (mut proxy, _) = make_proxy(&host, "", "");
+    let (mut proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", "");
     let settings = Arc::get_mut(&mut proxy).unwrap();
     settings.trusted_proxies = vec!["127.0.0.1".parse().unwrap()];
     settings.server.public_address = "https://legacy.example".into();
@@ -786,20 +786,211 @@ async fn web_redirects_reach_the_browser_on_the_proxy_origin() {
 }
 
 #[tokio::test]
-async fn an_http_mapping_redirects_without_asking_115() {
-    let host = upstream().await;
+async fn an_authorized_item_can_redirect_to_a_configured_http_target() {
+    let host = serve(
+        Router::new().fallback(any(|request: Request<Body>| async move {
+            match request.uri().path() {
+                "/Users/Me" => axum::Json(serde_json::json!({"Id": "uid-alice"})).into_response(),
+                "/Items/42/PlaybackInfo" => axum::Json(serde_json::json!({
+                    "MediaSources": [{"Id": "src-1", "Path": "/mnt/alist/电影/片.mkv"}]
+                }))
+                .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        })),
+    )
+    .await;
     let (proxy, stub) = make_proxy(
         &host,
         "/mnt/alist => https://ol.example.com/d/115",
         "https://unused",
     );
-    let (status, headers, _) = call(proxy, "GET", "/d/mnt/alist/电影/片.mkv").await;
+    let (status, headers, _) =
+        call(proxy.clone(), "GET", "/Videos/42/stream?api_key=user-token").await;
     assert_eq!(status, StatusCode::FOUND);
     assert_eq!(
         headers.get("location").map(String::as_str),
         Some("https://ol.example.com/d/115/%E7%94%B5%E5%BD%B1/%E7%89%87.mkv")
     );
     assert!(stub.asked.lock().unwrap().is_empty());
+
+    for route in ["d", "r"] {
+        let (status, headers, _) = call(
+            proxy.clone(),
+            "GET",
+            &format!("/{route}/mnt/alist/film.mkv"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!headers.contains_key("location"));
+    }
+}
+
+#[tokio::test]
+async fn emby_preserves_native_sources_and_routes_only_managed_sources() {
+    let native = serde_json::json!({
+        "Id": "native",
+        "Path": "/mnt/native/film.mkv",
+        "SupportsDirectPlay": true,
+    });
+    let transcode = serde_json::json!({
+        "Id": "transcode",
+        "Path": "/mnt/cloud/115/film.mkv",
+        "SupportsDirectPlay": false,
+        "SupportsTranscoding": true,
+        "TranscodingUrl": "/Videos/42/master.m3u8",
+    });
+    let opening = serde_json::json!({
+        "Id": "opening",
+        "Path": "/mnt/cloud/115/live.mkv",
+        "RequiresOpening": true,
+        "SupportsDirectPlay": false,
+    });
+    let ordinary = serde_json::json!({"Id": "ordinary", "Path": "/upstream/film.mkv"});
+    let managed = serde_json::json!({"Id": "managed", "Path": "/mnt/cloud/115/film.mkv"});
+    let info = serde_json::json!({"MediaSources": [native, opening, ordinary, transcode, managed]});
+    let host = serve(Router::new().fallback(any({
+        let info = info.clone();
+        move |request: Request<Body>| {
+            let info = info.clone();
+            async move {
+                match request.uri().path() {
+                    "/Users/Me" => {
+                        axum::Json(serde_json::json!({"Id": "uid-alice"})).into_response()
+                    }
+                    "/Items/42/PlaybackInfo" => axum::Json(info).into_response(),
+                    "/Videos/42/stream" => (StatusCode::OK, "native bytes").into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }
+    })))
+    .await;
+    let (mut proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /cloud", "https://unused");
+    let settings = Arc::get_mut(&mut proxy).unwrap();
+    settings.server.direct_path = "/mnt/native".into();
+    settings.mapping = Mapping::new(&settings.server);
+
+    let (status, _, body) = call(
+        proxy.clone(),
+        "GET",
+        "/Items/42/PlaybackInfo?api_key=user-token",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rewritten: serde_json::Value = serde_json::from_str(&body).unwrap();
+    for index in 0..4 {
+        assert_eq!(
+            rewritten["MediaSources"][index],
+            info["MediaSources"][index]
+        );
+    }
+    assert!(
+        rewritten["MediaSources"][4]["Path"]
+            .as_str()
+            .unwrap()
+            .contains("MediaSourceId=managed")
+    );
+    for source in ["native", "opening", "ordinary", "transcode"] {
+        let (status, _, body) = call(
+            proxy.clone(),
+            "GET",
+            &format!("/Videos/42/stream?api_key=user-token&MediaSourceId={source}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "native bytes");
+    }
+    let (status, _, _) = call(
+        proxy,
+        "GET",
+        "/Videos/42/stream?api_key=user-token&MediaSourceId=managed",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(*stub.asked.lock().unwrap(), ["uid-alice:/cloud/film.mkv"]);
+}
+
+#[tokio::test]
+async fn an_authorized_local_item_serves_ranges_and_empty_head_responses() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("yingdu-local-media-{stamp:x}"));
+    std::fs::create_dir(&dir).unwrap();
+    let local = dir.join("video.mp4");
+    std::fs::write(&local, b"abcdef").unwrap();
+    let host = serve(Router::new().fallback(any(move |request: Request<Body>| {
+        let path = local.to_string_lossy().into_owned();
+        async move {
+            match request.uri().path() {
+                "/Users/Me" => axum::Json(serde_json::json!({"Id": "uid-alice"})).into_response(),
+                "/Items/42/PlaybackInfo" => axum::Json(serde_json::json!({
+                    "MediaSources": [{"Id": "src-1", "Path": path}]
+                }))
+                .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    })))
+    .await;
+    let (mut proxy, stub) = make_proxy(&host, "", "https://unused");
+    let settings = Arc::get_mut(&mut proxy).unwrap();
+    settings.server.local_filepath = dir.to_string_lossy().into_owned();
+    settings.mapping = Mapping::new(&settings.server);
+    for (method, range, status, content_range, length, bytes) in [
+        (
+            "GET",
+            "bytes=1-3",
+            StatusCode::PARTIAL_CONTENT,
+            Some("bytes 1-3/6"),
+            "3",
+            "bcd",
+        ),
+        (
+            "GET",
+            "bytes=-2",
+            StatusCode::PARTIAL_CONTENT,
+            Some("bytes 4-5/6"),
+            "2",
+            "ef",
+        ),
+        (
+            "GET",
+            "bytes=6-",
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            Some("bytes */6"),
+            "0",
+            "",
+        ),
+        ("HEAD", "bytes=1-3", StatusCode::OK, None, "6", ""),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri("/Videos/42/stream?api_key=user-token")
+            .header("Range", range)
+            .body(Body::empty())
+            .unwrap();
+        let response = proxy::app(proxy.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["content-length"], length);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-range")
+                .map(|value| value.to_str().unwrap()),
+            content_range
+        );
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            bytes.as_bytes()
+        );
+    }
+    assert!(stub.asked.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

@@ -1,9 +1,7 @@
 //! The proxy: one ASGI-sized job, in axum.
 //!
-//! Requests fall into four buckets, in this order: `PlaybackInfo` (answered by
-//! the real server, then rewritten), the play request (`/videos/{id}/stream`
-//! and friends, answered with a 302), our own `/d/` and `/r/` routes, and
-//! everything else passed through while the body streams.
+//! Playback metadata and item streams share the same source classification.
+//! Native media, unrelated requests and WebSockets pass through to the upstream.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -48,8 +46,8 @@ static DOWNLOAD: LazyLock<Regex> =
 static PLAYBACK_SEGMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^/(?:emby/)?(?:(?:videos|audio)/[^/]+/(?:hls[^/]*(?:/|$)|universal(?:/|$)|[^/]+\.(?:m3u8|mpd|ts|m4s)$)|livetv/livestreamfiles/)").unwrap()
 });
-static DIRECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/d/(?P<path>.+)$").unwrap());
-static RELAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/r/(?P<path>.+)$").unwrap());
+static RETIRED_PATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^/(?:emby/)?(?:d|r)(?:/|$)").unwrap());
 static BASEHTML: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)basehtmlplayer\.js").unwrap());
 static LOGIN_JS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^/(?:emby/)?web/startup/login\.js$").unwrap());
@@ -77,7 +75,7 @@ const HOP_HEADERS: [&str; 8] = [
 pub struct Proxy {
     pub server: MediaServer,
     pub mapping: Mapping,
-    pub index: Mutex<StrmIndex>,
+    pub index: Arc<Mutex<StrmIndex>>,
     pub redirects: Redirects,
     pub playback: Ttl<Value>,
     pub login_names: Option<Arc<Library>>,
@@ -87,11 +85,6 @@ pub struct Proxy {
     pub rewrite_cors_js: bool,
     pub verify: bool,
     pub trusted_proxies: Vec<IpAddr>,
-}
-
-enum DirectMode {
-    Redirect,
-    Relay,
 }
 
 /// The public entry point used for this particular request.
@@ -129,15 +122,11 @@ fn forwarded_value<'a>(headers: &'a HeaderMap, name: &str, trusted: bool) -> Opt
 }
 
 impl Proxy {
-    pub fn resolve(&self, path: &str) -> Target {
-        mapping::resolve_media(&self.index, &self.mapping, path)
-    }
-
     async fn dispatch(State(proxy): State<Arc<Self>>, request: Request) -> Response {
         proxy.handle(request).await
     }
 
-    async fn handle(&self, request: Request) -> Response {
+    pub(crate) async fn handle(&self, request: Request) -> Response {
         let (parts, body) = request.into_parts();
         let peer = parts
             .extensions
@@ -202,6 +191,11 @@ impl Proxy {
             truncate(&agent, 40)
         );
 
+        let policy_path = urlencoding::decode(path).unwrap_or_else(|_| path.into());
+        if RETIRED_PATH.is_match(&policy_path) {
+            return error(StatusCode::FORBIDDEN, "请通过已授权的媒体条目播放");
+        }
+
         if parts.method == Method::OPTIONS {
             return cors_no_content();
         }
@@ -221,23 +215,18 @@ impl Proxy {
                 .await;
         }
 
-        let policy_path = urlencoding::decode(path).unwrap_or_else(|_| path.into());
-        let account_playback = PLAYBACKINFO.is_match(&policy_path)
+        let playback = PLAYBACKINFO.is_match(&policy_path)
             || STREAM.is_match(&policy_path)
             || DOWNLOAD.is_match(&policy_path)
             || PLAYBACK_SEGMENT.is_match(&policy_path);
-        let verified =
-            if account_playback || DIRECT.is_match(&policy_path) || RELAY.is_match(&policy_path) {
-                match self
-                    .playback_access(account_playback, &query, &headers, &agent)
-                    .await
-                {
-                    Ok(user) => user,
-                    Err((status, message)) => return error(status, &message),
-                }
-            } else {
-                None
-            };
+        let verified = if playback {
+            match self.playback_access(&query, &headers, &agent).await {
+                Ok(user) => user,
+                Err((status, message)) => return error(status, &message),
+            }
+        } else {
+            None
+        };
 
         let body = if parts.method == Method::POST
             || parts.method == Method::PUT
@@ -267,19 +256,6 @@ impl Proxy {
                 )
                 .await;
         }
-        for (pattern, mode) in [
-            (&*DIRECT, DirectMode::Redirect),
-            (&*RELAY, DirectMode::Relay),
-        ] {
-            if let Some(inner) = pattern
-                .captures(path)
-                .and_then(|captures| captures.name("path"))
-            {
-                let decoded =
-                    urlencoding::decode(inner.as_str()).unwrap_or_else(|_| inner.as_str().into());
-                return self.direct(&headers, &decoded, mode).await;
-            }
-        }
         let download = DOWNLOAD.is_match(path);
         let jellyfin = self.server.kind() == MediaServerKind::Jellyfin;
         let direct_play = !jellyfin
@@ -294,7 +270,14 @@ impl Proxy {
                 .or_else(|| DOWNLOAD.captures(path))
                 .and_then(|capture| capture.name("item"))
             && let Some(response) = self
-                .play(item.as_str(), &query, &headers, verified, download)
+                .play(
+                    &parts.method,
+                    item.as_str(),
+                    &query,
+                    &headers,
+                    verified,
+                    download,
+                )
                 .await
         {
             return response;
@@ -534,7 +517,6 @@ impl Proxy {
     /// Check player preferences before returning playback metadata or any direct URL.
     async fn playback_access(
         &self,
-        account_playback: bool,
         query: &HashMap<String, String>,
         headers: &HashMap<String, String>,
         agent: &str,
@@ -552,10 +534,9 @@ impl Proxy {
             return Err((StatusCode::FORBIDDEN, "此播放器 UA 未获准播放".into()));
         }
         let now = watch::now_ms();
-        if !account_playback
-            || !library
-                .has_expired_accounts(host, now)
-                .map_err(|_| unavailable())?
+        if !library
+            .has_expired_accounts(host, now)
+            .map_err(|_| unavailable())?
         {
             return Ok(None);
         }
@@ -588,7 +569,7 @@ impl Proxy {
         .await
     }
 
-    /// PlaybackInfo: ask the server, then point every source back here.
+    /// Rewrite eligible Emby media sources using the same decision as stream requests.
     async fn playback_info(
         &self,
         method: &Method,
@@ -654,14 +635,52 @@ impl Proxy {
             }
         };
 
-        let rewritten = upstream::rewrite_playback_info(&answer, item, base, &token, &device);
-        self.playback.put(&key, rewritten.clone());
-        axum::Json(rewritten).into_response()
+        let index = self.index.clone();
+        let mapping = self.mapping.clone();
+        let item = item.to_owned();
+        let base = base.to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            upstream::rewrite_playback_info(&answer, &item, &base, &token, &device, |source| {
+                Self::playback_target(&index, &mapping, source, false).is_some()
+            })
+        })
+        .await;
+        match result {
+            Ok(rewritten) => {
+                self.playback.put(&key, rewritten.clone());
+                axum::Json(rewritten).into_response()
+            }
+            Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "暂时无法解析媒体源"),
+        }
     }
 
-    /// Redirect eligible media. Jellyfin also serves files and remuxes upstream.
+    fn playback_target(
+        index: &Mutex<StrmIndex>,
+        mapping: &Mapping,
+        source: &Value,
+        download: bool,
+    ) -> Option<Target> {
+        let path = media_source_path(source);
+        if path.is_empty()
+            || source["RequiresOpening"] == true
+            || source["RequiresClosing"] == true
+            || source["IsInfiniteStream"] == true
+            || source["RequiredHttpHeaders"]
+                .as_object()
+                .is_some_and(|headers| !headers.is_empty())
+            || (!download
+                && source["SupportsDirectPlay"] == false
+                && source["SupportsDirectStream"] != true)
+        {
+            return None;
+        }
+        mapping::resolve_configured_media(index, mapping, &path)
+    }
+
+    /// Serve a managed media target after verifying its user and upstream access.
     async fn play(
         &self,
+        method: &Method,
         item: &str,
         query: &HashMap<String, String>,
         headers: &HashMap<String, String>,
@@ -756,30 +775,21 @@ impl Proxy {
             // answer the original request instead of failing here.
             return None;
         };
-        let path = media_source_path(&source);
-        let target = if jellyfin {
-            if path.is_empty()
-                || source["RequiresOpening"] == true
-                || source["RequiredHttpHeaders"]
-                    .as_object()
-                    .is_some_and(|headers| !headers.is_empty())
-            {
-                return None;
-            }
-            mapping::resolve_configured_media(&self.index, &self.mapping, &path)?
-        } else {
-            if path.is_empty() {
-                return Some(error(StatusCode::NOT_FOUND, "the source has no path"));
-            }
-            if self.mapping.is_ignored(&path) {
-                return Some(error(
-                    StatusCode::NOT_FOUND,
-                    "this path is left to the server",
-                ));
-            }
-            self.resolve(&path)
+        let index = self.index.clone();
+        let mapping = self.mapping.clone();
+        let target = match tokio::task::spawn_blocking(move || {
+            Self::playback_target(&index, &mapping, &source, download)
+        })
+        .await
+        {
+            Ok(target) => target?,
+            Err(_) => return Some(error(StatusCode::SERVICE_UNAVAILABLE, "暂时无法解析媒体源")),
         };
-        if jellyfin && let Ok(user) = &user {
+        let user = match user {
+            Ok(user) => user,
+            Err(err) => return Some(playback_error(&err)),
+        };
+        if jellyfin {
             // Handing out a CDN URL bypasses Jellyfin's stream endpoint, so verify item access here.
             let path = self.server.upstream_url(&format!("/Items/{item}"));
             let check = upstream::with_token(self.http.get(path), self.server.kind(), &token)
@@ -805,19 +815,12 @@ impl Proxy {
         }
         match target.kind {
             Kind::Http => return Some(redirect_response(&target.value)),
-            Kind::Local if jellyfin => return Some(local_file(&target.value, headers).await),
             Kind::Local => {
-                return Some(error(
-                    StatusCode::BAD_GATEWAY,
-                    "local paths are served by the proxy",
-                ));
+                let file = self.mapping.open_local(&target.value).await;
+                return Some(local_file(file, &target.value, method, headers).await);
             }
             Kind::Path | Kind::Pickcode => {}
         }
-        let user = match user {
-            Ok(user) => user,
-            Err(err) => return Some(playback_error(&err)),
-        };
         let viewer_name = user.username.as_deref().and_then(normalize_username);
         let session = upstream::playback_session(query, &token, &device, &agent);
         let viewer = Viewer {
@@ -834,8 +837,7 @@ impl Proxy {
             result => result,
         };
         let url = match result {
-            Ok(Some(url)) if url.starts_with("http") => url,
-            Ok(Some(_)) => return Some(error(StatusCode::BAD_GATEWAY, "115 gave no URL")),
+            Ok(Some(url)) => url,
             Ok(None) => {
                 return Some(error(
                     StatusCode::FORBIDDEN,
@@ -852,15 +854,24 @@ impl Proxy {
             "{item}:{wanted}:{}:{token_hash:x}:{}",
             user.id, target.value
         );
-        tracing::info!("302 for {item}");
-        self.redirects.put(&cache_key, &agent, &device, &url);
-        Some(redirect_response(&url))
+        let response = redirect_response(&url);
+        if response.status() == StatusCode::FOUND {
+            tracing::info!("302 for {item}");
+            self.redirects.put(&cache_key, &agent, &device, &url);
+        }
+        Some(response)
     }
 
     /// A HEAD to the edge: a link 115 already dropped should not be handed on.
     async fn reachable(&self, url: &str, agent: &str) -> bool {
+        let Ok(url) = url::Url::parse(url) else {
+            return false;
+        };
+        if !valid_redirect(&url) {
+            return false;
+        }
         match self
-            .http
+            .upstream_http
             .head(url)
             .header("User-Agent", agent)
             .timeout(Duration::from_secs(8))
@@ -869,46 +880,9 @@ impl Proxy {
         {
             Ok(response) => response.status().as_u16() < 400,
             Err(err) => {
-                tracing::debug!("the link did not answer: {err}");
+                tracing::debug!(err = %err.without_url(), "the link did not answer");
                 false
             }
-        }
-    }
-
-    /// `/d/` (a 302) and `/r/` (the bytes, relayed).
-    async fn direct(
-        &self,
-        headers: &HashMap<String, String>,
-        path: &str,
-        mode: DirectMode,
-    ) -> Response {
-        if self.mapping.is_ignored(path) {
-            return error(StatusCode::NOT_FOUND, "this path is left to the server");
-        }
-        let target = self.resolve(path);
-        match target.kind {
-            Kind::Http if matches!(mode, DirectMode::Relay) => {
-                self.relay_bytes(&target.value, headers).await
-            }
-            Kind::Http => redirect_response(&target.value),
-            Kind::Local => local_file(&target.value, headers).await,
-            Kind::Path | Kind::Pickcode => error(
-                StatusCode::FORBIDDEN,
-                "请使用媒体账号登录后通过媒体条目播放 115 文件",
-            ),
-        }
-    }
-
-    async fn relay_bytes(&self, url: &str, headers: &HashMap<String, String>) -> Response {
-        let mut request = self.http.get(url);
-        for name in ["range", "accept", "user-agent"] {
-            if let Some(value) = headers.get(name) {
-                request = request.header(name, value);
-            }
-        }
-        match request.send().await {
-            Ok(upstream) => stream_upstream(upstream, None).await,
-            Err(err) => error(StatusCode::BAD_GATEWAY, &format!("relay failed: {err}")),
         }
     }
 
@@ -1134,95 +1108,147 @@ fn playback_error(err: &UpstreamError) -> Response {
     )
 }
 
+fn valid_redirect(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 fn redirect_response(location: &str) -> Response {
-    // A header carries bytes, not text: percent-encode anything outside ASCII
-    // (115's own URLs already are, a hand-written mapping need not be).
-    let target = match url::Url::parse(location) {
-        Ok(parsed) => parsed.to_string(),
-        Err(_) => location.to_string(),
-    };
-    let Ok(value) = axum::http::HeaderValue::from_str(&target) else {
-        return error(
-            StatusCode::BAD_GATEWAY,
-            "the redirect target is not a usable address",
-        );
+    let value = url::Url::parse(location)
+        .ok()
+        .filter(valid_redirect)
+        .and_then(|url| HeaderValue::from_str(url.as_str()).ok());
+    let Some(value) = value else {
+        return error(StatusCode::BAD_GATEWAY, "媒体直链地址无效");
     };
     let mut response = StatusCode::FOUND.into_response();
     let headers = response.headers_mut();
     headers.insert("Location", value);
-    headers.insert("Cache-Control", "no-store".parse().unwrap());
-    headers.insert("Access-Control-Allow-Origin", "*".parse().unwrap());
+    headers.insert("Cache-Control", HeaderValue::from_static("no-store"));
+    headers.insert("Access-Control-Allow-Origin", HeaderValue::from_static("*"));
     response
 }
 
-async fn local_file(path: &str, headers: &HashMap<String, String>) -> Response {
-    let Ok(mut file) = tokio::fs::File::open(path).await else {
-        return error(StatusCode::NOT_FOUND, "no such file");
+async fn local_file(
+    file: Option<tokio::fs::File>,
+    path: &str,
+    method: &Method,
+    headers: &HashMap<String, String>,
+) -> Response {
+    let Some(mut file) = file else {
+        return error(StatusCode::NOT_FOUND, "找不到本地媒体文件");
     };
-    let size = match file.metadata().await {
-        Ok(meta) => meta.len(),
-        Err(err) => return error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{err}")),
+    let Ok(metadata) = file.metadata().await else {
+        return error(StatusCode::NOT_FOUND, "找不到本地媒体文件");
     };
-    let mime = mime_for(path);
-    let requested = headers.get("range").cloned().unwrap_or_default();
-    if let Some(ByteRange { start, end }) = ByteRange::parse(&requested, size) {
-        if file.seek(SeekFrom::Start(start)).await.is_err() {
-            return error(StatusCode::RANGE_NOT_SATISFIABLE, "bad range");
-        }
-        let length = end.saturating_sub(start) + 1;
-        let stream = ReaderStream::new(file.take(length));
-        let mut response = Response::new(Body::from_stream(stream));
-        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
-        let head = response.headers_mut();
-        head.insert("Content-Type", mime.parse().unwrap());
-        head.insert("Content-Length", length.to_string().parse().unwrap());
-        head.insert(
-            "Content-Range",
-            format!("bytes {start}-{end}/{size}").parse().unwrap(),
-        );
-        head.insert("Accept-Ranges", "bytes".parse().unwrap());
-        return response;
+    if !metadata.is_file() {
+        return error(StatusCode::NOT_FOUND, "找不到本地媒体文件");
     }
-    let stream = ReaderStream::new(file);
-    let mut response = Response::new(Body::from_stream(stream));
-    let head = response.headers_mut();
-    head.insert("Content-Type", mime.parse().unwrap());
-    head.insert("Content-Length", size.to_string().parse().unwrap());
-    head.insert("Accept-Ranges", "bytes".parse().unwrap());
+    let size = metadata.len();
+    // A Range only modifies GET. We cannot verify If-Range without a validator.
+    let requested = (*method == Method::GET && !headers.contains_key("if-range"))
+        .then(|| headers.get("range"))
+        .flatten();
+    let (status, length, range, body) = match ByteRange::parse(requested.map(String::as_str), size)
+    {
+        ByteRange::Partial { start, end } => {
+            if file.seek(SeekFrom::Start(start)).await.is_err() {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "无法读取本地媒体文件");
+            }
+            let length = end - start + 1;
+            let body = Body::from_stream(ReaderStream::new(file.take(length)));
+            (
+                StatusCode::PARTIAL_CONTENT,
+                length,
+                Some(format!("bytes {start}-{end}/{size}")),
+                body,
+            )
+        }
+        ByteRange::Unsatisfiable => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            0,
+            Some(format!("bytes */{size}")),
+            Body::empty(),
+        ),
+        ByteRange::Full => {
+            let body = if *method == Method::HEAD {
+                Body::empty()
+            } else {
+                Body::from_stream(ReaderStream::new(file.take(size)))
+            };
+            (StatusCode::OK, size, None, body)
+        }
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert("Content-Type", mime_for(path).parse().unwrap());
+    headers.insert("Content-Length", length.to_string().parse().unwrap());
+    headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
+    headers.insert(
+        "Cache-Control",
+        HeaderValue::from_static("private, no-store"),
+    );
+    if let Some(range) = range {
+        headers.insert("Content-Range", range.parse().unwrap());
+    }
     response
 }
 
-struct ByteRange {
-    start: u64,
-    end: u64,
+enum ByteRange {
+    Full,
+    Partial { start: u64, end: u64 },
+    Unsatisfiable,
 }
 
 impl ByteRange {
-    fn parse(text: &str, size: u64) -> Option<Self> {
-        let rest = text.trim().strip_prefix("bytes=")?;
-        let first = rest.split(',').next().unwrap_or("");
-        let (start, end) = first.split_once('-')?;
-        if start.is_empty() {
-            let last: u64 = end.trim().parse().unwrap_or(0);
-            let from = size.saturating_sub(last);
-            return Some(Self {
-                start: from,
-                end: size.saturating_sub(1),
-            });
-        }
-        let from: u64 = start.trim().parse().unwrap_or(0);
-        let to = if end.trim().is_empty() {
-            size.saturating_sub(1)
-        } else {
-            end.trim()
-                .parse::<u64>()
-                .unwrap_or(size.saturating_sub(1))
-                .min(size.saturating_sub(1))
+    fn parse(text: Option<&str>, size: u64) -> Self {
+        let Some((unit, range)) = text.and_then(|value| value.trim().split_once('=')) else {
+            return Self::Full;
         };
-        Some(Self {
-            start: from.min(size.saturating_sub(1)),
-            end: to,
-        })
+        // Only a single byte range is supported. Other range sets get a full response.
+        if !unit.eq_ignore_ascii_case("bytes") || range.contains(',') {
+            return Self::Full;
+        }
+        let Some((start, end)) = range.trim().split_once('-') else {
+            return Self::Full;
+        };
+        if start.is_empty() {
+            let Ok(suffix) = end.parse::<u64>() else {
+                return Self::Full;
+            };
+            return if suffix == 0 || size == 0 {
+                Self::Unsatisfiable
+            } else {
+                Self::Partial {
+                    start: size.saturating_sub(suffix),
+                    end: size - 1,
+                }
+            };
+        }
+        let Ok(start) = start.parse::<u64>() else {
+            return Self::Full;
+        };
+        let end = if end.is_empty() {
+            u64::MAX
+        } else {
+            let Ok(end) = end.parse::<u64>() else {
+                return Self::Full;
+            };
+            end
+        };
+        if end < start {
+            Self::Full
+        } else if start >= size {
+            Self::Unsatisfiable
+        } else {
+            Self::Partial {
+                start,
+                end: end.min(size - 1),
+            }
+        }
     }
 }
 
