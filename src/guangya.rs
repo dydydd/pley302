@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -22,14 +22,14 @@ use crate::config::Guangya as GuangyaConfig;
 use crate::library::{Entry, FileId, Library, Node, ROOT, Stats};
 use crate::mapping::{Kind, Target};
 use crate::metrics;
-use crate::portal_store::PersonalGuangya;
+use crate::portal_store::{GuangyaCopy, GuangyaOwner, PersonalGuangya};
 use crate::resolver::{Resolver, Viewer};
 
 const PAGE_SIZE: usize = 1000;
 const FLASH_POLLS: usize = 20;
 const FLASH_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone, PartialEq, Eq)]
 struct Tokens {
     access: String,
     refresh: String,
@@ -37,8 +37,31 @@ struct Tokens {
 
 #[derive(Debug, Clone)]
 enum TokenStore {
-    Admin { seed: String },
-    Personal { username: String },
+    Admin {
+        seed: String,
+    },
+    Personal {
+        server: String,
+        user_id: String,
+        revision: String,
+    },
+    Pending,
+}
+
+impl TokenStore {
+    fn refresh_key(&self) -> Option<String> {
+        match self {
+            Self::Admin { .. } => Some("source:guangya".into()),
+            Self::Personal {
+                server, user_id, ..
+            } => Some(Self::personal_refresh_key(GuangyaOwner { server, user_id })),
+            Self::Pending => None,
+        }
+    }
+
+    fn personal_refresh_key(owner: GuangyaOwner<'_>) -> String {
+        json!(["refresh", owner.server, owner.user_id]).to_string()
+    }
 }
 
 /// The result of asking Guangya for a device login code.
@@ -86,7 +109,7 @@ pub struct SourceFile {
 
 /// The portal user whose own Guangya account should receive flash transfers.
 pub(crate) struct PersonalScope<'a> {
-    pub username: &'a str,
+    pub owner: GuangyaOwner<'a>,
     pub account: &'a PersonalGuangya,
 }
 
@@ -98,6 +121,7 @@ pub struct Guangya {
     ua: String,
     device_id: String,
     store: TokenStore,
+    source_scope: Option<String>,
     tokens: Mutex<Tokens>,
     refresh_gate: AsyncMutex<()>,
     library: Arc<Library>,
@@ -116,11 +140,25 @@ impl Guangya {
     ) -> Self {
         let access = clean_token(&config.access_token);
         let refresh = clean_token(&config.refresh_token);
-        let seed = token_seed(&access, &refresh);
+        let seed = config.source_index_scope();
         let stored = if access.is_empty() && refresh.is_empty() {
             None
         } else {
-            library.drive_tokens("guangya", &seed).ok().flatten()
+            library
+                .drive_tokens("guangya", &seed)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    if config.service_scope() != GuangyaConfig::default().service_scope() {
+                        return None;
+                    }
+                    // Old databases used a token-only seed. Keep rotated credentials
+                    // for the default service when upgrading those configurations.
+                    library
+                        .drive_tokens("guangya", &token_seed(&access, &refresh))
+                        .ok()
+                        .flatten()
+                })
         };
         let tokens = stored
             .map(|(access, refresh)| Tokens { access, refresh })
@@ -144,22 +182,58 @@ impl Guangya {
         reuse_secs: u64,
         share_limit: usize,
         guard: u64,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        if scope.account.service_scope != config.service_scope() {
+            return Err("光鸭服务配置已变更，请重新绑定网盘".into());
+        }
         let tokens = Tokens {
             access: clean_token(&scope.account.access_token),
             refresh: clean_token(&scope.account.refresh_token),
         };
-        Self::build(
+        Ok(Self::build(
             config,
             library,
             TokenStore::Personal {
-                username: scope.username.to_string(),
+                server: scope.owner.server.to_string(),
+                user_id: scope.owner.user_id.to_string(),
+                revision: scope.account.revision.clone(),
             },
             tokens,
             reuse_secs,
             share_limit,
             guard,
+        ))
+    }
+
+    pub(crate) fn pending(
+        config: &GuangyaConfig,
+        library: Arc<Library>,
+        tokens: LoginTokens,
+    ) -> Self {
+        Self::build(
+            config,
+            library,
+            TokenStore::Pending,
+            Tokens {
+                access: clean_token(&tokens.access),
+                refresh: clean_token(&tokens.refresh),
+            },
+            1,
+            1,
+            0,
         )
+    }
+
+    pub(crate) fn binding_gate(
+        library: &Library,
+        owner: GuangyaOwner<'_>,
+    ) -> Result<Arc<AsyncMutex<()>>, String> {
+        library.guangya_gate(TokenStore::personal_refresh_key(owner))
+    }
+
+    pub(crate) fn with_source_scope(mut self, scope: &str) -> Self {
+        self.source_scope = Some(scope.to_string());
+        self
     }
 
     fn build(
@@ -171,26 +245,32 @@ impl Guangya {
         share_limit: usize,
         guard: u64,
     ) -> Self {
-        let seed_source = match &store {
-            TokenStore::Admin { seed } => seed.clone(),
-            TokenStore::Personal { .. } => token_seed(&tokens.access, &tokens.refresh),
+        let device_id = match &store {
+            TokenStore::Admin { .. } => {
+                let seed = token_seed(
+                    &clean_token(&config.access_token),
+                    &clean_token(&config.refresh_token),
+                );
+                format!("{:x}", Sha1::digest(seed.as_bytes()))
+                    .chars()
+                    .take(32)
+                    .collect()
+            }
+            TokenStore::Personal { .. } | TokenStore::Pending => auth_device_id(config),
         };
-        let device_id = format!("{:x}", Sha1::digest(seed_source.as_bytes()))
-            .chars()
-            .take(32)
-            .collect();
         let timeout = Duration::from_secs_f64(config.timeout.max(1.0));
         Self {
             client: reqwest::Client::builder()
                 .timeout(timeout)
                 .build()
                 .unwrap_or_default(),
-            api: config.api.trim_end_matches('/').to_string(),
-            account_api: config.account_api.trim_end_matches('/').to_string(),
+            api: config.api.trim().trim_end_matches('/').to_string(),
+            account_api: config.account_api.trim().trim_end_matches('/').to_string(),
             client_id: config.client_id.trim().to_string(),
             ua: config.user_agent.clone(),
             device_id,
             store,
+            source_scope: None,
             tokens: Mutex::new(tokens),
             refresh_gate: AsyncMutex::new(()),
             library,
@@ -209,7 +289,9 @@ impl Guangya {
     }
 
     pub fn clear_index(&self) {
-        self.library.clear();
+        let _ = self
+            .library
+            .clear_source_index(self.source_scope.as_deref());
     }
 
     pub fn token_snapshot(&self) -> (String, String) {
@@ -221,13 +303,9 @@ impl Guangya {
 
     /// Refresh this account's token pair if it has a refresh token.
     pub async fn refresh_now(&self) -> Result<(), String> {
-        let has_refresh = self
-            .tokens
-            .lock()
-            .map(|tokens| !tokens.refresh.trim().is_empty())
-            .unwrap_or(false);
-        if has_refresh {
-            self.refresh_token().await
+        let observed = self.current_tokens()?;
+        if !observed.refresh.is_empty() {
+            self.refresh_token(observed).await
         } else {
             Ok(())
         }
@@ -304,6 +382,15 @@ impl Guangya {
     }
 
     pub async fn lookup(&self, path: &str) -> Result<FileId, String> {
+        self.library
+            .check_source_scope(self.source_scope.as_deref())?;
+        let result = self.lookup_path(path).await;
+        self.library
+            .check_source_scope(self.source_scope.as_deref())?;
+        result
+    }
+
+    async fn lookup_path(&self, path: &str) -> Result<FileId, String> {
         if let Some(node) = self.library.find(path)?
             && !node.is_dir
             && node.cid.is_some()
@@ -362,7 +449,8 @@ impl Guangya {
         self.list_force(parent).await?;
         let found = self.library.child(parent, name)?;
         if found.is_none() {
-            self.library.mark_absent(parent);
+            self.library
+                .mark_source_absent(self.source_scope.as_deref(), parent)?;
         }
         Ok(found)
     }
@@ -384,6 +472,8 @@ impl Guangya {
                 .clone()
         };
         let _held = gate.lock().await;
+        self.library
+            .check_source_scope(self.source_scope.as_deref())?;
         let cid = if parent == ROOT {
             String::new()
         } else {
@@ -391,7 +481,8 @@ impl Guangya {
         };
         metrics::add(&metrics::LISTINGS);
         let items = self.list_dir(&cid).await?;
-        self.library.store_entries(parent, &cid, &items)
+        self.library
+            .store_source_entries(self.source_scope.as_deref(), parent, &cid, &items)
     }
 
     pub async fn list_dir(&self, parent: &str) -> Result<Vec<Entry>, String> {
@@ -746,8 +837,14 @@ impl Guangya {
     async fn post(&self, path: &str, body: &Value, auth: bool) -> Result<Value, String> {
         let mut refreshed = false;
         loop {
-            if auth && self.access_token().is_empty() {
-                self.refresh_token().await?;
+            let mut observed = if auth {
+                self.current_tokens()?
+            } else {
+                Tokens::default()
+            };
+            if auth && observed.access.is_empty() {
+                self.refresh_token(observed).await?;
+                observed = self.current_tokens()?;
             }
             let url = format!("{}{}", self.api, path);
             let mut request = self
@@ -756,10 +853,10 @@ impl Guangya {
                 .headers(self.common_headers())
                 .json(body);
             if auth {
-                let token = self.access_token();
+                let token = &observed.access;
                 request = request
                     .header("Authorization", format!("Bearer {token}"))
-                    .header("accessToken", token)
+                    .header("accessToken", token.as_str())
                     .header("Did", &self.device_id)
                     .header("Dt", "4");
             }
@@ -769,7 +866,7 @@ impl Guangya {
                 .map_err(|err| format!("光鸭请求失败: {err}"))?;
             let status = response.status();
             if status == reqwest::StatusCode::UNAUTHORIZED && auth && !refreshed {
-                self.refresh_token().await?;
+                self.refresh_token(observed).await?;
                 refreshed = true;
                 continue;
             }
@@ -786,21 +883,93 @@ impl Guangya {
         }
     }
 
-    async fn refresh_token(&self) -> Result<(), String> {
-        let _gate = self.refresh_gate.lock().await;
-        let refresh = {
-            self.tokens
-                .lock()
-                .map_err(|_| "光鸭令牌锁不可用".to_string())?
-                .refresh
-                .clone()
+    async fn refresh_token(&self, observed: Tokens) -> Result<(), String> {
+        let gate = self
+            .store
+            .refresh_key()
+            .map(|key| self.library.guangya_gate(key))
+            .transpose()?;
+        let _held = match &gate {
+            Some(gate) => gate.lock().await,
+            None => self.refresh_gate.lock().await,
         };
-        if refresh.is_empty() {
+        let current = self.current_tokens()?;
+        let stored = match &self.store {
+            TokenStore::Admin { seed } => {
+                self.library
+                    .check_source_scope(self.source_scope.as_deref())?;
+                self.library
+                    .drive_tokens("guangya", seed)?
+                    .map(|(access, refresh)| Tokens { access, refresh })
+                    .unwrap_or(current)
+            }
+            TokenStore::Personal {
+                server,
+                user_id,
+                revision,
+            } => {
+                let owner = GuangyaOwner { server, user_id };
+                self.library
+                    .personal_guangya(owner)?
+                    .filter(|account| account.revision == *revision)
+                    .map(|account| Tokens {
+                        access: account.access_token,
+                        refresh: account.refresh_token,
+                    })
+                    .ok_or_else(binding_changed)?
+            }
+            TokenStore::Pending => current,
+        };
+        let mut stored = Tokens {
+            access: clean_token(&stored.access),
+            refresh: clean_token(&stored.refresh),
+        };
+        if stored != observed && !stored.access.is_empty() {
+            return self.set_tokens(stored);
+        }
+        if stored.refresh.is_empty() {
             return Err("光鸭未配置 refresh_token，无法自动续期".into());
         }
+        let started = Instant::now();
+        let result = self.exchange_tokens(&stored.refresh).await;
+        metrics::DRIVE_TOKEN_REFRESH.record(started.elapsed(), result.is_err());
+        let Tokens { access, refresh } = result?;
+        match &self.store {
+            TokenStore::Admin { seed } => self.library.store_drive_tokens(
+                "guangya",
+                seed,
+                &access,
+                &refresh,
+                self.source_scope.as_deref(),
+            )?,
+            TokenStore::Personal {
+                server,
+                user_id,
+                revision,
+            } => {
+                let owner = GuangyaOwner { server, user_id };
+                if !self.library.update_personal_guangya_tokens(
+                    owner,
+                    revision,
+                    &stored.refresh,
+                    (&access, &refresh),
+                )? {
+                    return Err(binding_changed());
+                }
+            }
+            TokenStore::Pending => {}
+        }
+        stored.access = access;
+        stored.refresh = refresh;
+        self.set_tokens(stored)?;
+        tracing::info!("refreshed the Guangya access token");
+        Ok(())
+    }
+
+    async fn exchange_tokens(&self, previous_refresh: &str) -> Result<Tokens, String> {
         let body = json!({
             "grant_type": "refresh_token",
-            "refresh_token": refresh,
+            "refresh_token": previous_refresh,
             "client_id": self.client_id,
         });
         let response = self
@@ -810,67 +979,49 @@ impl Guangya {
             .json(&body)
             .send()
             .await
-            .map_err(|err| format!("光鸭刷新令牌失败: {err}"))?;
+            .map_err(|err| format!("光鸭刷新令牌失败: {}", err.without_url()))?;
         let status = response.status();
         let bytes = response
             .bytes()
             .await
-            .map_err(|err| format!("光鸭刷新响应失败: {err}"))?;
+            .map_err(|err| format!("光鸭刷新响应失败: {}", err.without_url()))?;
         if !status.is_success() {
-            let text = String::from_utf8_lossy(&bytes);
-            return Err(format!(
-                "光鸭刷新令牌 HTTP {}: {}",
-                status.as_u16(),
-                text.trim()
-            ));
+            return Err(format!("光鸭刷新令牌 HTTP {}", status.as_u16()));
         }
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|err| format!("光鸭刷新响应不是 JSON: {err}"))?;
         let access = value["access_token"]
             .as_str()
             .map(clean_token)
-            .unwrap_or_default();
-        if access.is_empty() {
-            return Err(api_error(&value));
-        }
+            .filter(|token| !token.is_empty())
+            .ok_or("光鸭刷新响应缺少访问令牌")?;
         let refresh = value["refresh_token"]
             .as_str()
             .map(clean_token)
             .filter(|token| !token.is_empty())
-            .unwrap_or(refresh);
-        {
-            let mut tokens = self
-                .tokens
-                .lock()
-                .map_err(|_| "光鸭令牌锁不可用".to_string())?;
-            tokens.access = access.clone();
-            tokens.refresh = refresh.clone();
-        }
-        let persisted = match &self.store {
-            TokenStore::Admin { seed } => self
-                .library
-                .store_drive_tokens("guangya", seed, &access, &refresh),
-            TokenStore::Personal { username } => self
-                .library
-                .update_personal_guangya_tokens(username, &access, &refresh),
-        };
-        if let Err(err) = persisted {
-            tracing::warn!("could not persist the Guangya tokens: {err}");
-        }
-        tracing::info!("refreshed the Guangya access token");
-        Ok(())
+            .unwrap_or_else(|| previous_refresh.to_string());
+        Ok(Tokens { access, refresh })
     }
 
-    fn access_token(&self) -> String {
+    fn current_tokens(&self) -> Result<Tokens, String> {
         self.tokens
             .lock()
-            .map(|tokens| tokens.access.clone())
-            .unwrap_or_default()
+            .map(|tokens| tokens.clone())
+            .map_err(|_| "光鸭令牌锁不可用".into())
+    }
+
+    fn set_tokens(&self, tokens: Tokens) -> Result<(), String> {
+        *self.tokens.lock().map_err(|_| "光鸭令牌锁不可用")? = tokens;
+        Ok(())
     }
 
     fn common_headers(&self) -> reqwest::header::HeaderMap {
         common_headers(&self.ua, &self.client_id, &self.device_id)
     }
+}
+
+fn binding_changed() -> String {
+    "光鸭绑定已变更，请重试".into()
 }
 
 /// Ask Guangya for a device login code. The URL is meant to be shown as a QR
@@ -1088,8 +1239,9 @@ fn login_tokens(value: &Value) -> Result<LoginTokens, String> {
 fn auth_client(config: &GuangyaConfig) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs_f64(config.timeout.max(1.0)))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_default()
+        .expect("valid Guangya login client configuration")
 }
 
 fn auth_device_id(config: &GuangyaConfig) -> String {
@@ -1314,8 +1466,9 @@ pub struct GuangyaShared {
     config: GuangyaConfig,
     library: Arc<Library>,
     server: String,
-    users: Mutex<HashMap<String, CachedUser>>,
-    transfer_gates: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    users: Mutex<HashMap<(String, String), CachedUser>>,
+    source_scope: String,
+    service_scope: String,
     reuse_secs: u64,
     share_limit: usize,
     guard: u64,
@@ -1342,7 +1495,8 @@ impl GuangyaShared {
             library,
             server: server.to_string(),
             users: Mutex::new(HashMap::new()),
-            transfer_gates: Mutex::new(HashMap::new()),
+            source_scope: config.source_index_scope(),
+            service_scope: config.service_scope(),
             reuse_secs,
             share_limit,
             guard,
@@ -1351,49 +1505,65 @@ impl GuangyaShared {
 
     fn user_client(
         &self,
-        username: &str,
+        owner: GuangyaOwner<'_>,
     ) -> Result<Option<(Arc<Guangya>, PersonalGuangya)>, String> {
-        let Some(account) = self.library.personal_guangya(username)? else {
-            if let Ok(mut users) = self.users.lock() {
-                users.remove(username);
-            }
-            return Ok(None);
-        };
-        if account.folder_id.trim().is_empty() && account.folder_name.trim().is_empty() {
-            return Ok(None);
-        }
+        let key = (owner.server.to_string(), owner.user_id.to_string());
+        let account = self
+            .library
+            .personal_guangya(owner)?
+            .filter(|account| account.service_scope == self.service_scope && account.has_folder());
         let mut users = self
             .users
             .lock()
             .map_err(|_| "光鸭用户缓存不可用".to_string())?;
-        if let Some(cached) = users.get(username)
-            && cached.account.updated_at == account.updated_at
-            && cached.account.folder_id == account.folder_id
+        let Some(account) = account else {
+            users.remove(&key);
+            return Ok(None);
+        };
+        if let Some(cached) = users.get(&key)
+            && cached.account.revision == account.revision
         {
-            return Ok(Some((cached.drive.clone(), cached.account.clone())));
+            return Ok(Some((cached.drive.clone(), account)));
         }
         let drive = Arc::new(Guangya::personal(
             &self.config,
             self.library.clone(),
             PersonalScope {
-                username,
+                owner,
                 account: &account,
             },
             self.reuse_secs,
             self.share_limit,
             self.guard,
-        ));
+        )?);
         if users.len() >= 256 {
             users.clear();
         }
         users.insert(
-            username.to_string(),
+            key,
             CachedUser {
                 account: account.clone(),
                 drive: drive.clone(),
             },
         );
         Ok(Some((drive, account)))
+    }
+
+    fn check_binding(&self, copy: GuangyaCopy<'_>) -> Result<(), String> {
+        self.source
+            .library
+            .check_source_scope(self.source.source_scope.as_deref())?;
+        if self
+            .library
+            .personal_guangya(copy.owner)?
+            .is_some_and(|account| {
+                account.revision == copy.revision && account.service_scope == self.service_scope
+            })
+        {
+            Ok(())
+        } else {
+            Err(binding_changed())
+        }
     }
 
     async fn source_file(&self, target: &Target) -> Result<SourceFile, String> {
@@ -1415,27 +1585,22 @@ impl Resolver for GuangyaShared {
         &self,
         target: &Target,
         user_agent: &str,
-        _fresh: bool,
+        fresh: bool,
         viewer: Viewer<'_>,
     ) -> Result<Option<String>, String> {
         if target.kind == Kind::Http {
             return Ok(Some(target.value.clone()));
         }
-        // Prefer the account name so a replaced server keeps the binding; fall
-        // back to the id for rows created before bindings followed the name.
-        let name = viewer.name.filter(|name| !name.is_empty());
-        let (identity, user) = match name {
-            Some(name) => match self.user_client(name)? {
-                Some(user) => (name, Some(user)),
-                None => (viewer.id, self.user_client(viewer.id)?),
-            },
-            None => (viewer.id, self.user_client(viewer.id)?),
+        let owner = GuangyaOwner {
+            server: &self.server,
+            user_id: viewer.id,
         };
-        let Some((drive, account)) = user else {
-            // Bound users play from their own account. An unbound user gets a
-            // reminder from the proxy instead of borrowing the administrator's.
+        let Some((drive, account)) = self.user_client(owner)? else {
             return Ok(None);
         };
+        self.source
+            .library
+            .check_source_scope(self.source.source_scope.as_deref())?;
         let source = self.source_file(target).await?;
         let gcid = source.gcid.clone();
         // One copy per device: a player's probe/range/reconnect requests share
@@ -1445,38 +1610,46 @@ impl Resolver for GuangyaShared {
         } else {
             format!("{}@{}", source.id, viewer.session)
         };
-        let mint_key = |target_id: &str| format!("{identity}:{target_id}:{}", target.value);
-        if let Some(target_id) = self.library.guangya_copy(identity, &copy_key)? {
-            match drive
-                .mint_id(&mint_key(&target_id), &target_id, &gcid, user_agent, true)
-                .await
-            {
+        let copy_scope = GuangyaCopy {
+            owner,
+            revision: &account.revision,
+            source_scope: &self.source_scope,
+            source_id: &copy_key,
+        };
+        let mint_key =
+            |target_id: &str| json!([&self.source_scope, &copy_key, target_id]).to_string();
+        let issue = async |target_id: &str| {
+            let url = drive
+                .mint_id(&mint_key(target_id), target_id, &gcid, user_agent, fresh)
+                .await?;
+            self.check_binding(copy_scope)?;
+            Ok::<_, String>(url)
+        };
+        if let Some(target_id) = self.library.guangya_copy(copy_scope)? {
+            match issue(&target_id).await {
                 Ok(url) => return Ok(Some(url)),
                 Err(err) => {
-                    tracing::warn!(%identity, %err, "the Guangya copy is gone; transferring again");
-                    self.library.remove_guangya_copy(identity, &copy_key)?;
+                    self.check_binding(copy_scope)?;
+                    tracing::warn!(user_id = viewer.id, %err, "could not mint a Guangya copy link");
+                    self.library.remove_guangya_copy(copy_scope, &target_id)?;
                 }
             }
         }
-        let gate = {
-            let mut gates = self
-                .transfer_gates
-                .lock()
-                .map_err(|_| "光鸭转存门闩不可用".to_string())?;
-            if gates.len() >= 512 {
-                gates.clear();
-            }
-            gates
-                .entry(copy_key.clone())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone()
-        };
+        let gate = self.library.guangya_gate(
+            json!([
+                "copy",
+                owner.server,
+                owner.user_id,
+                copy_scope.revision,
+                copy_scope.source_scope,
+                copy_scope.source_id,
+            ])
+            .to_string(),
+        )?;
         let _held = gate.lock().await;
-        if let Some(target_id) = self.library.guangya_copy(identity, &copy_key)? {
-            return drive
-                .mint_id(&mint_key(&target_id), &target_id, &gcid, user_agent, true)
-                .await
-                .map(Some);
+        self.check_binding(copy_scope)?;
+        if let Some(target_id) = self.library.guangya_copy(copy_scope)? {
+            return issue(&target_id).await.map(Some);
         }
         // Flash needs the object's MD5. The ETag hint has to come from the
         // account that holds the file; a personal client cannot read a
@@ -1492,16 +1665,15 @@ impl Resolver for GuangyaShared {
             .flash(&copy, &account.folder_id, &md5)
             .await
             .map_err(|err| {
-                tracing::warn!(%identity, %err, "flash transfer failed for a bound user");
+                tracing::warn!(user_id = viewer.id, %err, "flash transfer failed for a bound user");
                 format!("秒传到你的光鸭账号失败：{err}，请稍后重试")
             })?;
-        tracing::info!(%identity, name = %copy.name, %target_id, "guangya flash transfer completed");
-        self.library
-            .save_guangya_copy(identity, &self.server, viewer.id, &copy_key, &target_id)?;
-        drive
-            .mint_id(&mint_key(&target_id), &target_id, &gcid, user_agent, true)
-            .await
-            .map(Some)
+        tracing::info!(user_id = viewer.id, name = %copy.name, %target_id, "guangya flash transfer completed");
+        self.check_binding(copy_scope)?;
+        if !self.library.save_guangya_copy(copy_scope, &target_id)? {
+            return Err(binding_changed());
+        }
+        issue(&target_id).await.map(Some)
     }
 
     fn clear(&self) {
@@ -1509,6 +1681,15 @@ impl Resolver for GuangyaShared {
         if let Ok(users) = self.users.lock() {
             for user in users.values() {
                 user.drive.clear();
+            }
+        }
+    }
+
+    fn clear_url(&self, url: &str) {
+        self.source.urls.drop_url(url);
+        if let Ok(users) = self.users.lock() {
+            for user in users.values() {
+                user.drive.urls.drop_url(url);
             }
         }
     }
@@ -1521,11 +1702,15 @@ impl Resolver for GuangyaShared {
         if let Err(err) = self.source.refresh_now().await {
             tracing::warn!(%err, "could not refresh the Guangya source token");
         }
-        for (username, _) in self.library.personal_guangya_accounts()? {
-            if let Some((drive, _)) = self.user_client(&username)?
+        for (server, user_id) in self.library.personal_guangya_owners(&self.service_scope)? {
+            let owner = GuangyaOwner {
+                server: &server,
+                user_id: &user_id,
+            };
+            if let Some((drive, _)) = self.user_client(owner)?
                 && let Err(err) = drive.refresh_now().await
             {
-                tracing::warn!(%username, %err, "could not refresh a Guangya user token");
+                tracing::warn!(%user_id, %err, "could not refresh a Guangya user token");
             }
         }
         Ok(())
@@ -1885,30 +2070,37 @@ mod tests {
         );
         let api = serve(app).await;
         let library = Arc::new(Library::memory(0).unwrap());
-        library
-            .save_personal_guangya(
-                "alice",
-                "media",
-                "old-id",
-                &PersonalGuangya {
-                    access_token: "user-access".into(),
-                    refresh_token: "user-refresh".into(),
-                    folder_id: "folder-1".into(),
-                    folder_name: "我的光鸭 / 电影".into(),
-                    updated_at: 1,
-                },
-            )
-            .unwrap();
         let config = config(api);
+        let owner = GuangyaOwner {
+            server: "media",
+            user_id: "old-id",
+        };
+        assert!(
+            library
+                .save_personal_guangya(
+                    owner,
+                    "alice",
+                    None,
+                    &PersonalGuangya {
+                        access_token: "user-access".into(),
+                        refresh_token: "user-refresh".into(),
+                        folder_id: "folder-1".into(),
+                        folder_name: "我的光鸭 / 电影".into(),
+                        updated_at: 1,
+                        revision: PersonalGuangya::new_revision().unwrap(),
+                        service_scope: config.service_scope(),
+                    },
+                )
+                .unwrap()
+        );
         let source = Arc::new(Guangya::new(&config, library.clone(), 60, 2, 0));
-        // A replaced server: the host and the user id both changed, only the
-        // account name stayed, and the binding must still apply.
+        // One scheduler refreshes bindings across all configured upstreams.
         let shared = GuangyaShared::new(&config, source, library.clone(), "new-server", 60, 2, 0);
         shared.refresh_tokens().await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             library
-                .personal_guangya("alice")
+                .personal_guangya(owner)
                 .unwrap()
                 .unwrap()
                 .access_token,
@@ -1982,21 +2174,29 @@ mod tests {
         }));
         let api = serve(app).await;
         let library = Arc::new(Library::memory(0).unwrap());
-        library
-            .save_personal_guangya(
-                "alice",
-                "media",
-                "alice-id",
-                &PersonalGuangya {
-                    access_token: "user-access".into(),
-                    refresh_token: "user-refresh".into(),
-                    folder_id: "folder-1".into(),
-                    folder_name: "我的光鸭 / 电影".into(),
-                    updated_at: 1,
-                },
-            )
-            .unwrap();
         let config = config(api);
+        let owner = GuangyaOwner {
+            server: "media",
+            user_id: "alice-id",
+        };
+        assert!(
+            library
+                .save_personal_guangya(
+                    owner,
+                    "alice",
+                    None,
+                    &PersonalGuangya {
+                        access_token: "user-access".into(),
+                        refresh_token: "user-refresh".into(),
+                        folder_id: "folder-1".into(),
+                        folder_name: "我的光鸭 / 电影".into(),
+                        updated_at: 1,
+                        revision: PersonalGuangya::new_revision().unwrap(),
+                        service_scope: config.service_scope(),
+                    },
+                )
+                .unwrap()
+        );
         let source = Arc::new(Guangya::new(&config, library.clone(), 60, 2, 0));
         let shared = GuangyaShared::new(&config, source, library.clone(), "media", 60, 2, 0);
         let target = Target {
@@ -2010,8 +2210,8 @@ mod tests {
                 "player-ua",
                 false,
                 Viewer {
-                    id: "new-id",
-                    name: Some("alice"),
+                    id: "alice-id",
+                    name: Some("renamed-alice"),
                     session: "device-1",
                 },
             )

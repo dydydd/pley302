@@ -72,7 +72,7 @@ impl Library {
             if rows == 0 {
                 return Err(diesel::result::Error::NotFound);
             }
-            Library::set_provider(conn, config.provider().as_str())?;
+            Library::set_configured_source(conn, config)?;
             Ok::<_, diesel::result::Error>(())
         })
         .map_err(|err| err.to_string())

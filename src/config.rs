@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 use url::Url;
 
 pub(crate) const DEFAULT_DATABASE: &str = "library.sqlite3";
@@ -143,6 +144,24 @@ impl Default for Guangya {
 }
 
 impl Guangya {
+    pub(crate) fn service_scope(&self) -> String {
+        serde_json::json!([
+            self.api.trim().trim_end_matches('/'),
+            self.account_api.trim().trim_end_matches('/'),
+            self.client_id.trim(),
+        ])
+        .to_string()
+    }
+
+    pub(crate) fn source_index_scope(&self) -> String {
+        let credentials = serde_json::json!([
+            self.service_scope(),
+            self.access_token.trim(),
+            self.refresh_token.trim()
+        ]);
+        format!("guangya:{:x}", Sha1::digest(credentials.to_string()))
+    }
+
     pub(crate) fn configured(&self) -> bool {
         !self.refresh_token.trim().is_empty() || !self.access_token.trim().is_empty()
     }
@@ -473,6 +492,19 @@ impl Config {
 
     pub fn enabled(&self) -> impl Iterator<Item = &MediaServer> {
         self.emby_servers.iter().filter(|item| item.is_enabled())
+    }
+
+    pub(crate) fn source_index_scope(&self) -> String {
+        match self.provider() {
+            Provider::P115 => {
+                let identity = driver115::driver::user_id_from_cookie(&self.p115.cookie);
+                match identity {
+                    Some(account) => format!("115:account:{account}"),
+                    None => format!("115:cookie:{:x}", Sha1::digest(self.p115.cookie.trim())),
+                }
+            }
+            Provider::Guangya => self.guangya.source_index_scope(),
+        }
     }
 
     pub fn provider(&self) -> Provider {
