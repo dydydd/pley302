@@ -8,10 +8,14 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static NEXT_REDIRECT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct RedirectEntry {
+    id: u64,
     pub url: String,
     pub created: Instant,
     pub last: Instant,
@@ -19,6 +23,12 @@ pub struct RedirectEntry {
     pub original_url: String,
     pub user_agent: String,
     pub device_id: String,
+}
+
+impl RedirectEntry {
+    pub(crate) fn key(&self) -> String {
+        format!("redirect:{}", self.id)
+    }
 }
 
 #[derive(Debug)]
@@ -63,7 +73,8 @@ impl Redirects {
 
     pub fn put(&self, original: &str, ua: &str, device: &str, url: &str) {
         let Ok(mut map) = self.map.lock() else { return };
-        if map.len() >= self.max_entries {
+        let key = Self::key(original, ua, device);
+        if map.len() >= self.max_entries && !map.contains_key(&key) {
             let now = Instant::now();
             map.retain(|_, entry| now.duration_since(entry.created) < self.ttl);
             if map.len() >= self.max_entries
@@ -75,9 +86,14 @@ impl Redirects {
                 map.remove(&oldest);
             }
         }
+        let id = map.get(&key).filter(|entry| entry.url == url).map_or_else(
+            || NEXT_REDIRECT_ID.fetch_add(1, Ordering::Relaxed),
+            |entry| entry.id,
+        );
         map.insert(
-            Self::key(original, ua, device),
+            key,
             RedirectEntry {
+                id,
                 url: url.to_string(),
                 created: Instant::now(),
                 last: Instant::now(),
@@ -107,15 +123,33 @@ impl Redirects {
     }
 
     pub fn drop_key(&self, printable: &str) -> bool {
+        !self.remove_entries(printable).is_empty()
+    }
+
+    pub(crate) fn remove_entries(&self, printable: &str) -> Vec<RedirectEntry> {
         let Ok(mut map) = self.map.lock() else {
-            return false;
+            return Vec::new();
         };
-        let before = map.len();
-        map.retain(|(original, ua, device), _| {
-            let joined = format!("{device}:{original}:{ua}");
-            joined != printable && original != printable
-        });
-        before != map.len()
+        if let Some(id) = printable
+            .strip_prefix("redirect:")
+            .and_then(|id| id.parse::<u64>().ok())
+        {
+            return map
+                .extract_if(|_, entry| entry.id == id)
+                .map(|(_, entry)| entry)
+                .collect();
+        }
+        map.extract_if(|(original, ua, device), _| {
+            original == printable || format!("{device}:{original}:{ua}") == printable
+        })
+        .map(|(_, entry)| entry)
+        .collect()
+    }
+
+    pub(crate) fn drop_url(&self, url: &str) {
+        if let Ok(mut map) = self.map.lock() {
+            map.retain(|_, entry| entry.url != url);
+        }
     }
 
     pub fn clear(&self) {
@@ -133,28 +167,48 @@ impl Redirects {
 #[derive(Debug)]
 pub struct Ttl<V> {
     ttl: Duration,
+    capacity: usize,
     map: Mutex<HashMap<String, (V, Instant)>>,
 }
 
 impl<V: Clone> Ttl<V> {
     pub fn new(ttl_secs: u64) -> Self {
+        Self::with_capacity(ttl_secs, 4096)
+    }
+
+    pub fn with_capacity(ttl_secs: u64, capacity: usize) -> Self {
         Self {
             ttl: Duration::from_secs(ttl_secs.max(1)),
+            capacity: capacity.max(1),
             map: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn get(&self, key: &str) -> Option<V> {
-        let map = self.map.lock().ok()?;
-        map.get(key)
-            .filter(|(_, at)| at.elapsed() <= self.ttl)
-            .map(|(value, _)| value.clone())
+        let mut map = self.map.lock().ok()?;
+        let (value, stored) = map.get(key)?;
+        if stored.elapsed() < self.ttl {
+            return Some(value.clone());
+        }
+        map.remove(key);
+        None
     }
 
     pub fn put(&self, key: &str, value: V) {
-        if let Ok(mut map) = self.map.lock() {
-            map.insert(key.to_string(), (value, Instant::now()));
+        let Ok(mut map) = self.map.lock() else { return };
+        let now = Instant::now();
+        if map.len() >= self.capacity && !map.contains_key(key) {
+            map.retain(|_, (_, stored)| now.duration_since(*stored) < self.ttl);
+            if map.len() >= self.capacity
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (_, stored))| *stored)
+                    .map(|(key, _)| key.clone())
+            {
+                map.remove(&oldest);
+            }
         }
+        map.insert(key.to_string(), (value, now));
     }
 
     pub fn clear(&self) {
@@ -185,6 +239,41 @@ mod tests {
         assert_eq!(cache.get("/v", "UA", "d2"), None);
         assert_eq!(cache.get("/v", "other", "d1"), None);
         assert_eq!(cache.get("/v", "UA", "d1").as_deref(), Some("u1"));
+    }
+
+    #[test]
+    fn playback_cache_bounds_entries_and_discards_expired_values() {
+        let cache = Ttl::with_capacity(60, 2);
+        cache.put("old", 1);
+        cache.put("new", 2);
+        cache.map.lock().unwrap().get_mut("old").unwrap().1 =
+            Instant::now() - Duration::from_secs(60);
+        cache.put("other", 3);
+        assert_eq!(cache.get("old"), None);
+        assert_eq!(cache.get("new"), Some(2));
+        assert_eq!(cache.get("other"), Some(3));
+        cache.put("latest", 4);
+        assert_eq!(cache.map.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_redirect_entry_id_tracks_one_signed_url() {
+        let cache = Redirects::new(60, 2, 64);
+        cache.put("/v", "UA", "device", "https://cdn/first");
+        let first = cache.snapshot()[0].key();
+        cache.put("/v", "UA", "device", "https://cdn/first");
+        assert_eq!(cache.snapshot()[0].key(), first);
+
+        cache.put("/v", "UA", "device", "https://cdn/next");
+        assert!(cache.remove_entries(&first).is_empty());
+        let second = cache.snapshot()[0].key();
+        assert_ne!(second, first);
+        assert_eq!(cache.remove_entries(&second)[0].url, "https://cdn/next");
+
+        cache.put("/v", "UA", "device", "https://cdn/removed");
+        cache.put("/v", "UA", "other", "https://cdn/keep");
+        cache.drop_url("https://cdn/removed");
+        assert_eq!(cache.snapshot()[0].url, "https://cdn/keep");
     }
 
     #[test]

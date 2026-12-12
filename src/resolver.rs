@@ -33,6 +33,9 @@ pub trait Resolver: Send + Sync {
         viewer: Viewer<'_>,
     ) -> Result<Option<String>, String>;
 
+    /// Drop the current cache entries for this signed URL.
+    fn clear_url(&self, _url: &str) {}
+
     /// Drop the links minted so far; the source index stays.
     fn clear(&self);
 

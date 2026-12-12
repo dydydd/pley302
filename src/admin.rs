@@ -30,7 +30,7 @@ use crate::media_admin::MediaAdmin;
 use crate::moviepilot::MoviePilot;
 use crate::portal::{self, ApiError, ApiResult};
 use crate::portal_store::WatchDashboard;
-use crate::proxy::{self, Proxy};
+use crate::proxy::Proxy;
 use crate::resolver::Resolver;
 use crate::settings_store;
 use crate::tmdb::{Tmdb, TmdbThrottle};
@@ -45,15 +45,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PANEL: &str = include_str!("../assets/panel.html");
 
 struct Listener {
-    stop: oneshot::Sender<()>,
-    handle: tokio::task::JoinHandle<()>,
-    proxy: Arc<Proxy>,
+    // Dropping the sender stops accepting connections and lets current responses drain.
+    _stop: oneshot::Sender<()>,
+    proxy: Arc<RwLock<Arc<Proxy>>>,
 }
 
-struct BoundListener {
-    socket: TcpListener,
-    address: String,
-    proxy: Arc<Proxy>,
+struct ListenerPlan {
+    sockets: HashMap<u16, TcpListener>,
+    proxies: Vec<Arc<Proxy>>,
 }
 
 /// Owns the current configuration, database and running proxy listeners.
@@ -61,6 +60,9 @@ pub struct Runtime {
     config: RwLock<Config>,
     setup_code: Option<String>,
     listeners: Mutex<HashMap<u16, Listener>>,
+    bind_host: String,
+    bound_admin_port: u16,
+    startup_log_level: String,
     library: Arc<Library>,
     pub(crate) settings_update: tokio::sync::Mutex<()>,
     pub(crate) media_sync: media_automation::Coordinator,
@@ -102,6 +104,9 @@ impl Runtime {
             Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
         };
         Ok(Arc::new(Self {
+            bind_host: config.server.host.clone(),
+            bound_admin_port: config.server.admin_port,
+            startup_log_level: config.server.log_level.clone(),
             config: RwLock::new(config),
             setup_code,
             listeners: Mutex::new(HashMap::new()),
@@ -154,10 +159,8 @@ impl Runtime {
         media_automation::spawn(self);
     }
 
-    /// Refresh cloud-drive tokens on a timer so a playback does not pay for an
-    /// expired access token. Listeners are replaced on config changes, so the
-    /// task only holds a weak runtime handle and reads the current drives each
-    /// tick.
+    /// Refresh the active drive once per interval. Personal accounts are
+    /// shared across the media listeners for that drive generation.
     pub fn start_token_refresh(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -169,25 +172,17 @@ impl Runtime {
                 let Some(runtime) = weak.upgrade() else {
                     break;
                 };
-                for drive in runtime.drives() {
-                    if let Err(err) = drive.refresh_tokens().await {
-                        tracing::warn!(%err, "could not refresh drive tokens");
-                    }
+                let drive = runtime
+                    .active_proxies()
+                    .first()
+                    .map(|proxy| proxy.drive.clone());
+                if let Some(drive) = drive
+                    && let Err(err) = drive.refresh_tokens().await
+                {
+                    tracing::warn!(%err, "could not refresh drive tokens");
                 }
             }
         });
-    }
-
-    fn drives(&self) -> Vec<Arc<dyn Resolver>> {
-        self.listeners
-            .lock()
-            .map(|listeners| {
-                listeners
-                    .values()
-                    .map(|listener| listener.proxy.drive.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     pub(crate) fn tmdb(&self) -> Tmdb<'_> {
@@ -222,10 +217,26 @@ impl Runtime {
     }
 
     pub fn proxy_for(&self, port: u16) -> Option<Arc<Proxy>> {
+        self.listeners.lock().ok().and_then(|listeners| {
+            listeners
+                .get(&port)?
+                .proxy
+                .read()
+                .ok()
+                .map(|proxy| proxy.clone())
+        })
+    }
+
+    fn active_proxies(&self) -> Vec<Arc<Proxy>> {
         self.listeners
             .lock()
-            .ok()
-            .and_then(|listeners| listeners.get(&port).map(|entry| entry.proxy.clone()))
+            .map(|listeners| {
+                listeners
+                    .values()
+                    .filter_map(|listener| listener.proxy.read().ok().map(|proxy| proxy.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn ports(&self) -> Vec<u16> {
@@ -253,13 +264,13 @@ impl Runtime {
         Proxy {
             server: server.clone(),
             mapping: Mapping::new(server),
-            index: Mutex::new(index),
+            index: Arc::new(Mutex::new(index)),
             redirects: Redirects::new(
                 shared.redirect_cache_ttl,
                 shared.url_share_limit,
                 shared.max_cache_entries,
             ),
-            playback: Ttl::new(shared.mediasources_cache_ttl),
+            playback: Ttl::with_capacity(shared.mediasources_cache_ttl, shared.max_cache_entries),
             login_names: login_library,
             drive,
             http: self.http.clone(),
@@ -274,98 +285,58 @@ impl Runtime {
         }
     }
 
-    async fn bind_port(
-        &self,
-        config: &Config,
-        server: &MediaServer,
-        drive: Arc<dyn Resolver>,
-        login_library: Option<Arc<Library>>,
-    ) -> Result<BoundListener, String> {
-        let proxy = Arc::new(self.build_proxy(config, server, drive, login_library));
-        let address = config.server.bind_address(server.proxy_port);
-        let socket: SocketAddr = address.parse().map_err(|err| format!("{address}: {err}"))?;
-        // A save rebuilds the listeners, so the previous one on this port may
-        // still be closing: give it a moment rather than losing the port.
-        let mut attempt = 0;
-        let listener = loop {
-            match TcpListener::bind(socket).await {
-                Ok(listener) => break listener,
-                Err(err) if attempt < 40 => {
-                    attempt += 1;
-                    if attempt == 40 {
-                        return Err(format!("{address}: {err}"));
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(err) => return Err(format!("{address}: {err}")),
+    fn serve_listener(socket: TcpListener, proxy: Arc<Proxy>) -> Listener {
+        let (stop, stopped) = oneshot::channel();
+        let port = proxy.server.proxy_port;
+        let address = socket.local_addr().ok();
+        tracing::info!(server = %proxy.server.name, ?address, "proxy listener started");
+        let proxy = Arc::new(RwLock::new(proxy));
+        let current = proxy.clone();
+        let app = Router::new().fallback(move |request: Request| {
+            let proxy = current.read().expect("proxy snapshot").clone();
+            async move { proxy.handle(request).await }
+        });
+        tokio::spawn(async move {
+            let served = axum::serve(
+                socket,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await;
+            match served {
+                Ok(()) => tracing::info!(port, "proxy listener stopped"),
+                Err(err) => tracing::error!(port, %err, "proxy listener stopped"),
             }
-        };
-        Ok(BoundListener {
-            socket: listener,
-            address,
-            proxy,
-        })
+        });
+        Listener { _stop: stop, proxy }
     }
 
-    fn serve_listeners(&self, bound: Vec<BoundListener>) {
-        let mut listeners = self.listeners.lock().expect("listener table");
-        for BoundListener {
-            socket,
-            address,
-            proxy,
-        } in bound
-        {
-            let (stop, stopped) = oneshot::channel();
+    fn publish_listeners(listeners: &mut HashMap<u16, Listener>, mut plan: ListenerPlan) {
+        let enabled: Vec<_> = plan
+            .proxies
+            .iter()
+            .map(|proxy| proxy.server.proxy_port)
+            .collect();
+        for proxy in plan.proxies {
             let port = proxy.server.proxy_port;
-            let app = proxy::app(proxy.clone());
-            let handle = tokio::spawn(async move {
-                let served = axum::serve(
-                    socket,
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(async move {
-                    let _ = stopped.await;
-                })
-                .await;
-                if let Err(err) = served {
-                    tracing::error!(port, %err, "proxy listener stopped");
-                }
-            });
-            tracing::info!(server = %proxy.server.name, %address, "proxy listener started");
-            listeners.insert(
-                port,
-                Listener {
-                    stop,
-                    handle,
-                    proxy,
-                },
-            );
-        }
-    }
-
-    async fn stop_all(&self) {
-        let taken: Vec<(u16, Listener)> = self
-            .listeners
-            .lock()
-            .map(|mut listeners| listeners.drain().collect())
-            .unwrap_or_default();
-        for (port, mut listener) in taken {
-            let _ = listener.stop.send(());
-            // Wait for the socket to close before a new listener wants it.
-            if tokio::time::timeout(Duration::from_secs(5), &mut listener.handle)
-                .await
-                .is_err()
-            {
-                listener.handle.abort();
+            if let Some(listener) = listeners.get(&port) {
+                *listener.proxy.write().expect("proxy snapshot") = proxy;
+            } else {
+                let socket = plan.sockets.remove(&port).expect("prepared proxy socket");
+                listeners.insert(port, Self::serve_listener(socket, proxy));
             }
-            tracing::info!("stopped listening on {port}");
         }
+        listeners.retain(|port, _| enabled.contains(port));
     }
 
     pub async fn start(self: &Arc<Self>) -> Result<(), String> {
+        let _update = self.settings_update.lock().await;
         let config = self.config();
+        config.check()?;
         let library = self.library();
-        if library.ensure_provider(config.provider().as_str())? {
+        if library.ensure_configured_source(&config)? {
             tracing::info!(provider = %config.provider().as_str(), "drive index reset");
         }
         let geoip = GeoIp::open(&config.server.geoip_database).unwrap_or_else(|err| {
@@ -380,26 +351,55 @@ impl Runtime {
             legacy = stats.legacy,
             "drive index loaded"
         );
-        let listeners = self.bind_listeners(&config).await?;
-        self.serve_listeners(listeners);
+        let plan = self.prepare_listeners(&config, &self.ports()).await?;
+        Self::publish_listeners(&mut self.listeners.lock().expect("listener table"), plan);
         Ok(())
     }
 
-    async fn bind_listeners(&self, config: &Config) -> Result<Vec<BoundListener>, String> {
-        let mut listeners = Vec::new();
+    async fn prepare_listeners(
+        self: &Arc<Self>,
+        config: &Config,
+        active: &[u16],
+    ) -> Result<ListenerPlan, String> {
+        let mut sockets = HashMap::new();
+        for server in config
+            .enabled()
+            .filter(|server| !active.contains(&server.proxy_port))
+        {
+            let port = server.proxy_port;
+            // The bind host is shared with the admin listener and applied at startup.
+            let socket = TcpListener::bind((self.bind_host.as_str(), port))
+                .await
+                .map_err(|err| format!("{}:{port}: {err}", self.bind_host))?;
+            sockets.insert(port, socket);
+        }
+        let runtime = self.clone();
+        let config = config.clone();
+        let proxies = tokio::task::spawn_blocking(move || runtime.build_proxies(&config))
+            .await
+            .map_err(|err| format!("无法准备媒体代理: {err}"))?;
+        Ok(ListenerPlan { sockets, proxies })
+    }
+
+    fn build_proxies(&self, config: &Config) -> Vec<Arc<Proxy>> {
+        let mut proxies = Vec::new();
         if config.enabled().next().is_none() {
-            return Ok(listeners);
+            return proxies;
         }
         let library = self.library();
         let shared = &config.server;
+        let source_scope = config.source_index_scope();
         let guangya_source = (config.provider() == Provider::Guangya).then(|| {
-            Arc::new(Guangya::new(
-                &config.guangya,
-                library.clone(),
-                shared.url_reuse_seconds,
-                shared.url_share_limit,
-                shared.relist_guard_seconds,
-            ))
+            Arc::new(
+                Guangya::new(
+                    &config.guangya,
+                    library.clone(),
+                    shared.url_reuse_seconds,
+                    shared.url_share_limit,
+                    shared.relist_guard_seconds,
+                )
+                .with_source_scope(&source_scope),
+            )
         });
         for server in config.enabled() {
             let (drive, login): (Arc<dyn Resolver>, Option<Arc<Library>>) =
@@ -427,64 +427,87 @@ impl Runtime {
                         shared.url_share_limit,
                         shared.relist_guard_seconds,
                     )
+                    .with_source_scope(&source_scope)
                     .with_personal_accounts(server.host.trim_end_matches('/'));
                     let login = v115.library().clone();
                     (Arc::new(v115), Some(login))
                 };
-            listeners.push(self.bind_port(config, server, drive, login).await?);
+            proxies.push(Arc::new(self.build_proxy(config, server, drive, login)));
         }
-        Ok(listeners)
+        proxies
+    }
+
+    fn same_proxy_settings(previous: &Config, next: &Config) -> bool {
+        let options = |config: &Config| {
+            let server = &config.server;
+            (
+                server.redirect_cache_ttl,
+                server.url_share_limit,
+                server.max_cache_entries,
+                server.mediasources_cache_ttl,
+                server.url_reuse_seconds,
+                server.relist_guard_seconds,
+                server.rewrite_cors_js,
+                server.verify_redirect,
+            )
+        };
+        previous.enabled().eq(next.enabled())
+            && options(previous) == options(next)
+            && previous.server.trusted_proxies == next.server.trusted_proxies
+            && previous.provider() == next.provider()
+            && match next.provider() {
+                Provider::P115 => previous.p115 == next.p115,
+                Provider::Guangya => previous.guangya == next.guangya,
+            }
     }
 
     async fn apply(self: &Arc<Self>, new_config: Config) -> Result<Saved, String> {
         new_config.check()?;
+        if new_config
+            .enabled()
+            .any(|server| server.proxy_port == self.bound_admin_port)
+        {
+            return Err("媒体代理不能使用当前管理端口".into());
+        }
         let before = self.ports();
         let previous = self.config();
         let geoip = if new_config.server.geoip_database == previous.server.geoip_database {
-            self.geoip().map_or_else(
-                || GeoIp::open(&new_config.server.geoip_database),
-                |db| Ok(Some(db)),
-            )?
+            self.geoip()
         } else {
             GeoIp::open(&new_config.server.geoip_database)?
         };
-        self.stop_all().await;
-        let result = self
-            .bind_listeners(&new_config)
-            .await
-            .and_then(|listeners| {
-                let mut config = self.config.write().map_err(|err| err.to_string())?;
-                self.library.save_settings(&new_config)?;
-                self.library.set_ttl(new_config.server.file_id_ttl);
-                self.library.set_geoip(geoip);
-                *config = new_config.clone();
-                Ok(listeners)
-            });
-        match result {
-            Ok(listeners) => self.serve_listeners(listeners),
-            Err(err) => {
-                tracing::error!(%err, "could not apply the new configuration");
-                match self.bind_listeners(&previous).await {
-                    Ok(listeners) => self.serve_listeners(listeners),
-                    Err(rollback_err) => {
-                        tracing::error!(%rollback_err, "could not restore the previous configuration");
-                    }
-                }
-                return Err(err);
+        let plan = if Self::same_proxy_settings(&previous, &new_config)
+            && before.len() == new_config.enabled().count()
+        {
+            None
+        } else {
+            Some(self.prepare_listeners(&new_config, &before).await?)
+        };
+        let admin_port_changed = previous.server.admin_port != new_config.server.admin_port;
+        let restart_required = self.bound_admin_port != new_config.server.admin_port
+            || self.bind_host != new_config.server.host
+            || self.startup_log_level != new_config.server.log_level;
+        {
+            let mut config = self.config.write().map_err(|err| err.to_string())?;
+            let mut listeners = self.listeners.lock().map_err(|err| err.to_string())?;
+            self.library.save_settings(&new_config)?;
+            self.library.set_ttl(new_config.server.file_id_ttl);
+            self.library.set_geoip(geoip);
+            *config = new_config;
+            if let Some(plan) = plan {
+                Self::publish_listeners(&mut listeners, plan);
             }
         }
-        let after = self.ports();
-        let removed: Vec<u16> = before
+        let ports = self.ports();
+        let removed = before
             .into_iter()
-            .filter(|port| !after.contains(port))
+            .filter(|port| !ports.contains(port))
             .collect();
         Ok(Saved {
-            ports: after,
+            ports,
             removed,
-            admin_port_changed: previous.server.admin_port != new_config.server.admin_port,
-            restart_required: previous.server.admin_port != new_config.server.admin_port
-                || previous.server.host != new_config.server.host
-                || previous.server.log_level != new_config.server.log_level,
+            admin_port_changed,
+            restart_required,
         })
     }
 
@@ -1698,30 +1721,28 @@ async fn url_cache(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
         .unwrap_or(0);
     let ttl = config.server.redirect_cache_ttl.max(1);
     let mut cache = serde_json::Map::new();
-    let mut sequence = 0usize;
-    for server in config.emby_servers.iter().filter(|item| item.is_enabled()) {
-        let Some(proxy) = runtime.proxy_for(server.proxy_port) else {
-            continue;
-        };
+    for proxy in runtime.active_proxies() {
         for entry in proxy.redirects.snapshot() {
-            sequence += 1;
             let age = entry.created.elapsed().as_secs();
-            let key = format!("{}:{}:{}", entry.device_id, entry.original_url, sequence);
             cache.insert(
-                key,
+                entry.key(),
                 json!({
                     "original_url": entry.original_url,
                     "redirect_url": entry.url,
                     "user_agent": entry.user_agent,
                     "device_id": entry.device_id,
                     "timestamp": now.saturating_sub(age),
-                    "server": server.name,
-                    "port": server.proxy_port,
+                    "server": proxy.server.name,
+                    "port": proxy.server.proxy_port,
                 }),
             );
         }
     }
-    Json(json!({"success": true, "data": {"cache": cache, "cache_expire": ttl}})).into_response()
+    (
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({"success": true, "data": {"cache": cache, "cache_expire": ttl}})),
+    )
+        .into_response()
 }
 
 async fn clear_one(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
@@ -1734,14 +1755,10 @@ async fn clear_one(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
     let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
     let mut removed = false;
-    for server in runtime
-        .config()
-        .emby_servers
-        .iter()
-        .filter(|item| item.is_enabled())
-    {
-        if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
-            removed |= proxy.redirects.drop_key(key);
+    for proxy in runtime.active_proxies() {
+        for entry in proxy.redirects.remove_entries(key) {
+            proxy.drive.clear_url(&entry.url);
+            removed = true;
         }
     }
     Json(json!({"success": removed, "message": if removed { "已清除" } else { "未找到缓存" }}))
@@ -1753,15 +1770,8 @@ async fn clear_index(State(runtime): State<Arc<Runtime>>, request: Request) -> R
     if let Err(err) = authorize_request(&runtime, &request) {
         return err.into_response();
     }
-    for server in runtime
-        .config()
-        .emby_servers
-        .iter()
-        .filter(|item| item.is_enabled())
-    {
-        if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
-            proxy.drive.clear_index();
-        }
+    if let Some(proxy) = runtime.active_proxies().first() {
+        proxy.drive.clear_index();
     }
     Json(json!({"success": true, "message": "索引已清空"})).into_response()
 }
@@ -1770,17 +1780,10 @@ async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
     if let Err(err) = authorize_request(&runtime, &request) {
         return err.into_response();
     }
-    for server in runtime
-        .config()
-        .emby_servers
-        .iter()
-        .filter(|item| item.is_enabled())
-    {
-        if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
-            proxy.redirects.clear();
-            proxy.playback.clear();
-            proxy.drive.clear();
-        }
+    for proxy in runtime.active_proxies() {
+        proxy.redirects.clear();
+        proxy.playback.clear();
+        proxy.drive.clear();
     }
     Json(json!({"success": true, "message": "已清空所有缓存"})).into_response()
 }
@@ -1788,6 +1791,116 @@ async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use diesel::connection::SimpleConnection;
+
+    #[tokio::test]
+    async fn settings_publish_to_the_same_listener_and_a_failed_bind_keeps_the_snapshot() {
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let normal_port = reserved.local_addr().unwrap().port();
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+
+        let mut config = Config::default();
+        config.server.host = "127.0.0.1".into();
+        config.emby_servers.push(MediaServer {
+            proxy_port: normal_port,
+            ..MediaServer::default()
+        });
+        let runtime = Runtime::test_with_config(config.clone()).unwrap();
+        drop(reserved);
+        runtime.start().await.unwrap();
+        let listener_slot = runtime.listeners.lock().unwrap()[&normal_port]
+            .proxy
+            .clone();
+        let initial = runtime.proxy_for(normal_port).unwrap();
+
+        config.server.log_level = "debug".into();
+        let saved = runtime.apply(config.clone()).await.unwrap();
+        assert!(saved.restart_required);
+        assert!(Arc::ptr_eq(
+            &runtime.proxy_for(normal_port).unwrap(),
+            &initial
+        ));
+
+        config.emby_servers[0].name = "Updated".into();
+        let saved = runtime.apply(config.clone()).await.unwrap();
+        assert!(saved.restart_required);
+        assert_eq!(saved.ports, [normal_port]);
+        let updated = runtime.proxy_for(normal_port).unwrap();
+        assert_eq!(updated.server.name, "Updated");
+        assert!(Arc::ptr_eq(
+            &listener_slot,
+            &runtime.listeners.lock().unwrap()[&normal_port].proxy
+        ));
+
+        config.emby_servers[0].name = "Unpublished".into();
+        config.emby_servers.push(MediaServer {
+            proxy_port: occupied_port,
+            ..MediaServer::default()
+        });
+        assert!(runtime.apply(config).await.is_err());
+        assert_eq!(runtime.ports(), [normal_port]);
+        assert!(Arc::ptr_eq(
+            &runtime.proxy_for(normal_port).unwrap(),
+            &updated
+        ));
+        assert_eq!(
+            runtime.library().settings().unwrap().unwrap().emby_servers[0].name,
+            "Updated"
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_write_failure_closes_prepared_sockets() {
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        let mut config = Config::default();
+        config.server.host = "127.0.0.1".into();
+        let runtime = Runtime::test_with_config(config.clone()).unwrap();
+        runtime
+            .library()
+            .lock()
+            .unwrap()
+            .batch_execute(
+                "CREATE TRIGGER refuse_settings BEFORE UPDATE OF config ON settings
+                 BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+            )
+            .unwrap();
+        config.emby_servers.push(MediaServer {
+            proxy_port: port,
+            ..MediaServer::default()
+        });
+        drop(reserved);
+
+        let err = runtime.apply(config).await.unwrap_err();
+        assert!(err.contains("fixture write failure"));
+        assert!(runtime.ports().is_empty());
+        assert!(runtime.config().emby_servers.is_empty());
+        TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_reject_ports_conflicting_with_current_or_planned_admin() {
+        let mut current = Config::default();
+        current.server.host = "127.0.0.1".into();
+        let runtime = Runtime::test_with_config(current.clone()).unwrap();
+        let mut changed = current.clone();
+        changed.emby_servers.push(MediaServer {
+            proxy_port: current.server.admin_port,
+            ..MediaServer::default()
+        });
+        assert!(changed.check().is_err());
+
+        changed.server.admin_port += 1;
+        assert!(changed.check().is_ok());
+        assert!(runtime.apply(changed).await.is_err());
+        assert_eq!(
+            runtime.config().server.admin_port,
+            current.server.admin_port
+        );
+        assert!(runtime.ports().is_empty());
+    }
 
     #[test]
     fn server_credentials_are_masked_and_only_reused_for_the_same_upstream() {
