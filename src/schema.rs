@@ -299,23 +299,26 @@ diesel::table! {
 }
 
 diesel::table! {
-    guangya_accounts (username) {
-        username -> Text,
+    guangya_accounts (server, user_id) {
         server -> Text,
         user_id -> Text,
+        username -> Text,
         access_token -> Text,
         refresh_token -> Text,
         folder_id -> Text,
         folder_name -> Text,
         updated_at -> BigInt,
+        revision -> Text,
+        service_scope -> Text,
     }
 }
 
 diesel::table! {
-    guangya_copies (username, source_id) {
-        username -> Text,
+    guangya_copies (server, user_id, revision, source_scope, source_id) {
         server -> Text,
         user_id -> Text,
+        revision -> Text,
+        source_scope -> Text,
         source_id -> Text,
         target_id -> Text,
         updated_at -> BigInt,

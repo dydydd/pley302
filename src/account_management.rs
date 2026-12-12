@@ -174,24 +174,18 @@ async fn list(
         .iter()
         .map(|binding| (binding.user_id.as_str(), binding))
         .collect();
-    let guangya = db.personal_guangya_bindings().map_err(ApiError::storage)?;
+    let guangya = db
+        .personal_guangya_bindings(host, &runtime.config().guangya.service_scope())
+        .map_err(ApiError::storage)?;
     let guangya_by_id: HashMap<_, _> = guangya
         .iter()
         .map(|(name, id, folder)| (id.as_str(), (name.as_str(), folder.as_str())))
-        .collect();
-    let guangya_by_name: HashMap<_, _> = guangya
-        .iter()
-        .map(|(name, _, folder)| (name.as_str(), (name.as_str(), folder.as_str())))
         .collect();
     let items = items
         .into_iter()
         .filter_map(|user| {
             let id = normalize_user_id(&user.id)?;
-            let name = normalize_username(&user.name);
-            let guangya_binding = guangya_by_id.get(id.as_str()).or_else(|| {
-                name.as_deref()
-                    .and_then(|name| guangya_by_name.get(name))
-            });
+            let guangya_binding = guangya_by_id.get(id.as_str());
             Some(
                 json!({"id":user.id, "username":user.name, "is_admin":protected(&user, server),
             "disabled":user.is_disabled(), "editable":user.editable() && !protected(&user, server),

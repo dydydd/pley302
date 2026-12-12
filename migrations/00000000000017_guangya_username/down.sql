@@ -9,7 +9,7 @@ CREATE TABLE guangya_accounts_old (
     PRIMARY KEY (server, user_id)
 );
 
-INSERT OR REPLACE INTO guangya_accounts_old
+INSERT INTO guangya_accounts_old
     (server, user_id, access_token, refresh_token, folder_id, folder_name, updated_at)
 SELECT
     server, user_id, access_token, refresh_token, folder_id, folder_name, updated_at
@@ -24,7 +24,7 @@ CREATE TABLE guangya_copies_old (
     PRIMARY KEY (server, user_id, source_id)
 );
 
-INSERT OR REPLACE INTO guangya_copies_old
+INSERT INTO guangya_copies_old
     (server, user_id, source_id, target_id, updated_at)
 SELECT server, user_id, source_id, target_id, updated_at
 FROM guangya_copies;

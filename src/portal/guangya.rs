@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 
 use super::{ApiError, ApiResult, Session, random_key, require_session};
 use crate::admin::Runtime;
-use crate::config::{Provider, normalize_username};
-use crate::guangya::{self, DeviceLogin, DevicePoll, Guangya, PersonalScope};
-use crate::portal_store::PersonalGuangya;
+use crate::config::{Config, Provider};
+use crate::guangya::{self, DeviceLogin, DevicePoll, Guangya, LoginTokens, PersonalScope};
+use crate::portal_store::{GuangyaOwner, PersonalGuangya};
 use crate::watch;
 
 const QR_AGE: Duration = Duration::from_secs(180);
@@ -25,6 +25,7 @@ pub(super) struct Scan {
     attempt: Option<String>,
     started: Instant,
     polled: Instant,
+    context: BindingContext,
 }
 
 pub(super) struct Sms {
@@ -32,6 +33,7 @@ pub(super) struct Sms {
     verification_id: String,
     attempt: Option<String>,
     started: Instant,
+    context: BindingContext,
 }
 
 pub(super) enum Binding {
@@ -59,7 +61,7 @@ pub(super) struct FolderPicker {
     drive: Arc<Guangya>,
     origin: FolderOrigin,
     scan_attempt: Option<String>,
-    account_stamp: i64,
+    context: BindingContext,
     opened: Instant,
     path: Vec<Folder>,
     children: Vec<Folder>,
@@ -67,8 +69,40 @@ pub(super) struct FolderPicker {
 }
 
 enum FolderOrigin {
-    Scan,
+    NewBinding,
     Personal,
+}
+
+#[derive(Clone)]
+struct BindingContext {
+    service_scope: String,
+    previous_revision: Option<String>,
+}
+
+impl BindingContext {
+    fn begin(runtime: &Runtime, config: &Config, user: &Session) -> ApiResult<Self> {
+        let previous_revision = runtime
+            .library()
+            .personal_guangya(owner(user))
+            .map_err(ApiError::storage)?
+            .map(|account| account.revision);
+        Ok(Self {
+            service_scope: config.guangya.service_scope(),
+            previous_revision,
+        })
+    }
+
+    fn check_service(&self, config: &Config) -> ApiResult<()> {
+        if config.provider() != Provider::Guangya
+            || self.service_scope != config.guangya.service_scope()
+        {
+            return Err(ApiError::new(
+                StatusCode::GONE,
+                "光鸭服务配置已变更，请重新绑定网盘",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -86,12 +120,17 @@ enum FolderStep {
 }
 
 impl FolderPicker {
-    fn new(drive: Arc<Guangya>, origin: FolderOrigin, root: Folder, account_stamp: i64) -> Self {
+    fn new(
+        drive: Arc<Guangya>,
+        origin: FolderOrigin,
+        root: Folder,
+        context: BindingContext,
+    ) -> Self {
         Self {
             drive,
             origin,
             scan_attempt: None,
-            account_stamp,
+            context,
             opened: Instant::now(),
             path: vec![root],
             children: Vec::new(),
@@ -171,28 +210,28 @@ impl FolderPicker {
     }
 }
 
-/// Personal Guangya bindings follow the account name, which outlives a
-/// replaced media server.
-fn binding_name(user: &Session) -> ApiResult<String> {
-    normalize_username(&user.username)
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "当前账号缺少可用的用户名"))
+fn owner(user: &Session) -> GuangyaOwner<'_> {
+    GuangyaOwner {
+        server: &user.server,
+        user_id: &user.id,
+    }
 }
 
 pub(super) fn profile(runtime: &Runtime, user: &Session) -> ApiResult<Option<Value>> {
-    if runtime.config().provider() != Provider::Guangya {
+    let config = runtime.config();
+    if config.provider() != Provider::Guangya {
         return Ok(None);
     }
-    let username = binding_name(user)?;
     let Some(account) = runtime
         .library()
-        .personal_guangya(&username)
+        .personal_guangya(owner(user))
         .map_err(ApiError::storage)?
+        .filter(|account| {
+            account.has_folder() && account.service_scope == config.guangya.service_scope()
+        })
     else {
         return Ok(None);
     };
-    if account.folder_id.trim().is_empty() && account.folder_name.trim().is_empty() {
-        return Ok(None);
-    }
     let folder = if !account.folder_name.is_empty() {
         account.folder_name
     } else if account.folder_id.is_empty() {
@@ -246,30 +285,15 @@ fn picker(binding: &mut Option<Binding>) -> ApiResult<&mut FolderPicker> {
 
 fn begin_folder_choice(
     runtime: &Runtime,
-    user: &Session,
+    config: &Config,
     binding: &mut Option<Binding>,
-    account: &PersonalGuangya,
+    tokens: LoginTokens,
+    context: BindingContext,
     attempt: Option<String>,
 ) -> ApiResult<Json<Value>> {
-    let config = runtime.config();
-    let username = binding_name(user)?;
-    let drive = Arc::new(Guangya::personal(
-        &config.guangya,
-        runtime.library(),
-        PersonalScope {
-            username: &username,
-            account,
-        },
-        config.server.url_reuse_seconds,
-        config.server.url_share_limit,
-        config.server.relist_guard_seconds,
-    ));
-    let mut picker = FolderPicker::new(
-        drive,
-        FolderOrigin::Scan,
-        Folder::root(),
-        account.updated_at,
-    );
+    context.check_service(config)?;
+    let drive = Arc::new(Guangya::pending(&config.guangya, runtime.library(), tokens));
+    let mut picker = FolderPicker::new(drive, FolderOrigin::NewBinding, Folder::root(), context);
     picker.scan_attempt = attempt;
     *binding = Some(Binding::Choose(Box::new(picker)));
     Ok(Json(json!({"status":"choose_folder"})))
@@ -292,6 +316,7 @@ async fn start_qr(
             "请稍后再获取光鸭二维码",
         ));
     }
+    let context = BindingContext::begin(&runtime, &config, &user)?;
     let unavailable = || {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
@@ -314,6 +339,7 @@ async fn start_qr(
         attempt: attempt.clone(),
         started: Instant::now(),
         polled: Instant::now(),
+        context,
     }));
     Ok(Json(json!({
         "image": image,
@@ -339,7 +365,7 @@ async fn poll_qr(
     let scan = match session.as_mut() {
         Some(Binding::Scan(scan)) if scan.attempt == input.attempt => scan,
         Some(Binding::Choose(picker))
-            if matches!(picker.origin, FolderOrigin::Scan)
+            if matches!(picker.origin, FolderOrigin::NewBinding)
                 && picker.scan_attempt == input.attempt
                 && picker.opened.elapsed() < FOLDER_AGE =>
         {
@@ -354,11 +380,13 @@ async fn poll_qr(
     if scan.polled.elapsed() < Duration::from_secs(2) {
         return Ok(Json(json!({"status":"pending"})));
     }
+    let config = runtime.config();
+    scan.context.check_service(&config)?;
     scan.polled = Instant::now();
     let unavailable = || ApiError::new(StatusCode::BAD_GATEWAY, "暂时无法验证光鸭登录");
     let result = match tokio::time::timeout(
         Duration::from_secs(16),
-        guangya::poll_device_login(&runtime.config().guangya, &scan.login.device_code),
+        guangya::poll_device_login(&config.guangya, &scan.login.device_code),
     )
     .await
     {
@@ -370,26 +398,21 @@ async fn poll_qr(
         }
         Err(_) => return Err(unavailable()),
     };
-    let (access, refresh) = match result {
+    let tokens = match result {
         DevicePoll::Pending => return Ok(Json(json!({"status":"pending"}))),
-        DevicePoll::Ready(tokens) => (tokens.access, tokens.refresh),
+        DevicePoll::Ready(tokens) => tokens,
     };
-    let username = binding_name(&user)?;
-    let account = PersonalGuangya {
-        access_token: access,
-        refresh_token: refresh,
-        folder_id: String::new(),
-        folder_name: String::new(),
-        updated_at: watch::now_ms(),
-    };
-    runtime
-        .library()
-        .save_personal_guangya(&username, &user.server, &user.id, &account)
-        .map_err(ApiError::storage)?;
     let Some(Binding::Scan(scan)) = session.take() else {
         unreachable!()
     };
-    begin_folder_choice(&runtime, &user, &mut session, &account, scan.attempt)
+    begin_folder_choice(
+        &runtime,
+        &config,
+        &mut session,
+        tokens,
+        scan.context,
+        scan.attempt,
+    )
 }
 
 #[derive(Deserialize)]
@@ -415,6 +438,7 @@ async fn send_sms(
             "验证码发送过于频繁，请稍后再试",
         ));
     }
+    let context = BindingContext::begin(&runtime, &config, &user)?;
     let unavailable = || {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
@@ -437,6 +461,7 @@ async fn send_sms(
         verification_id: challenge.verification_id,
         attempt: attempt.clone(),
         started: Instant::now(),
+        context,
     }));
     Ok(Json(json!({
         "attempt": attempt,
@@ -468,7 +493,7 @@ async fn login_sms(
         ));
     }
     let mut session = lock_binding(&user)?;
-    let (phone, verification_id, attempt) = match session.as_ref() {
+    let (phone, verification_id, attempt, context) = match session.as_ref() {
         Some(Binding::Sms(sms))
             if sms.attempt == input.attempt && sms.started.elapsed() < SMS_AGE =>
         {
@@ -476,12 +501,14 @@ async fn login_sms(
                 sms.phone.clone(),
                 sms.verification_id.clone(),
                 sms.attempt.clone(),
+                sms.context.clone(),
             )
         }
         _ => {
             return Err(ApiError::new(StatusCode::GONE, "验证码已过期，请重新获取"));
         }
     };
+    context.check_service(&config)?;
     let unavailable = || {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
@@ -498,19 +525,7 @@ async fn login_sms(
         tracing::warn!(%err, "Guangya phone login failed");
         ApiError::new(StatusCode::BAD_REQUEST, "手机号或验证码不正确，请重试")
     })?;
-    let username = binding_name(&user)?;
-    let account = PersonalGuangya {
-        access_token: tokens.access,
-        refresh_token: tokens.refresh,
-        folder_id: String::new(),
-        folder_name: String::new(),
-        updated_at: watch::now_ms(),
-    };
-    runtime
-        .library()
-        .save_personal_guangya(&username, &user.server, &user.id, &account)
-        .map_err(ApiError::storage)?;
-    begin_folder_choice(&runtime, &user, &mut session, &account, attempt)
+    begin_folder_choice(&runtime, &config, &mut session, tokens, context, attempt)
 }
 
 fn normalize_phone(input: &str) -> ApiResult<String> {
@@ -525,6 +540,7 @@ async fn folders(
     let user = require_session(&runtime, &headers)?;
     let mut binding = lock_binding(&user)?;
     let picker = picker(&mut binding)?;
+    picker.context.check_service(&runtime.config())?;
     if picker.revision.is_none() {
         picker.load(picker.path.clone()).await?;
     }
@@ -537,33 +553,37 @@ async fn open_saved_folders(
 ) -> ApiResult<StatusCode> {
     let user = require_session(&runtime, &headers)?;
     let mut binding = lock_binding(&user)?;
-    let username = binding_name(&user)?;
+    let config = runtime.config();
+    if config.provider() != Provider::Guangya {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "当前未启用光鸭网盘"));
+    }
+    let scope = config.guangya.service_scope();
+    let owner = owner(&user);
     let saved = runtime
         .library()
-        .personal_guangya(&username)
+        .personal_guangya(owner)
         .map_err(ApiError::storage)?
-        .filter(|account| {
-            !account.folder_id.trim().is_empty() || !account.folder_name.trim().is_empty()
-        })
+        .filter(|account| account.has_folder() && account.service_scope == scope)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "请先扫码绑定光鸭账号"))?;
-    let config = runtime.config();
-    let drive = Arc::new(Guangya::personal(
-        &config.guangya,
-        runtime.library(),
-        PersonalScope {
-            username: &username,
-            account: &saved,
-        },
-        config.server.url_reuse_seconds,
-        config.server.url_share_limit,
-        config.server.relist_guard_seconds,
-    ));
-    let picker = FolderPicker::new(
-        drive,
-        FolderOrigin::Personal,
-        Folder::root(),
-        saved.updated_at,
+    let drive = Arc::new(
+        Guangya::personal(
+            &config.guangya,
+            runtime.library(),
+            PersonalScope {
+                owner,
+                account: &saved,
+            },
+            config.server.url_reuse_seconds,
+            config.server.url_share_limit,
+            config.server.relist_guard_seconds,
+        )
+        .map_err(ApiError::storage)?,
     );
+    let context = BindingContext {
+        service_scope: scope,
+        previous_revision: Some(saved.revision),
+    };
+    let picker = FolderPicker::new(drive, FolderOrigin::Personal, Folder::root(), context);
     *binding = Some(Binding::Choose(Box::new(picker)));
     Ok(StatusCode::NO_CONTENT)
 }
@@ -588,6 +608,7 @@ async fn navigate_folder(
     let user = require_session(&runtime, &headers)?;
     let mut binding = lock_binding(&user)?;
     let picker = picker(&mut binding)?;
+    picker.context.check_service(&runtime.config())?;
     picker.verify_revision(&input.revision)?;
     let path = picker
         .next_path(input.step)
@@ -604,6 +625,7 @@ async fn save_folder(
     let user = require_session(&runtime, &headers)?;
     let mut binding = lock_binding(&user)?;
     let picker = picker(&mut binding)?;
+    picker.context.check_service(&runtime.config())?;
     picker.verify_revision(&input.revision)?;
     let folder = picker
         .path
@@ -617,43 +639,52 @@ async fn save_folder(
         .expect("folder path contains root")
         .id
         .clone();
-    let (access_token, refresh_token) = picker.drive.token_snapshot();
-    let username = binding_name(&user)?;
-    let current = runtime
-        .library()
-        .personal_guangya(&username)
-        .map_err(ApiError::storage)?;
-    if current
-        .as_ref()
-        .is_none_or(|account| account.updated_at != picker.account_stamp)
-    {
+    let library = runtime.library();
+    let owner = owner(&user);
+    let gate = Guangya::binding_gate(&library, owner).map_err(ApiError::storage)?;
+    let _held = gate.lock().await;
+    picker.context.check_service(&runtime.config())?;
+    let previous = picker.context.previous_revision.as_deref();
+    let saved = match picker.origin {
+        FolderOrigin::NewBinding => {
+            let (access_token, refresh_token) = picker.drive.token_snapshot();
+            let account = PersonalGuangya {
+                access_token,
+                refresh_token,
+                folder_id,
+                folder_name: folder,
+                updated_at: watch::now_ms(),
+                revision: PersonalGuangya::new_revision().map_err(ApiError::storage)?,
+                service_scope: picker.context.service_scope.clone(),
+            };
+            library.save_personal_guangya(owner, &user.username, previous, &account)
+        }
+        FolderOrigin::Personal => library.move_guangya_folder(
+            owner,
+            previous.expect("folder picker opened with a saved binding"),
+            (&folder_id, &folder),
+        ),
+    }
+    .map_err(ApiError::storage)?;
+    *binding = None;
+    if !saved {
         return Err(ApiError::new(
             StatusCode::GONE,
             "光鸭绑定已在其他会话中更改，请重新打开目录选择",
         ));
     }
-    let account = PersonalGuangya {
-        access_token,
-        refresh_token,
-        folder_id,
-        folder_name: folder,
-        updated_at: watch::now_ms(),
-    };
-    runtime
-        .library()
-        .save_personal_guangya(&username, &user.server, &user.id, &account)
-        .map_err(ApiError::storage)?;
-    *binding = None;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn unbind(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResult<StatusCode> {
     let user = require_session(&runtime, &headers)?;
     let mut binding = lock_binding(&user)?;
-    let username = binding_name(&user)?;
-    runtime
-        .library()
-        .remove_personal_guangya(&username)
+    let owner = owner(&user);
+    let library = runtime.library();
+    let gate = Guangya::binding_gate(&library, owner).map_err(ApiError::storage)?;
+    let _held = gate.lock().await;
+    library
+        .remove_personal_guangya(owner)
         .map_err(ApiError::storage)?;
     *binding = None;
     Ok(StatusCode::NO_CONTENT)
@@ -673,7 +704,12 @@ mod tests {
         let library = crate::library::Library::memory(0).unwrap();
         let config = crate::config::Guangya::default();
         let drive = Arc::new(Guangya::new(&config, Arc::new(library), 60, 2, 0));
-        let mut picker = FolderPicker::new(drive, FolderOrigin::Scan, Folder::root(), 0);
+        let context = BindingContext {
+            service_scope: config.service_scope(),
+            previous_revision: None,
+        };
+        let mut picker =
+            FolderPicker::new(drive, FolderOrigin::NewBinding, Folder::root(), context);
         picker.children.push(Folder {
             id: "folder-1".into(),
             name: "电影".into(),

@@ -27,6 +27,54 @@ pub(crate) struct PersonalGuangya {
     pub folder_id: String,
     pub folder_name: String,
     pub updated_at: i64,
+    pub revision: String,
+    pub service_scope: String,
+}
+
+impl PersonalGuangya {
+    pub(crate) fn new_revision() -> Result<String, String> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|err| err.to_string())?;
+        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    pub(crate) fn has_folder(&self) -> bool {
+        !self.folder_id.trim().is_empty() || !self.folder_name.trim().is_empty()
+    }
+}
+
+/// An authenticated media user in the namespace of a configured upstream.
+#[derive(Clone, Copy)]
+pub(crate) struct GuangyaOwner<'a> {
+    pub server: &'a str,
+    pub user_id: &'a str,
+}
+
+impl<'a> GuangyaOwner<'a> {
+    fn key(self) -> (&'a str, &'a str) {
+        (self.server, self.user_id)
+    }
+}
+
+/// A copy mapping valid for one binding revision and one source drive account.
+#[derive(Clone, Copy)]
+pub(crate) struct GuangyaCopy<'a> {
+    pub owner: GuangyaOwner<'a>,
+    pub revision: &'a str,
+    pub source_scope: &'a str,
+    pub source_id: &'a str,
+}
+
+impl<'a> GuangyaCopy<'a> {
+    fn key(self) -> (&'a str, &'a str, &'a str, &'a str, &'a str) {
+        (
+            self.owner.server,
+            self.owner.user_id,
+            self.revision,
+            self.source_scope,
+            self.source_id,
+        )
+    }
 }
 
 #[derive(Serialize, Queryable, Selectable, Insertable, AsChangeset)]
@@ -126,176 +174,216 @@ impl Library {
 
     pub(crate) fn personal_guangya(
         &self,
-        username: &str,
+        owner: GuangyaOwner<'_>,
     ) -> Result<Option<PersonalGuangya>, String> {
-        let mut conn = self.lock()?;
         guangya_accounts::table
-            .find(username)
-            .select((
-                guangya_accounts::access_token,
-                guangya_accounts::refresh_token,
-                guangya_accounts::folder_id,
-                guangya_accounts::folder_name,
-                guangya_accounts::updated_at,
-            ))
-            .first::<PersonalGuangya>(&mut *conn)
+            .find(owner.key())
+            .select(PersonalGuangya::as_select())
+            .first(&mut *self.lock()?)
             .optional()
             .map_err(|err| err.to_string())
     }
 
-    pub(crate) fn personal_guangya_accounts(
+    pub(crate) fn personal_guangya_owners(
         &self,
-    ) -> Result<Vec<(String, PersonalGuangya)>, String> {
-        let mut conn = self.lock()?;
-        let rows = guangya_accounts::table
-            .select((
-                guangya_accounts::username,
-                guangya_accounts::access_token,
-                guangya_accounts::refresh_token,
-                guangya_accounts::folder_id,
-                guangya_accounts::folder_name,
-                guangya_accounts::updated_at,
-            ))
-            .load::<(String, String, String, String, String, i64)>(&mut *conn)
-            .map_err(|err| err.to_string())?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(username, access_token, refresh_token, folder_id, folder_name, updated_at)| {
-                    (
-                        username,
-                        PersonalGuangya {
-                            access_token,
-                            refresh_token,
-                            folder_id,
-                            folder_name,
-                            updated_at,
-                        },
-                    )
-                },
-            )
-            .collect())
-    }
-
-    pub(crate) fn personal_guangya_binding_count(&self) -> Result<i64, String> {
-        let mut conn = self.lock()?;
+        service_scope: &str,
+    ) -> Result<Vec<(String, String)>, String> {
         guangya_accounts::table
-            .count()
-            .get_result(&mut *conn)
+            .filter(guangya_accounts::service_scope.eq(service_scope))
+            .select((guangya_accounts::server, guangya_accounts::user_id))
+            .load(&mut *self.lock()?)
             .map_err(|err| err.to_string())
     }
 
-    /// The name, media user id and transfer folder of each bound Guangya account.
+    pub(crate) fn personal_guangya_binding_count(&self) -> Result<i64, String> {
+        guangya_accounts::table
+            .count()
+            .get_result(&mut *self.lock()?)
+            .map_err(|err| err.to_string())
+    }
+
+    /// The name, media user ID and transfer folder for the selected upstream.
     pub(crate) fn personal_guangya_bindings(
         &self,
+        server: &str,
+        service_scope: &str,
     ) -> Result<Vec<(String, String, String)>, String> {
-        let mut conn = self.lock()?;
         guangya_accounts::table
+            .filter(guangya_accounts::server.eq(server))
+            .filter(guangya_accounts::service_scope.eq(service_scope))
             .select((
                 guangya_accounts::username,
                 guangya_accounts::user_id,
                 guangya_accounts::folder_name,
             ))
-            .order(guangya_accounts::username.asc())
-            .load(&mut *conn)
+            .load(&mut *self.lock()?)
             .map_err(|err| err.to_string())
     }
 
     pub(crate) fn save_personal_guangya(
         &self,
+        owner: GuangyaOwner<'_>,
         username: &str,
-        server: &str,
-        user: &str,
+        previous_revision: Option<&str>,
         account: &PersonalGuangya,
-    ) -> Result<(), String> {
-        let mut conn = self.lock()?;
-        diesel::replace_into(guangya_accounts::table)
-            .values((
-                guangya_accounts::username.eq(username),
-                guangya_accounts::server.eq(server),
-                guangya_accounts::user_id.eq(user),
-                guangya_accounts::access_token.eq(&account.access_token),
-                guangya_accounts::refresh_token.eq(&account.refresh_token),
-                guangya_accounts::folder_id.eq(&account.folder_id),
-                guangya_accounts::folder_name.eq(&account.folder_name),
-                guangya_accounts::updated_at.eq(account.updated_at),
-            ))
-            .execute(&mut *conn)
-            .map(|_| ())
+    ) -> Result<bool, String> {
+        self.lock()?
+            .immediate_transaction(|conn| {
+                let found = guangya_accounts::table
+                    .find(owner.key())
+                    .select(guangya_accounts::revision)
+                    .first::<String>(conn)
+                    .optional()?;
+                if found.as_deref() != previous_revision {
+                    return Ok(false);
+                }
+                diesel::replace_into(guangya_accounts::table)
+                    .values((
+                        guangya_accounts::server.eq(owner.server),
+                        guangya_accounts::user_id.eq(owner.user_id),
+                        guangya_accounts::username.eq(username),
+                        guangya_accounts::access_token.eq(&account.access_token),
+                        guangya_accounts::refresh_token.eq(&account.refresh_token),
+                        guangya_accounts::folder_id.eq(&account.folder_id),
+                        guangya_accounts::folder_name.eq(&account.folder_name),
+                        guangya_accounts::updated_at.eq(account.updated_at),
+                        guangya_accounts::revision.eq(&account.revision),
+                        guangya_accounts::service_scope.eq(&account.service_scope),
+                    ))
+                    .execute(conn)?;
+                Self::remove_guangya_copies(conn, owner)?;
+                Ok::<_, diesel::result::Error>(true)
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn move_guangya_folder(
+        &self,
+        owner: GuangyaOwner<'_>,
+        previous_revision: &str,
+        folder: (&str, &str),
+    ) -> Result<bool, String> {
+        let revision = PersonalGuangya::new_revision()?;
+        self.lock()?
+            .immediate_transaction(|conn| {
+                let updated = diesel::update(
+                    guangya_accounts::table
+                        .find(owner.key())
+                        .filter(guangya_accounts::revision.eq(previous_revision)),
+                )
+                .set((
+                    guangya_accounts::folder_id.eq(folder.0),
+                    guangya_accounts::folder_name.eq(folder.1),
+                    guangya_accounts::revision.eq(&revision),
+                    guangya_accounts::updated_at.eq(watch::now_ms()),
+                ))
+                .execute(conn)?;
+                if updated > 0 {
+                    Self::remove_guangya_copies(conn, owner)?;
+                }
+                Ok::<_, diesel::result::Error>(updated > 0)
+            })
             .map_err(|err| err.to_string())
     }
 
     pub(crate) fn update_personal_guangya_tokens(
         &self,
-        username: &str,
-        access: &str,
-        refresh: &str,
-    ) -> Result<(), String> {
-        let mut conn = self.lock()?;
-        diesel::update(guangya_accounts::table.find(username))
-            .set((
-                guangya_accounts::access_token.eq(access),
-                guangya_accounts::refresh_token.eq(refresh),
-            ))
-            .execute(&mut *conn)
-            .map(|_| ())
+        owner: GuangyaOwner<'_>,
+        revision: &str,
+        previous_refresh: &str,
+        tokens: (&str, &str),
+    ) -> Result<bool, String> {
+        diesel::update(
+            guangya_accounts::table
+                .find(owner.key())
+                .filter(guangya_accounts::revision.eq(revision))
+                .filter(guangya_accounts::refresh_token.eq(previous_refresh)),
+        )
+        .set((
+            guangya_accounts::access_token.eq(tokens.0),
+            guangya_accounts::refresh_token.eq(tokens.1),
+        ))
+        .execute(&mut *self.lock()?)
+        .map(|rows| rows == 1)
+        .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn remove_personal_guangya(&self, owner: GuangyaOwner<'_>) -> Result<(), String> {
+        self.lock()?
+            .immediate_transaction(|conn| {
+                Self::remove_guangya_copies(conn, owner)?;
+                diesel::delete(guangya_accounts::table.find(owner.key())).execute(conn)?;
+                Ok::<_, diesel::result::Error>(())
+            })
             .map_err(|err| err.to_string())
     }
 
-    pub(crate) fn remove_personal_guangya(&self, username: &str) -> Result<(), String> {
-        let mut conn = self.lock()?;
-        conn.transaction::<_, diesel::result::Error, _>(|conn| {
-            diesel::delete(guangya_copies::table.filter(guangya_copies::username.eq(username)))
-                .execute(conn)?;
-            diesel::delete(guangya_accounts::table.find(username)).execute(conn)?;
-            Ok(())
-        })
-        .map_err(|err| err.to_string())
+    fn remove_guangya_copies(
+        conn: &mut SqliteConnection,
+        owner: GuangyaOwner<'_>,
+    ) -> QueryResult<usize> {
+        diesel::delete(
+            guangya_copies::table
+                .filter(guangya_copies::server.eq(owner.server))
+                .filter(guangya_copies::user_id.eq(owner.user_id)),
+        )
+        .execute(conn)
     }
 
     pub(crate) fn save_guangya_copy(
         &self,
-        username: &str,
-        server: &str,
-        user: &str,
-        source: &str,
+        copy: GuangyaCopy<'_>,
         target: &str,
-    ) -> Result<(), String> {
-        let mut conn = self.lock()?;
-        diesel::replace_into(guangya_copies::table)
-            .values((
-                guangya_copies::username.eq(username),
-                guangya_copies::server.eq(server),
-                guangya_copies::user_id.eq(user),
-                guangya_copies::source_id.eq(source),
-                guangya_copies::target_id.eq(target),
-                guangya_copies::updated_at.eq(watch::now_ms()),
-            ))
-            .execute(&mut *conn)
-            .map(|_| ())
+    ) -> Result<bool, String> {
+        self.lock()?
+            .immediate_transaction(|conn| {
+                let active = diesel::select(diesel::dsl::exists(
+                    guangya_accounts::table
+                        .find(copy.owner.key())
+                        .filter(guangya_accounts::revision.eq(copy.revision)),
+                ))
+                .get_result::<bool>(conn)?;
+                if !active {
+                    return Ok(false);
+                }
+                diesel::replace_into(guangya_copies::table)
+                    .values((
+                        guangya_copies::server.eq(copy.owner.server),
+                        guangya_copies::user_id.eq(copy.owner.user_id),
+                        guangya_copies::revision.eq(copy.revision),
+                        guangya_copies::source_scope.eq(copy.source_scope),
+                        guangya_copies::source_id.eq(copy.source_id),
+                        guangya_copies::target_id.eq(target),
+                        guangya_copies::updated_at.eq(watch::now_ms()),
+                    ))
+                    .execute(conn)?;
+                Ok::<_, diesel::result::Error>(true)
+            })
             .map_err(|err| err.to_string())
     }
 
-    pub(crate) fn guangya_copy(
-        &self,
-        username: &str,
-        source: &str,
-    ) -> Result<Option<String>, String> {
-        let mut conn = self.lock()?;
+    pub(crate) fn guangya_copy(&self, copy: GuangyaCopy<'_>) -> Result<Option<String>, String> {
         guangya_copies::table
-            .find((username, source))
+            .find(copy.key())
             .select(guangya_copies::target_id)
-            .first::<String>(&mut *conn)
+            .first(&mut *self.lock()?)
             .optional()
             .map_err(|err| err.to_string())
     }
 
-    pub(crate) fn remove_guangya_copy(&self, username: &str, source: &str) -> Result<(), String> {
-        let mut conn = self.lock()?;
-        diesel::delete(guangya_copies::table.find((username, source)))
-            .execute(&mut *conn)
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+    pub(crate) fn remove_guangya_copy(
+        &self,
+        copy: GuangyaCopy<'_>,
+        target: &str,
+    ) -> Result<(), String> {
+        diesel::delete(
+            guangya_copies::table
+                .find(copy.key())
+                .filter(guangya_copies::target_id.eq(target)),
+        )
+        .execute(&mut *self.lock()?)
+        .map(|_| ())
+        .map_err(|err| err.to_string())
     }
 
     pub(crate) fn watch_dashboard(
@@ -445,6 +533,142 @@ impl WatchStore for Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use diesel::connection::SimpleConnection;
+    use diesel::sql_types::BigInt;
+
+    #[derive(QueryableByName)]
+    struct RowCount {
+        #[diesel(sql_type = BigInt)]
+        total: i64,
+    }
+
+    #[test]
+    fn migration_keeps_same_name_bindings_for_two_upstreams() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(concat!(
+            include_str!("../migrations/00000000000015_guangya_accounts/up.sql"),
+            "CREATE TABLE pley_usernames (server TEXT, user_id TEXT, username TEXT);",
+            "INSERT INTO pley_usernames VALUES ('a','user-id','user'), ('b','user-id','user');",
+            "INSERT INTO guangya_accounts VALUES
+              ('a','user-id','access-a','refresh-a','folder-a','A',1),
+              ('b','user-id','access-b','refresh-b','folder-b','B',2);",
+            "INSERT INTO guangya_copies VALUES
+              ('a','user-id','source','target-a',1), ('b','user-id','source','target-b',2);",
+            include_str!("../migrations/00000000000017_guangya_username/up.sql"),
+            include_str!("../migrations/00000000000019_guangya_owners/up.sql"),
+        ))
+        .unwrap();
+        for (server, folder) in [("a", "folder-a"), ("b", "folder-b")] {
+            let binding = guangya_accounts::table
+                .find((server, "user-id"))
+                .select(PersonalGuangya::as_select())
+                .first(&mut conn)
+                .unwrap();
+            assert_eq!(binding.folder_id, folder);
+        }
+        assert_eq!(
+            guangya_copies::table
+                .count()
+                .get_result::<i64>(&mut conn)
+                .unwrap(),
+            0
+        );
+        let archive = diesel::sql_query("SELECT COUNT(*) AS total FROM guangya_legacy_copies")
+            .get_result::<RowCount>(&mut conn)
+            .unwrap();
+        assert_eq!(archive.total, 2);
+        conn.batch_execute(concat!(
+            include_str!("../migrations/00000000000019_guangya_owners/down.sql"),
+            include_str!("../migrations/00000000000017_guangya_username/down.sql"),
+        ))
+        .unwrap();
+        let accounts = diesel::sql_query("SELECT COUNT(*) AS total FROM guangya_accounts")
+            .get_result::<RowCount>(&mut conn)
+            .unwrap();
+        assert_eq!(accounts.total, 2);
+    }
+
+    #[test]
+    fn ambiguous_already_migrated_owner_is_reserved_for_rebinding() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute(concat!(
+            "CREATE TABLE guangya_accounts (
+              username TEXT PRIMARY KEY, server TEXT, user_id TEXT, access_token TEXT,
+              refresh_token TEXT, folder_id TEXT, folder_name TEXT, updated_at INTEGER
+             );
+             CREATE TABLE guangya_copies (
+              username TEXT, server TEXT, user_id TEXT, source_id TEXT,
+              target_id TEXT, updated_at INTEGER, PRIMARY KEY (username, source_id)
+             );
+             INSERT INTO guangya_accounts VALUES
+               ('former','a','user-a','access-a','refresh-a','1','Old',1),
+               ('current','a','user-a','access-b','refresh-b','2','New',2),
+               ('other','a','user-b','access-c','refresh-c','3','Other',3);",
+            include_str!("../migrations/00000000000019_guangya_owners/up.sql"),
+        ))
+        .unwrap();
+        let active = guangya_accounts::table
+            .select(guangya_accounts::user_id)
+            .load::<String>(&mut conn)
+            .unwrap();
+        assert_eq!(active, ["user-b"]);
+        let archive = diesel::sql_query("SELECT COUNT(*) AS total FROM guangya_legacy_accounts")
+            .get_result::<RowCount>(&mut conn)
+            .unwrap();
+        assert_eq!(archive.total, 2);
+    }
+
+    #[test]
+    fn rebinding_invalidates_an_older_refresh_and_copy() {
+        let db = Library::memory(0).unwrap();
+        let owner = GuangyaOwner {
+            server: "media",
+            user_id: "user",
+        };
+        let mut account = PersonalGuangya {
+            access_token: "original-access".into(),
+            refresh_token: "original-refresh".into(),
+            folder_id: "folder".into(),
+            folder_name: "Original".into(),
+            updated_at: 1,
+            revision: PersonalGuangya::new_revision().unwrap(),
+            service_scope: "scope".into(),
+        };
+        let prior_revision = account.revision.clone();
+        let old_copy = GuangyaCopy {
+            owner,
+            revision: &prior_revision,
+            source_scope: "source",
+            source_id: "file",
+        };
+        assert!(
+            db.save_personal_guangya(owner, "user", None, &account)
+                .unwrap()
+        );
+        assert!(db.save_guangya_copy(old_copy, "old-copy").unwrap());
+        account.revision = PersonalGuangya::new_revision().unwrap();
+        account.refresh_token = "replacement-refresh".into();
+        assert!(
+            db.save_personal_guangya(owner, "user", Some(&prior_revision), &account)
+                .unwrap()
+        );
+        assert!(
+            !db.update_personal_guangya_tokens(
+                owner,
+                &prior_revision,
+                "original-refresh",
+                ("late-access", "late-refresh")
+            )
+            .unwrap()
+        );
+        assert!(db.guangya_copy(old_copy).unwrap().is_none());
+        assert!(!db.save_guangya_copy(old_copy, "late-copy").unwrap());
+        assert_eq!(
+            db.personal_guangya(owner).unwrap().unwrap().refresh_token,
+            "replacement-refresh"
+        );
+    }
 
     fn event(user: &str, time: i64, seconds: i64, paused: bool, stopped: bool) -> Viewing {
         Viewing {

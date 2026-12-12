@@ -5,10 +5,11 @@
 //! however many of its files are played. A library of a hundred thousand files
 //! is a few megabytes, and the whole thing is one file on disk.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Instant;
 
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
@@ -16,8 +17,11 @@ use diesel::upsert::excluded;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use libsqlite3_sys as _;
 use sha1::{Digest, Sha1};
+use tokio::sync::Mutex as AsyncMutex;
 
+use crate::config::Config;
 use crate::geoip::GeoIp;
+use crate::metrics;
 use crate::playback::LivePlayback;
 use crate::schema::{
     absent, drive_tokens, flat, index_meta, listings, nodes, playback_logins, rapid_copies,
@@ -71,6 +75,7 @@ pub struct Stats {
 pub struct Library {
     conn: Mutex<SqliteConnection>,
     pub(crate) live_playback: LivePlayback,
+    guangya_refresh: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     geoip: RwLock<Option<Arc<GeoIp>>>,
     path: Option<PathBuf>,
     ttl: AtomicU64,
@@ -106,6 +111,7 @@ impl Library {
         let library = Self {
             conn: Mutex::new(conn),
             live_playback: LivePlayback::default(),
+            guangya_refresh: Mutex::new(HashMap::new()),
             geoip: RwLock::default(),
             path: Some(path.to_path_buf()),
             ttl: AtomicU64::new(ttl.max(60)),
@@ -121,6 +127,7 @@ impl Library {
         let library = Self {
             conn: Mutex::new(conn),
             live_playback: LivePlayback::default(),
+            guangya_refresh: Mutex::new(HashMap::new()),
             geoip: RwLock::default(),
             path: None,
             ttl: AtomicU64::new(ttl.max(60)),
@@ -147,7 +154,10 @@ impl Library {
     }
 
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, SqliteConnection>, String> {
-        self.conn.lock().map_err(|_| "索引库被锁死".to_string())
+        let started = Instant::now();
+        let result = self.conn.lock().map_err(|_| "索引库被锁死".to_string());
+        metrics::SQLITE_LOCK.record(started.elapsed(), result.is_err());
+        result
     }
 
     /// The tree is keyed by provider so switching drives cannot hand a 115
@@ -169,10 +179,7 @@ impl Library {
         }
         let clear = !(current.is_none() && provider == "115");
         if clear {
-            diesel::delete(nodes::table.filter(nodes::row.ne(ROOT))).execute(conn)?;
-            diesel::delete(flat::table).execute(conn)?;
-            diesel::delete(listings::table).execute(conn)?;
-            diesel::delete(absent::table).execute(conn)?;
+            Self::clear_index_rows(conn)?;
         }
         diesel::replace_into(index_meta::table)
             .values((
@@ -181,6 +188,76 @@ impl Library {
             ))
             .execute(conn)?;
         Ok(clear)
+    }
+
+    /// The active index contains file IDs from a single configured drive account.
+    pub(crate) fn ensure_configured_source(&self, config: &Config) -> Result<bool, String> {
+        self.lock()?
+            .immediate_transaction(|conn| Self::set_configured_source(conn, config))
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn set_configured_source(
+        conn: &mut SqliteConnection,
+        config: &Config,
+    ) -> QueryResult<bool> {
+        let provider_changed = Self::set_provider(conn, config.provider().as_str())?;
+        let current = Self::source_scope(conn)?;
+        let scope = config.source_index_scope();
+        if current.as_deref() == Some(scope.as_str()) {
+            return Ok(provider_changed);
+        }
+        if !provider_changed {
+            Self::clear_index_rows(conn)?;
+        }
+        diesel::replace_into(index_meta::table)
+            .values((
+                index_meta::key.eq("source_scope"),
+                index_meta::value.eq(scope),
+            ))
+            .execute(conn)?;
+        Ok(true)
+    }
+
+    fn source_scope(conn: &mut SqliteConnection) -> QueryResult<Option<String>> {
+        index_meta::table
+            .find("source_scope")
+            .select(index_meta::value)
+            .first(conn)
+            .optional()
+    }
+
+    fn verify_source_scope(
+        conn: &mut SqliteConnection,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(expected) = expected
+            && Self::source_scope(conn)
+                .map_err(|err| err.to_string())?
+                .as_deref()
+                != Some(expected)
+        {
+            return Err("网盘主号已变更，请重试播放".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_source_scope(&self, expected: Option<&str>) -> Result<(), String> {
+        if expected.is_none() {
+            return Ok(());
+        }
+        Self::verify_source_scope(&mut *self.lock()?, expected)
+    }
+
+    pub(crate) fn guangya_gate(&self, key: String) -> Result<Arc<AsyncMutex<()>>, String> {
+        let mut gates = self.guangya_refresh.lock().map_err(|err| err.to_string())?;
+        if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+            return Ok(gate);
+        }
+        gates.retain(|_, gate| gate.strong_count() != 0);
+        let gate = Arc::new(AsyncMutex::new(()));
+        gates.insert(key, Arc::downgrade(&gate));
+        Ok(gate)
     }
 
     fn import_legacy_json(&self) -> Result<(), String> {
@@ -197,6 +274,9 @@ impl Library {
         };
         let mut conn = self.lock()?;
         conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            if Self::source_scope(conn)?.is_some() {
+                return Ok(());
+            }
             for (path, entry) in map {
                 diesel::replace_into(flat::table)
                     .values((
@@ -242,11 +322,17 @@ impl Library {
     }
 
     pub fn mark_absent(&self, row: i64) {
-        if let Ok(mut conn) = self.lock() {
-            let _ = diesel::replace_into(absent::table)
-                .values((absent::row.eq(row), absent::seen_at.eq(now_epoch() as i64)))
-                .execute(&mut *conn);
-        }
+        let _ = self.mark_source_absent(None, row);
+    }
+
+    pub(crate) fn mark_source_absent(&self, scope: Option<&str>, row: i64) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        Self::verify_source_scope(&mut conn, scope)?;
+        diesel::replace_into(absent::table)
+            .values((absent::row.eq(row), absent::seen_at.eq(now_epoch() as i64)))
+            .execute(&mut *conn)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     pub fn mark_present(&self, row: i64) {
@@ -309,6 +395,16 @@ impl Library {
         cid: &str,
         items: &[driver115::driver::Item115],
     ) -> Result<(), String> {
+        self.store_source_115(None, parent, cid, items)
+    }
+
+    pub(crate) fn store_source_115(
+        &self,
+        scope: Option<&str>,
+        parent: i64,
+        cid: &str,
+        items: &[driver115::driver::Item115],
+    ) -> Result<(), String> {
         let entries: Vec<Entry> = items
             .iter()
             .map(|item| Entry {
@@ -319,11 +415,22 @@ impl Library {
                 token: item.pickcode.clone(),
             })
             .collect();
-        self.store_entries(parent, cid, &entries)
+        self.store_source_entries(scope, parent, cid, &entries)
     }
 
     pub fn store_entries(&self, parent: i64, cid: &str, items: &[Entry]) -> Result<(), String> {
+        self.store_source_entries(None, parent, cid, items)
+    }
+
+    pub(crate) fn store_source_entries(
+        &self,
+        scope: Option<&str>,
+        parent: i64,
+        cid: &str,
+        items: &[Entry],
+    ) -> Result<(), String> {
         let mut conn = self.lock()?;
+        Self::verify_source_scope(&mut conn, scope)?;
         let seen = now_epoch() as i64;
         let incoming: HashSet<&str> = items.iter().map(|item| item.name.as_str()).collect();
         conn.transaction::<_, diesel::result::Error, _>(|conn| {
@@ -478,8 +585,10 @@ impl Library {
         seed: &str,
         access: &str,
         refresh: &str,
+        scope: Option<&str>,
     ) -> Result<(), String> {
         let mut conn = self.lock()?;
+        Self::verify_source_scope(&mut conn, scope)?;
         diesel::replace_into(drive_tokens::table)
             .values((
                 drive_tokens::provider.eq(provider),
@@ -494,15 +603,22 @@ impl Library {
     }
 
     pub fn clear(&self) {
-        if let Ok(mut conn) = self.lock() {
-            let _ = conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                diesel::delete(nodes::table.filter(nodes::row.ne(ROOT))).execute(conn)?;
-                diesel::delete(flat::table).execute(conn)?;
-                diesel::delete(listings::table).execute(conn)?;
-                diesel::delete(absent::table).execute(conn)?;
-                Ok(())
-            });
-        }
+        let _ = self.clear_source_index(None);
+    }
+
+    pub(crate) fn clear_source_index(&self, scope: Option<&str>) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        Self::verify_source_scope(&mut conn, scope)?;
+        conn.immediate_transaction(Self::clear_index_rows)
+            .map_err(|err| err.to_string())
+    }
+
+    fn clear_index_rows(conn: &mut SqliteConnection) -> QueryResult<()> {
+        diesel::delete(nodes::table.filter(nodes::row.ne(ROOT))).execute(conn)?;
+        diesel::delete(flat::table).execute(conn)?;
+        diesel::delete(listings::table).execute(conn)?;
+        diesel::delete(absent::table).execute(conn)?;
+        Ok(())
     }
 
     pub fn stats(&self) -> Stats {
@@ -566,6 +682,49 @@ mod tests {
             size: 1024,
             pickcode: pickcode.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn switching_source_accounts_rejects_a_late_listing() {
+        let library = Library::memory(0).unwrap();
+        let mut config = Config::default();
+        config.p115.cookie = "UID=100_A1_fixture".into();
+        library.ensure_configured_source(&config).unwrap();
+        let old_scope = config.source_index_scope();
+        library
+            .store_source_115(
+                Some(&old_scope),
+                ROOT,
+                "0",
+                &[item("movie", "old", false, Some("old"))],
+            )
+            .unwrap();
+        config.p115.cookie = "UID=200_A1_fixture".into();
+        library.ensure_configured_source(&config).unwrap();
+        assert!(library.find("/movie").unwrap().is_none());
+        assert!(
+            library
+                .store_source_115(
+                    Some(&old_scope),
+                    ROOT,
+                    "0",
+                    &[item("movie", "old", false, Some("old"))]
+                )
+                .is_err()
+        );
+        let scope = config.source_index_scope();
+        library
+            .store_source_115(
+                Some(&scope),
+                ROOT,
+                "0",
+                &[item("movie", "new", false, Some("new"))],
+            )
+            .unwrap();
+        assert_eq!(
+            library.find("/movie").unwrap().unwrap().cid.as_deref(),
+            Some("new")
+        );
     }
 
     #[test]

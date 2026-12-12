@@ -27,6 +27,7 @@ pub struct V115 {
     library: Arc<Library>,
     urls: Redirects,
     personal_server: String,
+    source_scope: Option<String>,
     personal: Mutex<HashMap<String, (Personal115, Arc<Rapid115>)>>,
     /// One gate per folder, so concurrent misses list it once.
     gates: Mutex<std::collections::HashMap<i64, Arc<AsyncMutex<()>>>>,
@@ -49,10 +50,16 @@ impl V115 {
             library,
             urls: Redirects::new(reuse_secs, share_limit, 4096),
             personal_server: String::new(),
+            source_scope: None,
             personal: Mutex::new(HashMap::new()),
             gates: Mutex::new(std::collections::HashMap::new()),
             guard,
         }
+    }
+
+    pub(crate) fn with_source_scope(mut self, scope: &str) -> Self {
+        self.source_scope = Some(scope.to_string());
+        self
     }
 
     pub(crate) fn with_personal_accounts(mut self, server: &str) -> Self {
@@ -96,7 +103,9 @@ impl V115 {
 
     /// The rows too, for when a folder changed under us.
     pub fn clear_index(&self) {
-        self.library.clear();
+        let _ = self
+            .library
+            .clear_source_index(self.source_scope.as_deref());
     }
 
     /// Ask 115 who this cookie is: the root listing is the cheapest check.
@@ -122,6 +131,15 @@ impl V115 {
     /// once; a folder that says the file is not there is refreshed once, and
     /// what that returns corrects the tree.
     pub async fn lookup(&self, path: &str) -> Result<FileId, String> {
+        self.library
+            .check_source_scope(self.source_scope.as_deref())?;
+        let result = self.lookup_path(path).await;
+        self.library
+            .check_source_scope(self.source_scope.as_deref())?;
+        result
+    }
+
+    async fn lookup_path(&self, path: &str) -> Result<FileId, String> {
         if let Some(node) = self.library.find(path)?
             && !node.is_dir
             && node.pickcode.is_some()
@@ -197,7 +215,8 @@ impl V115 {
         metrics::add(&metrics::REFRESHES);
         let found = self.library.child(parent, name)?;
         if found.is_none() {
-            self.library.mark_absent(parent);
+            self.library
+                .mark_source_absent(self.source_scope.as_deref(), parent)?;
         }
         Ok(found)
     }
@@ -222,10 +241,13 @@ impl V115 {
                 .clone()
         };
         let _held = gate.lock().await;
+        self.library
+            .check_source_scope(self.source_scope.as_deref())?;
         let cid = self.library.listing_id(parent);
         metrics::add(&metrics::LISTINGS);
         let items = driver::list_files(&self.client, &cid).await?;
-        self.library.store(parent, &cid, &items)
+        self.library
+            .store_source_115(self.source_scope.as_deref(), parent, &cid, &items)
     }
 }
 
@@ -235,9 +257,11 @@ impl Resolver for V115 {
         &self,
         target: &Target,
         user_agent: &str,
-        _fresh: bool,
+        fresh: bool,
         viewer: Viewer<'_>,
     ) -> Result<Option<String>, String> {
+        self.library
+            .check_source_scope(self.source_scope.as_deref())?;
         let Some((destination, account)) = self.personal_resolver(viewer.id)? else {
             return Ok(None);
         };
@@ -247,6 +271,11 @@ impl Resolver for V115 {
             user_agent
         };
         let key = &target.value;
+        let session_key = format!("{account}:{}", viewer.session);
+        let cache_key = format!("{:?}:{key}", target.kind);
+        if !fresh && let Some(url) = self.urls.reuse(&cache_key, ua, &session_key) {
+            return Ok(Some(url));
+        }
         let file = match target.kind {
             Kind::Path => self.lookup(key).await?,
             Kind::Pickcode => FileId {
@@ -258,12 +287,18 @@ impl Resolver for V115 {
         let url = destination
             .link(&self.client, &self.library, &file, ua, viewer.session)
             .await?;
-        self.urls.put(key, ua, &account, &url);
+        self.library
+            .check_source_scope(self.source_scope.as_deref())?;
+        self.urls.put(&cache_key, ua, &session_key, &url);
         Ok(Some(url))
     }
 
     fn clear(&self) {
         Self::clear(self);
+    }
+
+    fn clear_url(&self, url: &str) {
+        self.urls.drop_url(url);
     }
 
     fn clear_index(&self) {
