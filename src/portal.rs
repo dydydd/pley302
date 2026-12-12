@@ -14,8 +14,9 @@ use sha1::{Digest, Sha1};
 
 use crate::account_store::EXPIRED_MESSAGE;
 use crate::admin::Runtime;
+use crate::admin_credentials::verify_password;
 use crate::config::{
-    Config, MediaServer, MediaServerKind, Provider, Server, normalize_user_id, normalize_username,
+    Config, MediaServer, MediaServerKind, Provider, normalize_user_id, normalize_username,
 };
 
 use crate::portal_store::WatchDashboard;
@@ -95,7 +96,7 @@ pub(crate) struct Session {
 
 #[derive(Clone)]
 enum Principal {
-    Local([u8; 20]),
+    Local(Arc<str>),
     Media {
         port: u16,
         authenticated_name: Option<String>,
@@ -137,21 +138,6 @@ impl Access {
     fn has_media(&self) -> bool {
         !matches!(self, Self::LocalAdmin)
     }
-}
-
-fn local_credential(config: &Server) -> Option<[u8; 20]> {
-    let user = normalize_username(&config.admin_username)?;
-    config
-        .has_admin()
-        .then(|| credential_hash(&user, &config.admin_token))
-}
-
-fn credential_hash(username: &str, password: &str) -> [u8; 20] {
-    let mut hash = Sha1::new();
-    hash.update(username);
-    hash.update([0]);
-    hash.update(password);
-    hash.finalize().into()
 }
 
 #[derive(Default)]
@@ -201,7 +187,10 @@ pub(crate) fn session_access(
     };
     let config = runtime.config();
     let access = match &session.principal {
-        Principal::Local(proof) if local_credential(&config.server).as_ref() == Some(proof) => {
+        Principal::Local(hash)
+            if hash.as_ref() == config.server.admin_password_hash
+                && session.username == config.server.admin_username =>
+        {
             Access::LocalAdmin
         }
         Principal::Local(_) => return Err(login()),
@@ -229,6 +218,37 @@ pub(crate) fn session_access(
         }
     };
     Ok((session, access))
+}
+
+pub(crate) async fn verify_media_admin(runtime: &Runtime, session: &Session) -> ApiResult<()> {
+    let denied = || ApiError::new(StatusCode::UNAUTHORIZED, "媒体账号登录状态已失效");
+    let config = runtime.config();
+    let server = session.media_server(&config).ok_or_else(denied)?;
+    let Principal::Media {
+        authenticated_name,
+        token,
+        ..
+    } = &session.principal
+    else {
+        return Err(denied());
+    };
+    let user = upstream::current_user(&MEDIA_HTTP, Some(runtime.library().as_ref()), server, token)
+        .await
+        .map_err(|err| {
+            if err.status == 401 || err.status == 403 {
+                denied()
+            } else {
+                ApiError::new(StatusCode::BAD_GATEWAY, "无法核验媒体账号，请稍后再试")
+            }
+        })?;
+    if user.id == session.id
+        && user.username.is_some()
+        && user.username == authenticated_name.as_deref().and_then(normalize_username)
+    {
+        Ok(())
+    } else {
+        Err(denied())
+    }
 }
 
 pub(crate) fn require_session(runtime: &Runtime, headers: &HeaderMap) -> ApiResult<Session> {
@@ -296,7 +316,7 @@ async fn servers(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
             |server| json!({"name": server.name, "port": server.proxy_port, "kind": server.kind()}),
         )
         .collect();
-    Json(json!({"servers": servers, "local_login": local_credential(&config.server).is_some()}))
+    Json(json!({"servers": servers, "local_login": config.server.has_admin()}))
 }
 
 #[derive(Deserialize)]
@@ -318,8 +338,14 @@ async fn login(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "密码长度超出范围"));
     }
     let session = if input.server == 0 {
-        let proof = credential_hash(&username, &input.password);
-        if local_credential(&config.server) != Some(proof) {
+        let hash = config.server.admin_password_hash;
+        if normalize_username(&config.server.admin_username).as_deref() != Some(username.as_str())
+            || !verify_password(hash.clone(), input.password)
+                .await
+                .map_err(|_| {
+                    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "登录请求繁忙，请稍后再试")
+                })?
+        {
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "登录失败，请检查用户名和密码",
@@ -329,8 +355,8 @@ async fn login(
             server: String::new(),
             server_kind: MediaServerKind::Emby,
             id: String::new(),
-            username: config.server.admin_username.trim().into(),
-            principal: Principal::Local(proof),
+            username: config.server.admin_username,
+            principal: Principal::Local(hash.into()),
             server_name: "本地账号".into(),
             expires: Instant::now() + SESSION_AGE,
             binding: Default::default(),
@@ -428,6 +454,8 @@ async fn authenticate_media(
         .as_str()
         .filter(|name| normalize_username(name).is_some())
         .map(|name| name.trim().to_string());
+    upstream::remember_playback_login(runtime.library().as_ref(), host, token, &id)
+        .map_err(ApiError::storage)?;
     Ok(Session {
         server: host.into(),
         server_kind: server.kind(),
@@ -458,6 +486,9 @@ async fn logout(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
 
 async fn me(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let (user, access) = session_access(&runtime, &headers)?;
+    if matches!(access, Access::MediaAdmin) {
+        verify_media_admin(&runtime, &user).await?;
+    }
     let provider = runtime.config().provider();
     let profile = if access.has_media() {
         match provider {

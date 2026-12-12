@@ -358,7 +358,7 @@ async fn admin_list(
     headers: HeaderMap,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<Page>> {
-    require_admin(&runtime, &headers)?;
+    require_admin(&runtime, &headers).await?;
     Page::load(&runtime.library(), Scope::Admin, &query, &[]).map(Json)
 }
 
@@ -561,7 +561,7 @@ async fn update(
     Path(id): Path<i64>,
     Json(input): Json<Update>,
 ) -> ApiResult<Json<MediaRequest>> {
-    require_admin(&runtime, &headers)?;
+    require_admin(&runtime, &headers).await?;
     let status = RequestStatus::parse(&input.status)
         .filter(|_| input.note.chars().count() <= 500)
         .ok_or_else(|| {

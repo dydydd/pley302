@@ -119,7 +119,7 @@ async fn announcements(
     State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_admin(&runtime, &headers)?;
+    require_admin(&runtime, &headers).await?;
     let db = runtime.library();
     let mut conn = db.lock().map_err(ApiError::storage)?;
     let items = diesel::sql_query(
@@ -136,7 +136,7 @@ async fn publish(
     headers: HeaderMap,
     Json(input): Json<Announcement>,
 ) -> ApiResult<StatusCode> {
-    require_admin(&runtime, &headers)?;
+    require_admin(&runtime, &headers).await?;
     let title = input.title.trim();
     let body = input.body.trim();
     if title.is_empty()

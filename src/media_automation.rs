@@ -320,14 +320,21 @@ async fn dispatch(
     target: Subscription,
 ) -> Result<(), String> {
     let now = watch::now_ms();
-    if db
-        .recent_submission(pilot.origin, target, now - 24 * HOUR_MS)?
-        .is_none()
-    {
-        let id = pilot.submit(target).await?;
-        pilot.search(id).await?;
-        db.save_submission(pilot.origin, target, id, now)?;
-    }
+    let saved = db.submission(pilot.origin, target)?;
+    let id = match saved {
+        Some((_, searched_at)) if searched_at > now - 24 * HOUR_MS => return Ok(()),
+        Some((id, 0)) => id,
+        _ => {
+            let id = match pilot.existing(target).await? {
+                Some(id) => id,
+                None => pilot.submit(target).await?,
+            };
+            db.save_submission(pilot.origin, target, id, now)?;
+            id
+        }
+    };
+    pilot.search(id).await?;
+    db.mark_submission_searched(pilot.origin, target, id, watch::now_ms())?;
     Ok(())
 }
 
@@ -530,14 +537,16 @@ mod tests {
 
     use super::*;
     use crate::admin;
+    use crate::config::MediaAutomation;
     use crate::schema::tracked_episodes;
 
-    const ADMIN: &str = "automation-test-admin";
+    const ADMIN: &str = "ffeeddccbbaa9988ffeeddccbbaa9988ffeeddccbbaa9988ffeeddccbbaa9988";
 
     #[derive(Default)]
     struct Upstream {
         added: AtomicUsize,
         searched: AtomicUsize,
+        search_fails: AtomicBool,
         imported: AtomicBool,
     }
 
@@ -563,6 +572,10 @@ mod tests {
                      "progress":15.0,"state":"downloading","size":4096}
                 ]})
             }
+            "/api/v1/subscribe/media/19" => {
+                assert_eq!(request.headers()["X-API-KEY"], "pilot-test");
+                json!({"id": (state.added.load(Ordering::Relaxed) > 0).then_some(1)})
+            }
             "/api/v1/subscribe/" => {
                 assert_eq!(request.method(), "POST");
                 assert_eq!(request.headers()["X-API-KEY"], "pilot-test");
@@ -578,7 +591,7 @@ mod tests {
                 assert_eq!(request.method(), "POST");
                 assert_eq!(request.headers()["X-API-KEY"], "pilot-test");
                 state.searched.fetch_add(1, Ordering::Relaxed);
-                json!({"success":true})
+                json!({"success": !state.search_fails.load(Ordering::Relaxed)})
             }
             "/tv/42" => json!({"in_production":true,"last_episode_to_air":{"season_number":2},
                 "seasons":[{"season_number":1},{"season_number":2}]}),
@@ -672,6 +685,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn moviepilot_retries_search_without_recreating_the_subscription() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = Arc::new(Upstream::default());
+        let settings = MediaAutomation {
+            moviepilot_url: format!("http://{}", listener.local_addr().unwrap()),
+            moviepilot_key: "pilot-test".into(),
+        };
+        let app = Router::new()
+            .fallback(any(upstream))
+            .with_state(state.clone());
+        let task = tokio::spawn(axum::serve(listener, app).into_future());
+        let pilot = MoviePilot::configured(&settings).unwrap();
+        let db = Library::memory(0).unwrap();
+        let target = Subscription {
+            kind: MediaKind::Movie,
+            tmdb_id: 19,
+            season: None,
+        };
+        state.search_fails.store(true, Ordering::Relaxed);
+        assert!(dispatch(&db, &pilot, target).await.is_err());
+        assert_eq!(db.submission(pilot.origin, target).unwrap(), Some((1, 0)));
+        state.search_fails.store(false, Ordering::Relaxed);
+        dispatch(&db, &pilot, target).await.unwrap();
+        dispatch(&db, &pilot, target).await.unwrap();
+        assert_eq!(state.added.load(Ordering::Relaxed), 1);
+        assert_eq!(state.searched.load(Ordering::Relaxed), 2);
+
+        // The remote accepted a subscription before its ID was durably recorded.
+        let recovered = Library::memory(0).unwrap();
+        dispatch(&recovered, &pilot, target).await.unwrap();
+        assert_eq!(state.added.load(Ordering::Relaxed), 1);
+        assert_eq!(state.searched.load(Ordering::Relaxed), 3);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn approved_downloads_and_calendar_follow_emby_without_missing_repairs() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = format!("http://{}", listener.local_addr().unwrap());
@@ -682,7 +731,9 @@ mod tests {
         let task = tokio::spawn(axum::serve(listener, router).into_future());
         let mut config = Config::default();
         config.server.file_id_cache_file = ":memory:".into();
-        config.server.admin_token = ADMIN.into();
+        use sha2::{Digest, Sha256};
+        config.server.admin_token = "automation-fixture-password".into();
+        config.server.admin_api_token_hash = format!("{:x}", Sha256::digest(ADMIN));
         config.tmdb_token = "mock".into();
         config.media_automation.moviepilot_url = host.clone();
         config.media_automation.moviepilot_key = "pilot-test".into();

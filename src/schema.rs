@@ -239,6 +239,7 @@ diesel::table! {
         season -> Integer,
         remote_id -> BigInt,
         submitted_at -> BigInt,
+        searched_at -> BigInt,
     }
 }
 

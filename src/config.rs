@@ -39,7 +39,11 @@ impl Provider {
 pub struct Server {
     pub host: String,
     pub admin_port: u16,
+    /// Legacy password loaded once from YAML or an older settings row.
+    #[serde(skip_serializing)]
     pub admin_token: String,
+    pub admin_password_hash: String,
+    pub admin_api_token_hash: String,
     pub admin_username: String,
     pub redirect_cache_ttl: u64,
     pub file_id_ttl: u64,
@@ -63,6 +67,8 @@ impl Default for Server {
             host: "0.0.0.0".into(),
             admin_port: 15896,
             admin_token: String::new(),
+            admin_password_hash: String::new(),
+            admin_api_token_hash: String::new(),
             admin_username: "admin".into(),
             redirect_cache_ttl: 900,
             file_id_ttl: 0,
@@ -83,7 +89,7 @@ impl Default for Server {
 
 impl Server {
     pub(crate) fn has_admin(&self) -> bool {
-        !self.admin_token.trim().is_empty()
+        !self.admin_password_hash.is_empty() || !self.admin_token.trim().is_empty()
     }
 
     pub fn bind_address(&self, port: u16) -> String {

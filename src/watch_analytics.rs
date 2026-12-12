@@ -299,7 +299,7 @@ async fn admin_analytics(
     headers: HeaderMap,
     Query(query): Query<AnalyticsQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&runtime, &headers)?;
+    require_admin(&runtime, &headers).await?;
     let period = Period::from_days(query.days)?;
     let owner = match (query.server.as_deref(), query.user_id.as_deref()) {
         (Some(server), Some(id)) if !server.is_empty() && !id.is_empty() => Some((server, id)),
@@ -322,7 +322,7 @@ async fn viewers(
     State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&runtime, &headers)?;
+    require_admin(&runtime, &headers).await?;
     let (start, _) = Period::ending(today(), 90).bounds();
     let mut items = runtime
         .library()

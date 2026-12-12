@@ -18,9 +18,11 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use url::Url;
 
+use crate::admin_credentials::password_is_valid;
 use crate::cache::{Redirects, Ttl};
 use crate::config::{
-    Config, MediaServer, MediaServerKind, Provider, env_setting, mask_cookie, normalize_username,
+    Config, MediaServer, MediaServerKind, PlaybackLine, Provider, env_setting, mask_cookie,
+    normalize_username,
 };
 use crate::geoip::GeoIp;
 use crate::guangya::{self, DevicePoll, Guangya, GuangyaShared};
@@ -87,7 +89,8 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_with_config(config: Config) -> Result<Arc<Self>, String> {
+    pub(crate) fn test_with_config(mut config: Config) -> Result<Arc<Self>, String> {
+        config.server.migrate_admin_password()?;
         let library = Library::memory(config.server.file_id_ttl)?;
         library.initialize_settings(&config)?;
         Self::new(library, config)
@@ -503,33 +506,16 @@ impl Runtime {
     }
 }
 
-fn legacy_query_token(runtime: &Runtime, request: &Request) -> bool {
-    let token = runtime.config().server.admin_token;
-    !token.trim().is_empty()
-        && url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-            .any(|(key, value)| key == "token" && value == token)
-}
-
 fn authorize_request(runtime: &Runtime, request: &Request) -> ApiResult<()> {
-    // Retain token-in-query support for the existing settings and cache API.
-    require_admin(runtime, request.headers()).or_else(|err| {
-        if legacy_query_token(runtime, request) {
-            Ok(())
-        } else {
-            Err(err)
-        }
-    })
+    require_local_admin(runtime, request.headers())
 }
 
 fn has_admin_token(runtime: &Runtime, headers: &HeaderMap) -> bool {
-    let token = runtime.config().server.admin_token;
-    !token.trim().is_empty()
-        && headers
-            .get(header::AUTHORIZATION)
-            .and_then(|header| header.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .map(str::trim)
-            == Some(token.as_str())
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| runtime.config().server.api_token_matches(token.trim()))
 }
 
 pub(crate) fn require_local_admin(runtime: &Runtime, headers: &HeaderMap) -> ApiResult<()> {
@@ -547,15 +533,15 @@ pub(crate) fn require_local_admin(runtime: &Runtime, headers: &HeaderMap) -> Api
     }
 }
 
-pub(crate) fn require_admin(runtime: &Runtime, headers: &HeaderMap) -> ApiResult<()> {
+pub(crate) async fn require_admin(runtime: &Runtime, headers: &HeaderMap) -> ApiResult<()> {
     if has_admin_token(runtime, headers) {
         return Ok(());
     }
-    let (_, access) = portal::session_access(runtime, headers)?;
-    if access.is_admin() {
-        Ok(())
-    } else {
-        Err(ApiError::new(StatusCode::FORBIDDEN, "此账号没有管理权限"))
+    let (session, access) = portal::session_access(runtime, headers)?;
+    match access {
+        portal::Access::LocalAdmin => Ok(()),
+        portal::Access::MediaAdmin => portal::verify_media_admin(runtime, &session).await,
+        portal::Access::User => Err(ApiError::new(StatusCode::FORBIDDEN, "此账号没有管理权限")),
     }
 }
 
@@ -563,7 +549,7 @@ async fn watch_stats(
     State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
 ) -> ApiResult<Json<WatchDashboard>> {
-    require_admin(&runtime, &headers)?;
+    require_admin(&runtime, &headers).await?;
     runtime
         .library()
         .watch_dashboard(None)
@@ -600,6 +586,7 @@ pub fn settings_view(config: &Config) -> Value {
             "admin_port": config.server.admin_port,
             "admin_username": config.server.admin_username,
             "admin_token_set": config.server.has_admin(),
+            "admin_api_token_set": !config.server.admin_api_token_hash.is_empty(),
             "redirect_cache_ttl": config.server.redirect_cache_ttl,
             "file_id_ttl": config.server.file_id_ttl,
             "relist_guard_seconds": config.server.relist_guard_seconds,
@@ -715,7 +702,13 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
         if let Some(token) = server.get("admin_token").and_then(Value::as_str)
             && !token.trim().is_empty()
         {
-            next.server.admin_token = token.to_string();
+            if !password_is_valid(token) {
+                return Err(
+                    "管理员密码至少 12 个字符、最多 1024 字节，且首尾不能有空白或包含控制字符"
+                        .into(),
+                );
+            }
+            next.server.set_admin_password(token)?;
         }
         next.server.redirect_cache_ttl =
             pick_u64("redirect_cache_ttl", current.server.redirect_cache_ttl);
@@ -775,6 +768,27 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
         };
     }
     if let Some(guangya) = payload.get("guangya").and_then(Value::as_object) {
+        for (key, target) in [
+            ("api", &mut next.guangya.api),
+            ("account_api", &mut next.guangya.account_api),
+        ] {
+            if let Some(value) = guangya.get(key).and_then(Value::as_str)
+                && !value.trim().is_empty()
+            {
+                let url = PlaybackLine::url(value.trim())
+                    .ok_or("光鸭 API 须为无凭据、查询参数和片段的 HTTP(S) 地址")?;
+                *target = url.as_str().trim_end_matches('/').into();
+            }
+        }
+        if next.guangya.api.trim_end_matches('/') != current.guangya.api.trim_end_matches('/')
+            || next.guangya.account_api.trim_end_matches('/')
+                != current.guangya.account_api.trim_end_matches('/')
+        {
+            // Existing credentials belong to the old endpoints.
+            next.guangya.refresh_token.clear();
+            next.guangya.access_token.clear();
+        }
+
         if let Some(token) = guangya.get("refresh_token").and_then(Value::as_str) {
             let token = token.trim();
             if !token.is_empty() && token != "__keep__" {
@@ -792,8 +806,6 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
         for (key, target) in [
             ("client_id", &mut next.guangya.client_id),
             ("user_agent", &mut next.guangya.user_agent),
-            ("api", &mut next.guangya.api),
-            ("account_api", &mut next.guangya.account_api),
         ] {
             if let Some(value) = guangya.get(key).and_then(Value::as_str)
                 && !value.trim().is_empty()
@@ -987,6 +999,7 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
         .route("/api/v1/system/app_version", get(version))
         .route("/api/v1/health", get(health))
         .route("/api/v1/settings", get(get_settings).post(put_settings))
+        .route("/api/v1/settings/api-token", post(rotate_api_token))
         .route("/api/v1/network/probe", post(network_probe))
         .route("/api/v1/p115/test", post(p115_test))
         .route("/api/v1/guangya/test", post(guangya_test))
@@ -1048,20 +1061,22 @@ async fn complete_setup(
         ));
     }
     let password = &input.password;
-    if password.chars().count() < 12
-        || password.len() > 1024
-        || password.trim() != password
-        || password.chars().any(char::is_control)
-    {
+    if !password_is_valid(password) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "密码至少 12 个字符、最多 1024 字节，且首尾不能有空白或包含控制字符",
         ));
     }
-    let mut config = runtime.config.write().map_err(ApiError::storage)?;
-    let mut next = config.clone();
+    let mut next = runtime.config();
     next.server.admin_username = username.into();
-    next.server.admin_token = input.password;
+    let next = tokio::task::spawn_blocking(move || {
+        next.server.set_admin_password(&input.password)?;
+        Ok::<_, String>(next)
+    })
+    .await
+    .map_err(ApiError::storage)?
+    .map_err(ApiError::storage)?;
+    let mut config = runtime.config.write().map_err(ApiError::storage)?;
     if !runtime
         .library
         .complete_setup(&next)
@@ -1079,7 +1094,7 @@ async fn version() -> Json<Value> {
 
 async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Response {
     let uptime = runtime.started.elapsed().as_secs();
-    if require_admin(&runtime, &headers).is_err() {
+    if require_admin(&runtime, &headers).await.is_err() {
         return (
             [(header::CACHE_CONTROL, "no-store")],
             Json(json!({
@@ -1128,7 +1143,7 @@ async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
 }
 
 async fn get_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
-    if let Err(err) = authorize_request(&runtime, &request) {
+    if let Err(err) = require_admin(&runtime, request.headers()).await {
         return err.into_response();
     }
     let config = runtime.config();
@@ -1144,12 +1159,38 @@ async fn get_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> 
     Json(json!({"success": true, "data": view})).into_response()
 }
 
+async fn rotate_api_token(
+    State(runtime): State<Arc<Runtime>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let _update = runtime.settings_update.lock().await;
+    let (_, access) = portal::session_access(&runtime, &headers)?;
+    if !matches!(access, portal::Access::LocalAdmin) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "请通过本地管理员会话生成 API 令牌",
+        ));
+    }
+    let mut config = runtime.config.write().map_err(ApiError::storage)?;
+    let mut next = config.clone();
+    let token = next.server.rotate_api_token().map_err(ApiError::storage)?;
+    runtime
+        .library
+        .save_settings(&next)
+        .map_err(ApiError::storage)?;
+    *config = next;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"success": true, "data": {"token": token}})),
+    )
+        .into_response())
+}
+
 async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
     if let Err(err) = authorize_request(&runtime, &request) {
         return err.into_response();
     }
-    let local = require_local_admin(&runtime, request.headers()).is_ok()
-        || legacy_query_token(&runtime, &request);
+    let headers = request.headers().clone();
     let bytes = match axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024).await {
         Ok(bytes) => bytes,
         Err(err) => return bad(&format!("body: {err}")),
@@ -1159,11 +1200,19 @@ async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> 
         Err(err) => return bad(&format!("body: {err}")),
     };
     let _update = runtime.settings_update.lock().await;
+    if let Err(err) = require_local_admin(&runtime, &headers) {
+        return err.into_response();
+    }
     let current = runtime.config();
-    let next = match config_from_payload(&payload, &current) {
-        Ok(next) => next,
-        Err(err) => return bad(&err),
-    };
+    let parse_payload = payload.clone();
+    let next =
+        match tokio::task::spawn_blocking(move || config_from_payload(&parse_payload, &current))
+            .await
+        {
+            Ok(Ok(next)) => next,
+            Ok(Err(err)) => return bad(&err),
+            Err(err) => return ApiError::storage(err).into_response(),
+        };
     let edited_keys = payload["emby_servers"]
         .as_array()
         .into_iter()
@@ -1175,23 +1224,6 @@ async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> 
                     .as_str()
                     .is_some_and(|key| !key.trim().is_empty())
         });
-    if !local
-        && (next.server.admin_token != current.server.admin_token
-            || next.server.admin_username != current.server.admin_username
-            || next.server.geoip_database != current.server.geoip_database
-            || next.server.host != current.server.host
-            || next.server.admin_port != current.server.admin_port
-            || next.server.trusted_proxies != current.server.trusted_proxies
-            || next.server.log_level != current.server.log_level
-            || edited_keys.clone().next().is_some()
-            || payload["media_automation"].is_object())
-    {
-        return ApiError::new(
-            StatusCode::FORBIDDEN,
-            "请使用本地管理员入口修改管理凭据、监听设置或 GeoIP 数据库路径",
-        )
-        .into_response();
-    }
     for (_, server) in edited_keys {
         if let Some(key) = server
             .management_api_key
@@ -1580,7 +1612,7 @@ async fn guangya_qr_poll(
     headers: HeaderMap,
     Query(input): Query<GuangyaQrPoll>,
 ) -> Response {
-    if let Err(error) = require_admin(&runtime, &headers) {
+    if let Err(error) = require_local_admin(&runtime, &headers) {
         return error.into_response();
     }
     if input.device_code.trim().is_empty() {

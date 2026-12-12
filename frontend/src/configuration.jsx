@@ -32,7 +32,7 @@ export function savePayload(settings, canManageCredentials) {
     tmdb_token: settings.tmdb_token?.trim() ?? '',
     provider: settings.provider || '115',
     server: {
-      admin_token: server.admin_token?.trim() ?? '',
+      admin_token: server.admin_token ?? '',
       admin_username: server.admin_username?.trim() ?? '',
       ...(canManageCredentials && {
         geoip_database: server.geoip_database?.trim() ?? '',
@@ -332,6 +332,11 @@ function LineEditor({ entry, targets, onClose, onSave }) {
 }
 
 function Settings({ settings, onEdit, canManageCredentials }) {
+  const [apiToken, setApiToken] = useState('');
+  const [tokenError, setTokenError] = useState('');
+  const [tokenSaved, setTokenSaved] = useState(false);
+  const [rotating, setRotating] = useState(false);
+  const [confirmRotate, setConfirmRotate] = useState(false);
   const server = settings.server;
   const automation = settings.media_automation ?? {};
   const setAutomation = (key, value) => onEdit((next) => {
@@ -344,6 +349,20 @@ function Settings({ settings, onEdit, canManageCredentials }) {
       onEdit((next) => { next.server[key] = value; });
     },
   });
+  async function rotateApiToken() {
+    setConfirmRotate(false);
+    setRotating(true);
+    setTokenError('');
+    try {
+      const { data } = await adminApi('/api/v1/settings/api-token', { method: 'POST' });
+      setApiToken(data.token);
+      setTokenSaved(true);
+    } catch (error) {
+      setTokenError(error.message);
+    } finally {
+      setRotating(false);
+    }
+  }
   return <div className="settings-sections">
     <section className="settings-row">
       <div className="settings-row-info">
@@ -352,7 +371,7 @@ function Settings({ settings, onEdit, canManageCredentials }) {
       </div>
       <div className="panel"><div className="panel-body form-grid">
         <Field label="本地管理员用户名"><input {...field('admin_username')} spellCheck={false} maxLength={128} /></Field>
-        <Field label="本地管理员密码与 API 令牌"><input {...field('admin_token')} type="password" autoComplete="new-password" placeholder="留空保留现有令牌" /></Field>
+        <Field label="本地管理员密码"><input {...field('admin_token')} type="password" autoComplete="new-password" placeholder="留空保留现有密码" /></Field>
         <Field label="TMDB API Key 或读取令牌" className="field--full" hint={settings.tmdb_token_set ? '已配置，留空保留现有凭据。' : '填写 API Key 或 API 读取令牌以启用求片。'}>
           <input value={settings.tmdb_token ?? ''} type="password" autoComplete="off" onChange={(event) => {
             const value = event.target.value;
@@ -361,6 +380,29 @@ function Settings({ settings, onEdit, canManageCredentials }) {
         </Field>
       </div></div>
     </section>
+
+    {canManageCredentials && <section className="settings-row">
+      <div className="settings-row-info">
+        <h2>管理 API 令牌</h2>
+        <p className="muted">脚本通过 Authorization: Bearer 使用此令牌。</p>
+      </div>
+      <div className="panel"><div className="panel-body form-stack">
+        <div className="actions">
+          <Button variant="secondary" disabled={rotating} onClick={() => setConfirmRotate(true)}>
+            {server.admin_api_token_set || tokenSaved ? '轮换令牌' : '生成令牌'}
+          </Button>
+        </div>
+        {confirmRotate && <div className="actions">
+          <span>生成后，旧 API 令牌立即失效。</span>
+          <Button variant="primary" onClick={rotateApiToken}>确认生成</Button>
+          <Button variant="ghost" onClick={() => setConfirmRotate(false)}>取消</Button>
+        </div>}
+        {tokenError && <Feedback tone="error">{tokenError}</Feedback>}
+        {apiToken && <Field label="新令牌" hint="请立即复制并保存。离开此页后将无法再次查看。">
+          <input value={apiToken} readOnly onFocus={(event) => event.currentTarget.select()} />
+        </Field>}
+      </div></div>
+    </section>}
 
     {canManageCredentials && <section className="settings-row">
       <div className="settings-row-info">

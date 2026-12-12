@@ -24,17 +24,17 @@ const groups = [
     { id: 'activity', label: '观影统计', icon: ChartNoAxesColumn },
     { id: 'requests', label: '求片管理', icon: ListVideo },
     { id: 'announcements', label: '全站公告', icon: Bell },
-    { id: 'logs', label: '实时日志', icon: Terminal },
+    { id: 'logs', label: '实时日志', icon: Terminal, localOnly: true },
   ] },
   { label: '账号与网盘', items: [
     { id: 'users', label: '用户管理', icon: Users, localOnly: true },
-    { id: 'p115', label: '网盘', icon: Cloud },
+    { id: 'p115', label: '网盘', icon: Cloud, localOnly: true },
   ] },
   { label: '配置', items: [
-    { id: 'servers', label: '服务器', icon: Server },
-    { id: 'playback-lines', label: '播放线路', icon: Link2 },
-    { id: 'cache', label: '直链缓存', icon: Link2 },
-    { id: 'settings', label: '设置', icon: Settings2 },
+    { id: 'servers', label: '服务器', icon: Server, localOnly: true },
+    { id: 'playback-lines', label: '播放线路', icon: Link2, localOnly: true },
+    { id: 'cache', label: '直链缓存', icon: Link2, localOnly: true },
+    { id: 'settings', label: '设置', icon: Settings2, localOnly: true },
   ] },
 ];
 const portalLink = { href: '/portal', label: '用户面板', icon: Film };
@@ -192,14 +192,14 @@ function AdminWorkspace({ user, theme }) {
   const [feedback, setFeedback] = useState(null);
   const health = useResource(readData, healthPath);
   const config = useResource(readData, settingsPath);
-  const cache = useResource(readData, cachePath);
+  const cache = useResource(readData, user.media ? null : cachePath);
   const settings = draft ?? config.data;
 
   useEffect(() => {
-    if (page !== 'overview' && page !== 'cache') return;
+    if (user.media || (page !== 'overview' && page !== 'cache')) return;
     const timer = setInterval(cache.refresh, 15000);
     return () => clearInterval(timer);
-  }, [page, cache.refresh]);
+  }, [page, cache.refresh, user.media]);
 
   function inform(message, tone = 'success') {
     setFeedback({ message, tone });
@@ -265,17 +265,17 @@ function AdminWorkspace({ user, theme }) {
   const uptime = health.data?.uptime_seconds;
   const uptimeText = uptime == null ? ''
     : '已运行 ' + (uptime >= 86400 ? Math.floor(uptime / 86400) + ' 天 ' + duration(uptime % 86400) : duration(uptime));
-  return <Shell label="管理控制台" groups={visibleGroups} page={page} onNavigate={navigate}
-    profile={user} theme={theme} tools={<NetworkProbe />}
+  return <Shell label="管理控制台" groups={visibleGroups.filter((group) => group.items.length)} page={page} onNavigate={navigate}
+    profile={user} theme={theme} tools={user.media ? undefined : <NetworkProbe />}
     version={health.data?.version} versionTitle={uptimeText} online={!health.error}
     link={user.media ? portalLink : undefined} onLogout={logout}>
     {!canEdit && notice}
-    {page === 'overview' && <Overview health={health} cache={cache} config={config} onRefresh={refresh} onNavigate={navigate} />}
+    {page === 'overview' && <Overview health={health} cache={cache} config={config} onRefresh={refresh} onNavigate={navigate} local={!user.media} />}
     {page === 'activity' && <WatchStatistics local={!user.media} theme={theme.theme} />}
     {page === 'requests' && <Requests />}
     {page === 'users' && !user.media && <UserManagement onServers={() => navigate('servers')} onSettings={() => navigate('settings')} />}
     {page === 'announcements' && <Announcements />}
-    <Logs active={page === 'logs'} />
+    {!user.media && <Logs active={page === 'logs'} />}
     {page === 'cache' && <Cache resource={cache} />}
     {canEdit && <Configuration page={page} settings={settings} resource={config} onEdit={edit} onNavigate={navigate}
       saving={saving || (!draft && config.loading)} canManageCredentials={!user.media}>
@@ -290,7 +290,7 @@ function AdminWorkspace({ user, theme }) {
   </Shell>;
 }
 
-function Overview({ health, cache, config, onRefresh, onNavigate }) {
+function Overview({ health, cache, config, onRefresh, onNavigate, local }) {
   const servers = health.data?.servers ?? [];
   const entries = cacheEntries(cache.data);
   const provider = config.data?.provider || '115';
@@ -318,20 +318,20 @@ function Overview({ health, cache, config, onRefresh, onNavigate }) {
     <div className="metric-row metric-row--4">
       <Metric label="服务状态" value={statusText} sub={`运行 ${uptimeText}`} icon={Activity} tone={health.error ? 'amber' : 'emerald'} />
       <Metric label="启用服务器" value={health.data ? servers.length + ' 台' : '—'} sub={`端口 ${portsText}`} icon={Server} tone="sky" />
-      <Metric label="活跃直链缓存" value={cache.data ? entries.length.toLocaleString() : '—'} sub="302 实时缓存条目" icon={Link2} tone="amber" />
+      <Metric label="活跃直链缓存" value={cache.data ? entries.length.toLocaleString() : health.data ? servers.reduce((sum, server) => sum + server.redirects, 0).toLocaleString() : '—'} sub="302 实时缓存条目" icon={Link2} tone="amber" />
       <Metric label={provider === 'guangya' ? '光鸭账号' : '115 主号'} value={driveReady == null ? '—' : driveReady ? '已连接' : '未配置'}
-        sub={driveReady ? '当前网盘已就绪' : '请前往网盘页配置'} icon={Cloud} tone="violet" />
+        sub={driveReady ? '当前网盘已就绪' : '当前网盘未配置'} icon={Cloud} tone="violet" />
     </div>
     {config.error && <Feedback>{config.error}</Feedback>}
     <nav className="quick-strip" aria-label="快捷入口">
-      {quickItems.map(({ id, label, icon: Icon }) => (
+      {quickItems.filter(({ id }) => local || id === 'requests').map(({ id, label, icon: Icon }) => (
         <button type="button" key={id} className="quick-pill" onClick={() => onNavigate(id)}>
           <Icon size={15} aria-hidden="true" /><span>{label}</span>
         </button>
       ))}
     </nav>
     <div className="split-grid">
-      <Panel title="媒体服务器" actions={<Button icon={ArrowUpRight} variant="ghost" onClick={() => onNavigate('servers')}>管理</Button>}>
+      <Panel title="媒体服务器" actions={local && <Button icon={ArrowUpRight} variant="ghost" onClick={() => onNavigate('servers')}>管理</Button>}>
         <ResourceState resource={health} loading="正在读取服务器…">{() => servers.length
           ? <ul className="summary-list">{servers.map((server) => <li key={server.proxy_port}>
             <span className="status-dot status-dot--ok" aria-hidden="true" />
@@ -339,12 +339,12 @@ function Overview({ health, cache, config, onRefresh, onNavigate }) {
             <div className="summary-meta"><Badge tone="success">运行中</Badge><small className="tabular">{server.redirects} 条直链</small></div>
           </li>)}</ul> : <Empty icon={Server}>还没有启用中的服务器。</Empty>}</ResourceState>
       </Panel>
-      <Panel title="最近的直链" actions={<Button icon={ArrowUpRight} variant="ghost" onClick={() => onNavigate('cache')}>查看</Button>}>
+      {local && <Panel title="最近的直链" actions={<Button icon={ArrowUpRight} variant="ghost" onClick={() => onNavigate('cache')}>查看</Button>}>
         <ResourceState resource={cache} loading="正在读取直链缓存…">{() => entries.length
           ? <ul className="summary-list summary-list--plain">{entries.slice(0, 6).map(([key, entry]) => <li key={key}>
             <div><strong>{shortPath(entry.original_url)}</strong><small>{entry.user_agent || '—'}{redirectHost(entry.redirect_url) && ' · ' + redirectHost(entry.redirect_url)}</small></div>
           </li>)}</ul> : <Empty icon={Gauge}>暂无缓存。</Empty>}</ResourceState>
-      </Panel>
+      </Panel>}
     </div>
   </>;
 }

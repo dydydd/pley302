@@ -196,12 +196,11 @@ impl Library {
         .map_err(|err| err.to_string())
     }
 
-    pub(crate) fn recent_submission(
+    pub(crate) fn submission(
         &self,
         origin: &str,
         target: Subscription,
-        after: i64,
-    ) -> Result<Option<i64>, String> {
+    ) -> Result<Option<(i64, i64)>, String> {
         let mut conn = self.lock()?;
         submissions::table
             .find((
@@ -210,8 +209,7 @@ impl Library {
                 target.tmdb_id,
                 target.season.unwrap_or(0),
             ))
-            .filter(submissions::submitted_at.gt(after))
-            .select(submissions::remote_id)
+            .select((submissions::remote_id, submissions::searched_at))
             .first(&mut *conn)
             .optional()
             .map_err(|err| err.to_string())
@@ -236,6 +234,33 @@ impl Library {
             ))
             .execute(&mut *conn)
             .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn mark_submission_searched(
+        &self,
+        origin: &str,
+        target: Subscription,
+        id: i64,
+        now: i64,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let row = submissions::table.find((
+            origin,
+            target.kind.as_str(),
+            target.tmdb_id,
+            target.season.unwrap_or(0),
+        ));
+        diesel::update(row.filter(submissions::remote_id.eq(id)))
+            .set(submissions::searched_at.eq(now))
+            .execute(&mut *conn)
+            .and_then(|count| {
+                if count == 1 {
+                    Ok(())
+                } else {
+                    Err(DbError::NotFound)
+                }
+            })
             .map_err(|err| err.to_string())
     }
 

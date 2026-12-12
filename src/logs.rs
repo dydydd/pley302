@@ -20,7 +20,7 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, Layer};
 
-use crate::admin::{Runtime, require_admin};
+use crate::admin::{Runtime, require_local_admin};
 use crate::portal::ApiResult;
 use crate::watch;
 
@@ -175,7 +175,7 @@ pub(crate) async fn stream(
     State(runtime): State<Arc<Runtime>>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    require_admin(&runtime, &headers)?;
+    require_local_admin(&runtime, &headers)?;
     let (replay, receiver) = {
         let replay = LOGS.replay.lock().expect("log buffer");
         (replay.entries.clone(), LOGS.live.subscribe())
@@ -193,7 +193,7 @@ pub(crate) async fn stream(
                     }
                 },
             };
-            if require_admin(&runtime, &headers).is_err() {
+            if require_local_admin(&runtime, &headers).is_err() {
                 return None;
             }
             let data = serde_json::to_string(&*entry).ok()?;

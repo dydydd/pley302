@@ -7,6 +7,7 @@
 mod account_management;
 mod account_store;
 pub mod admin;
+mod admin_credentials;
 mod automation_store;
 pub mod cache;
 pub mod config;

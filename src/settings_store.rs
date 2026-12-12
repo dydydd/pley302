@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 
 use crate::config::{Config, DEFAULT_DATABASE, env_setting};
@@ -18,14 +19,31 @@ impl Library {
             .first::<String>(&mut *conn)
             .optional()
             .map_err(|err| err.to_string())?;
-        stored
-            .map(|stored| {
-                let config: Config =
-                    serde_json::from_str(&stored).map_err(|_| "SQLite 中的设置格式无效")?;
-                config.check()?;
-                Ok(config)
-            })
-            .transpose()
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        let mut config: Config =
+            serde_json::from_str(&stored).map_err(|_| "SQLite 中的设置格式无效")?;
+        config.check()?;
+        if config.server.migrate_admin_password()? {
+            conn.batch_execute("PRAGMA secure_delete = ON;")
+                .map_err(|err| err.to_string())?;
+            let updated = diesel::update(
+                settings::table
+                    .find(SETTINGS_ID)
+                    .filter(settings::config.eq(&stored)),
+            )
+            .set((
+                settings::config.eq(encode(&config)?),
+                settings::configured.eq(config.server.has_admin()),
+            ))
+            .execute(&mut *conn)
+            .map_err(|err| err.to_string())?;
+            if updated == 0 {
+                return Err("设置已被另一个进程修改，请重试启动".into());
+            }
+        }
+        Ok(Some(config))
     }
 
     pub(crate) fn initialize_settings(&self, config: &Config) -> Result<(), String> {
@@ -123,6 +141,7 @@ pub(crate) fn open(
     let mut initial = legacy.unwrap_or_default();
     initial.server.file_id_cache_file = path.to_string_lossy().into_owned();
     initial.check()?;
+    initial.server.migrate_admin_password()?;
     db.initialize_settings(&initial)?;
     let config = db.settings()?.ok_or("无法读取初始化设置")?;
     loaded(db, config, &path)

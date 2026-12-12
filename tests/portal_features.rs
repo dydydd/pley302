@@ -9,12 +9,14 @@ use axum::routing::any;
 use diesel::connection::SimpleConnection;
 use diesel::{Connection, RunQueryDsl, SqliteConnection, sql_types::Text};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use yingdu::admin::{self, Runtime};
 use yingdu::config::{Config, MediaServer};
 use yingdu::library::Library;
 
-const ADMIN: &str = "portal-test-token";
+const PASSWORD: &str = "portal-test-password";
+const ADMIN: &str = "0011223344556677001122334455667700112233445566770011223344556677";
 
 struct TempDir(PathBuf);
 
@@ -64,7 +66,7 @@ async fn mock_media(request: Request<Body>) -> axum::response::Response {
                "ParentIndexNumber":1,"IndexNumber":2,"SeriesId":"example-series","SeriesPrimaryImageTag":"series"}}
         ])).into_response();
     }
-    if path == "/Users/Me" && token == "alice" {
+    if matches!(path, "/Users/Me" | "/Users/alice") && token == "alice" {
         return axum::Json(json!({"Id":"alice","Name":"Alice"})).into_response();
     }
     if path == "/Sessions/Playing" && token == "alice" {
@@ -106,7 +108,7 @@ async fn setup(dir: &TempDir) -> (Router, String) {
     drop(listener);
     let mut config = Config::default();
     config.server.host = "127.0.0.1".into();
-    config.server.admin_token = ADMIN.into();
+    config.server.admin_api_token_hash = format!("{:x}", Sha256::digest(ADMIN));
     config
         .server
         .trusted_proxies
@@ -121,7 +123,9 @@ async fn setup(dir: &TempDir) -> (Router, String) {
         ..MediaServer::default()
     }];
     let legacy_path = dir.0.join("config.yaml");
-    std::fs::write(&legacy_path, serde_yaml::to_string(&config).unwrap()).unwrap();
+    let mut legacy: serde_yaml::Value = serde_yaml::to_value(&config).unwrap();
+    legacy["server"]["admin_token"] = serde_yaml::Value::String(PASSWORD.into());
+    std::fs::write(&legacy_path, serde_yaml::to_string(&legacy).unwrap()).unwrap();
     let runtime = Runtime::open(Some(&database), Some(&legacy_path)).unwrap();
     assert!(runtime.setup_code().is_none());
     std::fs::remove_file(legacy_path).unwrap();
@@ -144,8 +148,8 @@ async fn request(
 ) -> (StatusCode, HeaderMap, Value) {
     let mut request = Request::builder().method(method).uri(path);
     if let Some(identity) = identity {
-        if identity == ADMIN {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {ADMIN}"));
+        if !identity.contains('=') {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {identity}"));
         } else {
             request = request.header(header::COOKIE, identity);
         }
@@ -184,6 +188,68 @@ async fn login(app: &Router, port: &str, name: &str) -> String {
         .next()
         .unwrap()
         .to_owned()
+}
+
+#[tokio::test]
+async fn media_admin_requires_an_active_upstream_identity_and_cannot_edit_global_settings() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let revoked = Arc::new(AtomicBool::new(false));
+    let state = revoked.clone();
+    let media = Router::new().fallback(any(move |request: Request<Body>| {
+        let state = state.clone();
+        async move {
+            if state.load(Ordering::Relaxed) && request.uri().path() == "/Users/alice" {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            mock_media(request).await
+        }
+    }));
+    let upstream = tokio::spawn(async move { axum::serve(listener, media).await.unwrap() });
+    let dir = TempDir::create();
+    let database = dir.0.join("medias.sqlite");
+    let config_path = dir.0.join("medias.yaml");
+    let config = Config {
+        server: yingdu::config::Server {
+            file_id_cache_file: database.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        emby_servers: vec![MediaServer {
+            host,
+            portal_admins: vec!["alice".into()],
+            ..MediaServer::default()
+        }],
+        ..Default::default()
+    };
+    std::fs::write(&config_path, serde_yaml::to_string(&config).unwrap()).unwrap();
+    let app = admin::app(Runtime::open(Some(&database), Some(&config_path)).unwrap());
+    let cookie = login(&app, "8098", "alice").await;
+    let settings = "/api/v1/settings";
+    assert_eq!(
+        request(&app, "GET", settings, Some(&cookie), Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, "POST", settings, Some(&cookie), json!({}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    revoked.store(true, Ordering::Relaxed);
+    assert_eq!(
+        request(&app, "GET", settings, Some(&cookie), Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    upstream.abort();
 }
 
 #[tokio::test]
@@ -239,6 +305,36 @@ async fn first_run_creates_one_admin_and_recovers_it_from_sqlite() {
 }
 
 #[test]
+fn existing_sqlite_settings_rewrite_the_legacy_password_without_creating_an_api_token() {
+    let dir = TempDir::create();
+    let database = dir.0.join("previous.sqlite");
+    let _ = Library::open(&database, 0).unwrap();
+    let mut conn = SqliteConnection::establish(database.to_str().unwrap()).unwrap();
+    diesel::sql_query("INSERT INTO settings (id, config, configured) VALUES (1, ?1, 1)")
+        .bind::<Text, _>(json!({"server": {"admin_token": PASSWORD}}).to_string())
+        .execute(&mut conn)
+        .unwrap();
+
+    let runtime = Runtime::open(Some(&database), Some(&dir.0.join("missing.yaml"))).unwrap();
+    let server = runtime.config().server;
+    assert!(server.admin_token.is_empty());
+    assert!(server.admin_password_hash.starts_with("$argon2id$"));
+    assert!(server.admin_api_token_hash.is_empty());
+
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        config: String,
+    }
+
+    let stored = diesel::sql_query("SELECT config FROM settings WHERE id = 1")
+        .get_result::<Row>(&mut conn)
+        .unwrap();
+    assert!(!stored.config.contains(PASSWORD));
+    assert!(!stored.config.contains("\"admin_token\""));
+}
+
+#[test]
 fn imports_legacy_settings_in_place_and_preserves_existing_data() {
     let dir = TempDir::create();
     let database = dir.0.join("old.sqlite");
@@ -257,7 +353,7 @@ fn imports_legacy_settings_in_place_and_preserves_existing_data() {
     .execute(&mut conn)
     .unwrap();
     let legacy_text = format!(
-        "server:\n  admin_token: {ADMIN}\n  file_id_cache_file: {}\nemby_servers:\n  - name: Legacy Emby\n    switch: false\n",
+        "server:\n  admin_token: {PASSWORD}\n  file_id_cache_file: {}\nemby_servers:\n  - name: Legacy Emby\n    switch: false\n",
         serde_json::to_string(&database.to_str().unwrap()).unwrap()
     );
     std::fs::write(&legacy, &legacy_text).unwrap();
@@ -265,7 +361,8 @@ fn imports_legacy_settings_in_place_and_preserves_existing_data() {
     let runtime = Runtime::open(Some(&database), Some(&legacy)).unwrap();
     let config = runtime.config();
     assert!(runtime.setup_code().is_none());
-    assert_eq!(config.server.admin_token, ADMIN);
+    assert!(config.server.admin_token.is_empty());
+    assert!(config.server.admin_password_hash.starts_with("$argon2id$"));
     assert_eq!(config.emby_servers[0].name, "Legacy Emby");
     assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_text);
     drop(runtime);
@@ -374,7 +471,7 @@ async fn local_admin_login_has_a_separate_entry_point() {
         "POST",
         "/api/portal/login",
         None,
-        json!({"server":0,"username":"admin","password":ADMIN}),
+        json!({"server":0,"username":"admin","password":PASSWORD}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -387,6 +484,35 @@ async fn local_admin_login_has_a_separate_entry_point() {
     let (_, _, profile) = request(&app, "GET", "/api/portal/me", Some(local), Value::Null).await;
     assert_eq!(profile["role"], "admin");
     assert_eq!(profile["media"], false);
+    assert_eq!(
+        request(&app, "GET", "/api/v1/settings", Some(PASSWORD), Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let rotate = "/api/v1/settings/api-token";
+    assert_eq!(
+        request(&app, "POST", rotate, Some(ADMIN), Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, headers, body) = request(&app, "POST", rotate, Some(local), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let token = body["data"]["token"].as_str().unwrap();
+    assert_eq!(
+        request(&app, "GET", "/api/v1/settings", Some(token), Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&app, "GET", "/api/v1/settings", Some(ADMIN), Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         request(&app, "GET", "/admin", Some(local), Value::Null)
             .await

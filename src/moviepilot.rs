@@ -63,6 +63,29 @@ impl<'a> MoviePilot<'a> {
             .ok_or("无法读取 MoviePilot 订阅列表")
     }
 
+    pub(crate) async fn existing(&self, target: Subscription) -> Result<Option<i64>, &'static str> {
+        let kind = match target.kind {
+            MediaKind::Movie => "电影",
+            MediaKind::Tv => "电视剧",
+        };
+        let path = {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query
+                .append_pair("media_source", "themoviedb")
+                .append_pair("mtype", kind);
+            if let Some(season) = target.season {
+                query.append_pair("season", &season.to_string());
+            }
+            format!("/subscribe/media/{}?{}", target.tmdb_id, query.finish())
+        };
+        let data = self.request(Method::GET, &path, None).await?;
+        match data.get("id") {
+            Some(Value::Null) => Ok(None),
+            Some(id) if id.as_i64().is_some_and(|id| id > 0) => Ok(id.as_i64()),
+            _ => Err("MoviePilot 未返回有效的订阅查询结果"),
+        }
+    }
+
     pub(crate) async fn submit(&self, target: Subscription) -> Result<i64, &'static str> {
         let kind = match target.kind {
             MediaKind::Movie => "电影",
