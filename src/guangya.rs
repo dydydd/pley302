@@ -258,7 +258,7 @@ impl Guangya {
             }
             TokenStore::Personal { .. } | TokenStore::Pending => auth_device_id(config),
         };
-        let timeout = Duration::from_secs_f64(config.timeout.max(1.0));
+        let timeout = request_timeout(config.timeout);
         Self {
             client: reqwest::Client::builder()
                 .timeout(timeout)
@@ -920,6 +920,7 @@ impl Guangya {
             }
             TokenStore::Pending => current,
         };
+        let previous_refresh = stored.refresh.clone();
         let mut stored = Tokens {
             access: clean_token(&stored.access),
             refresh: clean_token(&stored.refresh),
@@ -951,7 +952,7 @@ impl Guangya {
                 if !self.library.update_personal_guangya_tokens(
                     owner,
                     revision,
-                    &stored.refresh,
+                    &previous_refresh,
                     (&access, &refresh),
                 )? {
                     return Err(binding_changed());
@@ -1236,9 +1237,16 @@ fn login_tokens(value: &Value) -> Result<LoginTokens, String> {
     Ok(LoginTokens { access, refresh })
 }
 
+fn request_timeout(seconds: f64) -> Duration {
+    if seconds.is_nan() {
+        return Duration::from_secs(1);
+    }
+    Duration::from_secs_f64(seconds.clamp(1.0, 120.0))
+}
+
 fn auth_client(config: &GuangyaConfig) -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs_f64(config.timeout.max(1.0)))
+        .timeout(request_timeout(config.timeout))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("valid Guangya login client configuration")
@@ -2242,6 +2250,13 @@ mod tests {
         assert!(same_name("片 (12).mkv", "片.mkv"));
         assert!(!same_name("片.srt", "片.mkv"));
         assert!(!same_name("另一部片.mkv", "片.mkv"));
+    }
+
+    #[test]
+    fn network_timeout_stays_within_the_supported_range() {
+        assert_eq!(request_timeout(f64::NAN), Duration::from_secs(1));
+        assert_eq!(request_timeout(12.5), Duration::from_millis(12_500));
+        assert_eq!(request_timeout(f64::MAX), Duration::from_secs(120));
     }
 
     #[test]
