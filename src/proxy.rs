@@ -102,6 +102,16 @@ struct ForwardPath<'a> {
     base: &'a str,
 }
 
+struct PlaybackStreamRequest<'a> {
+    method: &'a Method,
+    item: &'a str,
+    query: &'a HashMap<String, String>,
+    headers: &'a HashMap<String, String>,
+    verified: Option<PlaybackUser>,
+    download: bool,
+    ip: Option<IpAddr>,
+}
+
 fn prefixed_path<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     let rest = path.strip_prefix(prefix)?;
     if rest.is_empty() {
@@ -271,14 +281,15 @@ impl Proxy {
                 .or_else(|| DOWNLOAD.captures(path))
                 .and_then(|capture| capture.name("item"))
             && let Some(response) = self
-                .play(
-                    &parts.method,
-                    item.as_str(),
-                    &query,
-                    &headers,
+                .play(PlaybackStreamRequest {
+                    method: &parts.method,
+                    item: item.as_str(),
+                    query: &query,
+                    headers: &headers,
                     verified,
                     download,
-                )
+                    ip,
+                })
                 .await
         {
             return response;
@@ -681,15 +692,16 @@ impl Proxy {
     }
 
     /// Serve a managed media target after verifying its user and upstream access.
-    async fn play(
-        &self,
-        method: &Method,
-        item: &str,
-        query: &HashMap<String, String>,
-        headers: &HashMap<String, String>,
-        verified: Option<PlaybackUser>,
-        download: bool,
-    ) -> Option<Response> {
+    async fn play(&self, request: PlaybackStreamRequest<'_>) -> Option<Response> {
+        let PlaybackStreamRequest {
+            method,
+            item,
+            query,
+            headers,
+            verified,
+            download,
+            ip,
+        } = request;
         let jellyfin = self.server.kind() == MediaServerKind::Jellyfin;
         let agent = headers.get("user-agent").cloned().unwrap_or_default();
         let device = device_id_from(query, headers);
@@ -723,10 +735,14 @@ impl Proxy {
         }
 
         let token_hash = Sha1::digest(&token);
-        let redirect_key = user.as_ref().ok().map(|user| {
+        let redirect_base = user.as_ref().ok().map(|user| {
             let purpose = if download { "download" } else { "stream" };
             format!("{purpose}:{item}:{wanted}:{}:{token_hash:x}", user.id)
         });
+        let ip_hash = Sha1::digest(ip.map(|ip| ip.to_string()).unwrap_or_default());
+        let redirect_key = redirect_base
+            .as_ref()
+            .map(|base| format!("{base}:{ip_hash:x}"));
         if let Some(key) = &redirect_key
             && let Some(url) = self.redirects.reuse(key, &agent, &device)
             && (!self.verify || self.reachable(&url, &agent).await)
@@ -734,6 +750,9 @@ impl Proxy {
             tracing::info!("302 from cache for {item}");
             return Some(redirect_response(&url));
         }
+        let address_changed = redirect_base
+            .as_ref()
+            .is_some_and(|base| self.redirects.has_prefix(&format!("{base}:")));
 
         // For a verified user, check item access with the same identity and token.
         let (mut authorized_query, mut authorized_headers);
@@ -866,8 +885,10 @@ impl Proxy {
             session: &session,
         };
         let resolve = |fresh| self.drive.resolve_for_user(&target, &agent, fresh, viewer);
-        let result = match resolve(false).await {
-            Ok(Some(url)) if self.verify && !self.reachable(&url, &agent).await => {
+        let result = match resolve(address_changed).await {
+            Ok(Some(url))
+                if !address_changed && self.verify && !self.reachable(&url, &agent).await =>
+            {
                 tracing::info!("the link for {item} did not answer; minting another");
                 resolve(true).await
             }

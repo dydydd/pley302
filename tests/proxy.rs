@@ -23,6 +23,7 @@ struct Stub115 {
     url: String,
     bound: Mutex<HashSet<String>>,
     asked: Mutex<Vec<String>>,
+    fresh: Mutex<Vec<bool>>,
 }
 
 #[async_trait]
@@ -31,7 +32,7 @@ impl Resolver for Stub115 {
         &self,
         target: &Target,
         _agent: &str,
-        _fresh: bool,
+        fresh: bool,
         viewer: Viewer<'_>,
     ) -> Result<Option<String>, String> {
         let user_id = viewer.id;
@@ -42,6 +43,7 @@ impl Resolver for Stub115 {
             .lock()
             .unwrap()
             .push(format!("{user_id}:{}", target.value));
+        self.fresh.lock().unwrap().push(fresh);
         Ok(Some(format!("{}/{}", self.url, user_id)))
     }
 
@@ -266,6 +268,59 @@ async fn reconnect_reuses_the_authorized_redirect_without_reasking_playback_info
     assert_eq!(headers["location"], "https://edge.example/uid-alice");
     assert_eq!(playback_info_calls.load(Ordering::Relaxed), 1);
     assert_eq!(*stub.asked.lock().unwrap(), ["uid-alice:/film.mkv"]);
+}
+
+#[tokio::test]
+async fn a_changed_client_network_mints_a_new_link_instead_of_reusing_the_bound_url() {
+    use std::net::SocketAddr;
+
+    let host = serve(
+        Router::new().fallback(any(|request: Request<Body>| async move {
+            match request.uri().path() {
+                "/Users/Me" => axum::Json(serde_json::json!({
+                    "Id": "uid-alice",
+                    "Name": "alice",
+                }))
+                .into_response(),
+                "/Items/42/PlaybackInfo" => axum::Json(serde_json::json!({
+                    "MediaSources": [{
+                        "Id": "src-1",
+                        "Path": "/mnt/cloud/115/film.mkv",
+                    }]
+                }))
+                .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        })),
+    )
+    .await;
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://edge.example");
+    let stream = "/Videos/42/stream?MediaSourceId=src-1&DeviceId=device-1&api_key=alice-session";
+
+    let first = Request::get(stream)
+        .header("user-agent", "SenPlayer/6.3.1")
+        .extension(ConnectInfo(
+            "198.51.100.10:31000".parse::<SocketAddr>().unwrap(),
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), first)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+
+    let second = Request::get(stream)
+        .header("user-agent", "SenPlayer/6.3.1")
+        .extension(ConnectInfo(
+            "203.0.113.20:32000".parse::<SocketAddr>().unwrap(),
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy), second)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(*stub.fresh.lock().unwrap(), [false, true]);
 }
 
 #[tokio::test]
@@ -528,6 +583,7 @@ fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>
         url: url.to_string(),
         bound: Mutex::new(["uid-alice", "uid-bob"].map(str::to_owned).into()),
         asked: Mutex::new(Vec::new()),
+        fresh: Mutex::new(Vec::new()),
     });
     let proxy = Arc::new(Proxy {
         mapping: Mapping::new(&server),
