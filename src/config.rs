@@ -101,7 +101,7 @@ impl Server {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct P115 {
     pub cookie: String,
@@ -120,7 +120,7 @@ impl Default for P115 {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Guangya {
     /// A refresh token is enough: a fresh access token is minted on demand.
@@ -220,7 +220,7 @@ impl MediaServerKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaServer {
     pub name: String,
@@ -268,7 +268,7 @@ impl Default for MediaServer {
 }
 
 /// An address published by an administrator for clients of one media server.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackLine {
     pub name: String,
     pub address: String,
@@ -469,6 +469,12 @@ impl Config {
                     return Err(format!("{}: 面板管理员用户名无效或重复", item.name));
                 }
             }
+        }
+        if self
+            .enabled()
+            .any(|item| item.proxy_port == self.server.admin_port)
+        {
+            return Err("媒体代理端口不能与管理端口相同".into());
         }
         let mut ports = HashSet::new();
         if self.enabled().any(|item| !ports.insert(item.proxy_port)) {

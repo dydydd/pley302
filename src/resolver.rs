@@ -7,8 +7,7 @@ use crate::mapping::Target;
 
 /// The signed-in media user a playback link is minted for.
 ///
-/// `name` is the normalised account name. Personal drive bindings follow that
-/// name, so replacing the media server keeps the same user on the same account.
+/// The verified user ID is scoped by the upstream. `name` is optional account metadata.
 #[derive(Clone, Copy)]
 pub struct Viewer<'a> {
     pub id: &'a str,
@@ -32,6 +31,9 @@ pub trait Resolver: Send + Sync {
         fresh: bool,
         viewer: Viewer<'_>,
     ) -> Result<Option<String>, String>;
+
+    /// Drop the current cache entries for this signed URL.
+    fn clear_url(&self, _url: &str) {}
 
     /// Drop the links minted so far; the source index stays.
     fn clear(&self);
