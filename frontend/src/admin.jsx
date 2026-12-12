@@ -336,7 +336,7 @@ function Overview({ health, cache, config, onRefresh, onNavigate, local }) {
           ? <ul className="summary-list">{servers.map((server) => <li key={server.proxy_port}>
             <span className="status-dot status-dot--ok" aria-hidden="true" />
             <div><strong>{server.name}</strong><small>{server.host} · :{server.proxy_port}</small></div>
-            <div className="summary-meta"><Badge tone="success">运行中</Badge><small className="tabular">{server.redirects} 条直链</small></div>
+            <div className="summary-meta"><Badge tone={server.listening === false ? 'warning' : 'success'}>{server.listening === false ? '未监听' : '运行中'}</Badge><small className="tabular">{server.redirects} 条直链</small></div>
           </li>)}</ul> : <Empty icon={Server}>还没有启用中的服务器。</Empty>}</ResourceState>
       </Panel>
       {local && <Panel title="最近的直链" actions={<Button icon={ArrowUpRight} variant="ghost" onClick={() => onNavigate('cache')}>查看</Button>}>

@@ -20,6 +20,7 @@ use crate::admin::{Runtime, require_local_admin};
 use crate::automation_store::{JobState, QueuedRequest, RequestTarget};
 use crate::config::{Config, MediaServer};
 use crate::library::Library;
+use crate::metrics;
 use crate::moviepilot::{ActiveDownload, MoviePilot, Subscription};
 use crate::portal::{ApiError, ApiResult, require_session};
 use crate::series_feed::{LibraryFeed, SeasonScope, SeriesPlan, today};
@@ -298,7 +299,9 @@ async fn process_request(
     if !db.still_approved(job)? {
         return Ok((JobState::Waiting, String::new()));
     }
+    let started = std::time::Instant::now();
     let result = dispatch(db, pilot, subscription).await;
+    metrics::MOVIEPILOT_DISPATCH.record(started.elapsed(), result.is_err());
     Ok(match result {
         Ok(()) => (
             JobState::Submitted,

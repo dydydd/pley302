@@ -27,6 +27,7 @@ use crate::config::{
 };
 use crate::library::Library;
 use crate::mapping::{self, Kind, Mapping, StrmIndex, Target};
+use crate::metrics;
 use crate::playback;
 use crate::resolver::{Resolver, Viewer};
 use crate::upstream::{
@@ -639,12 +640,14 @@ impl Proxy {
         let mapping = self.mapping.clone();
         let item = item.to_owned();
         let base = base.to_owned();
+        let started = std::time::Instant::now();
         let result = tokio::task::spawn_blocking(move || {
             upstream::rewrite_playback_info(&answer, &item, &base, &token, &device, |source| {
                 Self::playback_target(&index, &mapping, source, false).is_some()
             })
         })
         .await;
+        metrics::PLAYBACK_DECISION.record(started.elapsed(), result.is_err());
         match result {
             Ok(rewritten) => {
                 self.playback.put(&key, rewritten.clone());
@@ -777,11 +780,13 @@ impl Proxy {
         };
         let index = self.index.clone();
         let mapping = self.mapping.clone();
-        let target = match tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let target = tokio::task::spawn_blocking(move || {
             Self::playback_target(&index, &mapping, &source, download)
         })
-        .await
-        {
+        .await;
+        metrics::PLAYBACK_DECISION.record(started.elapsed(), target.is_err());
+        let target = match target {
             Ok(target) => target?,
             Err(_) => return Some(error(StatusCode::SERVICE_UNAVAILABLE, "暂时无法解析媒体源")),
         };

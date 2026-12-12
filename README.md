@@ -84,7 +84,7 @@ Compose 启动、同机访问上游、端口映射和升级步骤见 [Docker 部
 
 播放时，主号先按路径定位源文件并读取文件大小、MD5 与 GCID；服务调用光鸭资源中心把文件秒传到该用户选择的目录，
 并在文件名中附加时间戳，然后用用户自己的 access_token 生成 302 直链。同一登录令牌复用同一份副本，
-新设备才会新增副本；换服务器后只要媒体用户名不变，仍命中同一绑定。
+新设备才会新增副本。绑定按配置的媒体上游地址和经该上游验证的用户 ID 隔离。更换上游地址后需重新确认账号并绑定。
 未绑定光鸭的用户请求播放会收到 403，不会借用主号；绑定后流量和直链都走用户自己的账号。
 解除绑定会同时删除该用户的转存映射。
 
@@ -103,6 +103,8 @@ systemd 单元见 [`deploy/yingdu.service`](deploy/yingdu.service)。
 ## 从 pley302 升级
 
 - 升级前备份旧 YAML 和数据库。首次升级会将旧设置导入原 SQLite，可继续使用原管理员账号。未设置本地管理员的旧部署可在 `/setup` 创建。
+- 旧管理员密码仍可用于网页登录。旧的 Bearer 密码和查询参数令牌已停用。脚本需要在本地管理员的「设置 → 管理 API 令牌」生成新令牌。
+- 光鸭升级使用旧记录中保存的上游地址和用户 ID 迁移。迁移 17 已覆盖的绑定需通过升级前备份恢复或重新绑定。同一上游和用户 ID 存在多条旧记录时需要重新绑定。使用自定义光鸭地址或客户端 ID 的旧部署也需要重新绑定。
 - 默认从工作目录的 `config.yaml` 导入。旧配置位于其他位置时，可在首次升级时传入旧路径参数，或使用 `YINGDU_CONFIG`（兼容 `PLEY302_CONFIG`）。旧 YAML 的 `emby_servers` 和 `media_servers` 均可导入。
 - 缺少 `kind` 的旧线路默认按 Emby 处理。旧配置中名为 `pley` 或明确标记为 `kind: pley` 的线路保留在后台并停用。若给 Pley 线路起过其他名字，请在后台改用 Emby 或 Jellyfin 的上游地址。映渡会拒绝旧 Pley 登录令牌。
 - 确认后台设置和用户数据都已迁移后，可移走旧 YAML 并移除旧的配置路径参数。若原数据库位于非默认路径，先将 `YINGDU_DATABASE` 指向原 SQLite。Docker 部署沿用原 `/data` 挂载。
@@ -188,8 +190,9 @@ pnpm --dir frontend run build
 
 ## 管理面板
 
-管理后台支持服务器、播放线路、115 / 光鸭网盘、媒体账号和缓存等配置。点击「保存并应用」会写回 YAML，
-并重新加载媒体代理监听。后台监听地址、管理端口和终端日志级别的变更在服务重启后生效。
+管理后台支持服务器、播放线路、115 / 光鸭网盘、媒体账号和缓存等配置。「保存并应用」写入 SQLite。
+新媒体端口在保存前预绑定，现有监听可继续处理连接。监听地址、管理端口和终端日志级别的变更在服务重启后生效。
+站点设置、主号凭据、直链缓存和日志只向本地管理员开放，媒体管理员保留求片、公告和观影统计功能。
 
 ```text
 GET  /                                     媒体用户登录
@@ -197,17 +200,18 @@ GET  /admin/login                          本地管理员登录
 GET  /admin                                管理控制台
 GET  /api/v1/health                        未登录时只返回基本运行状态
 GET  /api/v1/settings                      除密钥之外的全部配置
-POST /api/v1/settings                      写文件并生效
+POST /api/v1/settings                      写入 SQLite 并应用
+POST /api/v1/settings/api-token            从本地管理员网页会话生成或轮换令牌
 POST /api/v1/p115/test                     {"cookie": "…"} 或测试已保存的
 POST /api/v1/guangya/test                  {"refresh_token": "…"} 或测试已保存的
-GET  /api/v1/reverse/cache/url_cache        Authorization: Bearer <admin_token>
+GET  /api/v1/reverse/cache/url_cache        Authorization: Bearer <api_token>
 POST /api/v1/reverse/cache/clear_url_cache  {"key": "…"}
 POST /api/v1/reverse/cache/clear_all_url_cache
 POST /api/v1/reverse/cache/clear_index       忘掉索引，下次重新列目录
 ```
 
 115 Cookie 和光鸭令牌在接口中只以 `*_set` 与脱敏提示展示。填入新值并保存即可更新。
-脚本调用管理 API 时可使用 `Authorization: Bearer <admin_token>`。
+脚本调用管理 API 时使用 `Authorization: Bearer <api_token>`。新令牌只在生成时显示一次，轮换后旧令牌立即失效。
 
 ## 115 直链怎么来的
 
