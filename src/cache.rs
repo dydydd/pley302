@@ -96,6 +96,15 @@ impl Redirects {
             .map(|entry| entry.url.clone())
     }
 
+    pub fn has_prefix(&self, prefix: &str) -> bool {
+        let Ok(map) = self.map.lock() else {
+            return false;
+        };
+        map.iter().any(|((original, _, _), entry)| {
+            original.starts_with(prefix) && entry.created.elapsed() <= self.ttl
+        })
+    }
+
     pub fn snapshot(&self) -> Vec<RedirectEntry> {
         let Ok(map) = self.map.lock() else {
             return Vec::new();
@@ -185,6 +194,14 @@ mod tests {
         assert_eq!(cache.get("/v", "UA", "d2"), None);
         assert_eq!(cache.get("/v", "other", "d1"), None);
         assert_eq!(cache.get("/v", "UA", "d1").as_deref(), Some("u1"));
+    }
+
+    #[test]
+    fn a_session_prefix_can_detect_a_changed_network_entry() {
+        let cache = Redirects::new(60, 2, 64);
+        cache.put("session:198.51.100.10", "UA", "device", "https://cdn/first");
+        assert!(cache.has_prefix("session:"));
+        assert!(!cache.has_prefix("other:"));
     }
 
     #[test]

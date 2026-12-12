@@ -6,12 +6,15 @@
 //! everything else passed through while the body streams.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use regex::Regex;
@@ -76,6 +79,10 @@ pub fn app(proxy: Arc<Proxy>) -> Router {
 
 async fn dispatch(State(proxy): State<Arc<Proxy>>, request: axum::extract::Request) -> Response {
     let (parts, body) = request.into_parts();
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
     let path = parts.uri.path().to_string();
     let query: HashMap<String, String> = parts
         .uri
@@ -162,7 +169,7 @@ async fn dispatch(State(proxy): State<Arc<Proxy>>, request: axum::extract::Reque
             .or_else(|| DOWNLOAD.captures(&path))
             .and_then(|c| c.name("item").map(|m| m.as_str().to_string()))
             .unwrap_or_default();
-        return play(&proxy, &item, &query, &headers).await;
+        return play(&proxy, &item, &query, &headers, peer.map(|peer| peer.ip())).await;
     }
     let force_buffer = proxy.rewrite_cors_js && BASEHTML.is_match(&path);
     passthrough(
@@ -309,17 +316,20 @@ async fn play(
     item: &str,
     query: &HashMap<String, String>,
     headers: &HashMap<String, String>,
+    ip: Option<IpAddr>,
 ) -> Response {
     let agent = headers.get("user-agent").cloned().unwrap_or_default();
     let device = device_id_from(query, headers);
     let wanted = query.get("MediaSourceId").cloned().unwrap_or_default();
 
-    let cache_key = format!("{item}:{wanted}:{agent}:{device}");
+    let cache_base = format!("{item}:{wanted}:{agent}:{device}");
+    let cache_key = format!("{cache_base}:{}", network_key(ip));
     if let Some(url) = proxy.redirects.reuse(&cache_key, &agent, &device) {
         crate::metrics::add(&crate::metrics::URL_HITS);
         tracing::info!("302 from cache for {item}");
         return redirect_response(&url);
     }
+    let address_changed = proxy.redirects.has_prefix(&format!("{cache_base}:"));
 
     let answer = match emby::playback_info(
         &proxy.upstream_http,
@@ -355,14 +365,14 @@ async fn play(
         return error(StatusCode::NOT_FOUND, "this path is left to the server");
     }
     let target = proxy.resolve(&path);
-    let mut url = match proxy.v115.resolve(&target, &agent, false).await {
+    let mut url = match proxy.v115.resolve(&target, &agent, address_changed).await {
         Ok(url) => url,
         Err(message) => {
             tracing::warn!("play {item} failed: {message}");
             return error(StatusCode::BAD_GATEWAY, &message);
         }
     };
-    if proxy.verify && !reachable(&proxy.http, &url, &agent).await {
+    if !address_changed && proxy.verify && !reachable(&proxy.http, &url, &agent).await {
         tracing::info!("the link for {item} did not answer; minting another");
         url = match proxy.v115.resolve(&target, &agent, true).await {
             Ok(url) => url,
@@ -378,6 +388,12 @@ async fn play(
     );
     proxy.redirects.put(&cache_key, &agent, &device, &url);
     redirect_response(&url)
+}
+
+fn network_key(ip: Option<IpAddr>) -> String {
+    let mut hasher = DefaultHasher::new();
+    ip.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
 }
 
 /// A HEAD to the edge: a link 115 already dropped should not be handed on.

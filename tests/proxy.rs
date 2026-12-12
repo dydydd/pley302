@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::any;
@@ -21,12 +22,14 @@ use tower::ServiceExt;
 struct Stub115 {
     url: String,
     asked: Mutex<Vec<String>>,
+    fresh: Mutex<Vec<bool>>,
 }
 
 #[async_trait]
 impl Resolver for Stub115 {
-    async fn resolve(&self, target: &Target, _agent: &str, _fresh: bool) -> Result<String, String> {
+    async fn resolve(&self, target: &Target, _agent: &str, fresh: bool) -> Result<String, String> {
         self.asked.lock().unwrap().push(target.value.clone());
+        self.fresh.lock().unwrap().push(fresh);
         Ok(self.url.clone())
     }
 
@@ -95,6 +98,7 @@ fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>
     let stub = Arc::new(Stub115 {
         url: url.to_string(),
         asked: Mutex::new(Vec::new()),
+        fresh: Mutex::new(Vec::new()),
     });
     let proxy = Arc::new(Proxy {
         mapping: Mapping::new(&server),
@@ -173,6 +177,25 @@ async fn the_second_play_reuses_the_minted_link() {
     .await;
     let _ = call(proxy, "GET", "/videos/42/stream?MediaSourceId=src-1").await;
     assert_eq!(stub.asked.lock().unwrap().len(), 1, "one mint, two answers");
+}
+
+#[tokio::test]
+async fn a_changed_client_network_mints_a_new_link_instead_of_reusing_the_bound_url() {
+    let host = upstream().await;
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://cdn.example/x.mkv");
+    let uri = "/videos/42/stream?MediaSourceId=src-1&DeviceId=device-1";
+    for peer in ["198.51.100.10:31000", "203.0.113.20:32000"] {
+        let request = Request::get(uri)
+            .header("user-agent", "SenPlayer/6.3.1")
+            .extension(ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()))
+            .body(Body::empty())
+            .unwrap();
+        let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+    }
+    assert_eq!(*stub.fresh.lock().unwrap(), [false, true]);
 }
 
 #[tokio::test]
