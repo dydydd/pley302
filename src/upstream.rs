@@ -324,19 +324,23 @@ pub fn pick_source(info: &Value, wanted: &str) -> Option<Value> {
     None
 }
 
-/// Rewrite every MediaSource so the player asks this service for the bytes.
+/// Rewrite only media sources whose delivery the gateway can take over.
 pub fn rewrite_playback_info(
     info: &Value,
     item_id: &str,
     base_url: &str,
     api_key: &str,
     device_id: &str,
+    can_take_over: impl Fn(&Value) -> bool,
 ) -> Value {
     let mut out = info.clone();
     let Some(sources) = out.get_mut("MediaSources").and_then(Value::as_array_mut) else {
         return out;
     };
     for source in sources.iter_mut() {
+        if !can_take_over(source) {
+            continue;
+        }
         let Some(map) = source.as_object_mut() else {
             continue;
         };
@@ -541,7 +545,7 @@ mod tests {
 
     #[test]
     fn playback_info_points_back_here() {
-        let out = rewrite_playback_info(&info(), "42", "http://proxy", "k", "d");
+        let out = rewrite_playback_info(&info(), "42", "http://proxy", "k", "d", |_| true);
         let source = &out["MediaSources"][0];
         assert_eq!(source["Protocol"], "Http");
         assert_eq!(source["IsRemote"], true);
@@ -557,7 +561,7 @@ mod tests {
     #[test]
     fn the_original_answer_is_untouched() {
         let original = info();
-        let _ = rewrite_playback_info(&original, "42", "http://proxy", "", "");
+        let _ = rewrite_playback_info(&original, "42", "http://proxy", "", "", |_| true);
         assert_eq!(original["MediaSources"][0]["Path"], "/mnt/115/Media/x.mkv");
     }
 

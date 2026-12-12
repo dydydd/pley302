@@ -253,7 +253,7 @@ impl Runtime {
         Proxy {
             server: server.clone(),
             mapping: Mapping::new(server),
-            index: Mutex::new(index),
+            index: Arc::new(Mutex::new(index)),
             redirects: Redirects::new(
                 shared.redirect_cache_ttl,
                 shared.url_share_limit,
