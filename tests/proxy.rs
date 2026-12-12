@@ -339,7 +339,8 @@ async fn jellyfin_preserves_native_playback_and_only_redirects_authorized_mapped
             }
             ("GET", "/jellyfin/Items/42" | "/jellyfin/Items/43") => {
                 assert!(request.uri().query().unwrap().contains("userId=uid-alice"));
-                StatusCode::OK.into_response()
+                let item = request.uri().path().rsplit('/').next().unwrap();
+                axum::Json(serde_json::json!({"Id": item, "Name": "Media item"})).into_response()
             }
             ("GET", "/jellyfin/Items/44") => StatusCode::NOT_FOUND.into_response(),
             ("POST", "/jellyfin/Items/42/PlaybackInfo") => {
