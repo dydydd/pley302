@@ -18,7 +18,7 @@ use crate::mapping::{Kind, Target};
 use crate::metrics;
 use crate::portal_store::Personal115;
 use crate::rapid115::Rapid115;
-use crate::resolver::Resolver;
+use crate::resolver::{Resolver, Viewer};
 
 /// Indexes the source account and resolves playback against personal bindings.
 pub struct V115 {
@@ -235,10 +235,10 @@ impl Resolver for V115 {
         &self,
         target: &Target,
         user_agent: &str,
-        fresh: bool,
-        user_id: &str,
+        _fresh: bool,
+        viewer: Viewer<'_>,
     ) -> Result<Option<String>, String> {
-        let Some((destination, account)) = self.personal_resolver(user_id)? else {
+        let Some((destination, account)) = self.personal_resolver(viewer.id)? else {
             return Ok(None);
         };
         let ua = if user_agent.is_empty() {
@@ -247,10 +247,6 @@ impl Resolver for V115 {
             user_agent
         };
         let key = &target.value;
-        if !fresh && let Some(url) = self.urls.reuse(key, ua, &account) {
-            metrics::add(&metrics::URL_HITS);
-            return Ok(Some(url));
-        }
         let file = match target.kind {
             Kind::Path => self.lookup(key).await?,
             Kind::Pickcode => FileId {
@@ -260,7 +256,7 @@ impl Resolver for V115 {
             _ => return Err("此路径不使用 115".into()),
         };
         let url = destination
-            .link(&self.client, &self.library, &file, ua)
+            .link(&self.client, &self.library, &file, ua, viewer.session)
             .await?;
         self.urls.put(key, ua, &account, &url);
         Ok(Some(url))
@@ -289,7 +285,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cached_link_stops_working_after_the_owner_unbinds() {
+    async fn an_unbound_user_never_borrows_the_source_account() {
         let library = library();
         let client = V115::new("UID=1_A1_test", "ua", library.clone(), 60, 2, 0)
             .with_personal_accounts("emby");
@@ -301,26 +297,23 @@ mod tests {
         library
             .save_personal_account("emby", "alice", &binding, None)
             .unwrap();
-        let (_, key) = client.personal_resolver("alice").unwrap().unwrap();
         let target = Target {
             kind: Kind::Pickcode,
             value: "test".into(),
             source: "/x".into(),
         };
-        client
-            .urls
-            .put(&target.value, "ua", &key, "https://example.test/alice");
         assert_eq!(
             client
-                .resolve_for_user(&target, "ua", false, "alice")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("https://example.test/alice")
-        );
-        assert_eq!(
-            client
-                .resolve_for_user(&target, "ua", false, "bob")
+                .resolve_for_user(
+                    &target,
+                    "ua",
+                    false,
+                    Viewer {
+                        id: "bob",
+                        name: Some("bob"),
+                        session: "device-1",
+                    },
+                )
                 .await
                 .unwrap(),
             None
@@ -328,7 +321,16 @@ mod tests {
         library.remove_personal_account("emby", "alice").unwrap();
         assert_eq!(
             client
-                .resolve_for_user(&target, "ua", false, "alice")
+                .resolve_for_user(
+                    &target,
+                    "ua",
+                    false,
+                    Viewer {
+                        id: "alice",
+                        name: Some("alice"),
+                        session: "device-1",
+                    },
+                )
                 .await
                 .unwrap(),
             None

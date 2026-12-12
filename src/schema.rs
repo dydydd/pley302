@@ -296,3 +296,35 @@ diesel::table! {
         updated_at -> BigInt,
     }
 }
+
+diesel::table! {
+    guangya_accounts (username) {
+        username -> Text,
+        server -> Text,
+        user_id -> Text,
+        access_token -> Text,
+        refresh_token -> Text,
+        folder_id -> Text,
+        folder_name -> Text,
+        updated_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    guangya_copies (username, source_id) {
+        username -> Text,
+        server -> Text,
+        user_id -> Text,
+        source_id -> Text,
+        target_id -> Text,
+        updated_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    settings (id) {
+        id -> Integer,
+        config -> Text,
+        configured -> Bool,
+    }
+}

@@ -1,15 +1,19 @@
-//! List what 115 holds at a path: `cargo run --example ls115 -- config.yaml "/媒体库/电影"`
+//! List what 115 holds at a path: `cargo run --example ls115 -- library.sqlite3 "/媒体库/电影"`
 
 use driver115::{Client, driver};
-use yingdu::config::Config;
+use yingdu::library::Library;
 
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args().skip(1);
-    let config_path = args.next().unwrap_or_else(|| "config.yaml".into());
+    let database = args.next().unwrap_or_else(|| "library.sqlite3".into());
     let path = args.next().unwrap_or_else(|| "/".into());
-    let config = match Config::load(config_path.as_ref()) {
-        Ok(config) => config,
+    let config = match Library::open(database.as_ref(), 0).and_then(|library| library.settings()) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            eprintln!("请先启动映渡并完成设置");
+            std::process::exit(1);
+        }
         Err(err) => {
             eprintln!("{err}");
             std::process::exit(1);

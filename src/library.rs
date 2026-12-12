@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use diesel::connection::SimpleConnection;
@@ -72,7 +73,7 @@ pub struct Library {
     pub(crate) live_playback: LivePlayback,
     geoip: RwLock<Option<Arc<GeoIp>>>,
     path: Option<PathBuf>,
-    ttl: u64,
+    ttl: AtomicU64,
 }
 
 fn now_epoch() -> u64 {
@@ -107,7 +108,7 @@ impl Library {
             live_playback: LivePlayback::default(),
             geoip: RwLock::default(),
             path: Some(path.to_path_buf()),
-            ttl: ttl.max(60),
+            ttl: AtomicU64::new(ttl.max(60)),
         };
         library.prepare()?;
         library.import_legacy_json()?;
@@ -122,7 +123,7 @@ impl Library {
             live_playback: LivePlayback::default(),
             geoip: RwLock::default(),
             path: None,
-            ttl: ttl.max(60),
+            ttl: AtomicU64::new(ttl.max(60)),
         };
         library.prepare()?;
         Ok(library)
@@ -152,41 +153,34 @@ impl Library {
     /// The tree is keyed by provider so switching drives cannot hand a 115
     /// file id to Guangya (or the other way around).
     pub fn ensure_provider(&self, provider: &str) -> Result<bool, String> {
-        let mut conn = self.lock()?;
+        self.lock()?
+            .immediate_transaction(|conn| Self::set_provider(conn, provider))
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn set_provider(conn: &mut SqliteConnection, provider: &str) -> QueryResult<bool> {
         let current = index_meta::table
             .find("provider")
             .select(index_meta::value)
-            .first::<String>(&mut *conn)
-            .optional()
-            .map_err(|err| err.to_string())?;
+            .first::<String>(conn)
+            .optional()?;
         if current.as_deref() == Some(provider) {
             return Ok(false);
         }
-        if current.is_none() && provider == "115" {
-            diesel::replace_into(index_meta::table)
-                .values((
-                    index_meta::key.eq("provider"),
-                    index_meta::value.eq(provider),
-                ))
-                .execute(&mut *conn)
-                .map_err(|err| err.to_string())?;
-            return Ok(false);
-        }
-        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+        let clear = !(current.is_none() && provider == "115");
+        if clear {
             diesel::delete(nodes::table.filter(nodes::row.ne(ROOT))).execute(conn)?;
             diesel::delete(flat::table).execute(conn)?;
             diesel::delete(listings::table).execute(conn)?;
             diesel::delete(absent::table).execute(conn)?;
-            diesel::replace_into(index_meta::table)
-                .values((
-                    index_meta::key.eq("provider"),
-                    index_meta::value.eq(provider),
-                ))
-                .execute(conn)?;
-            Ok(())
-        })
-        .map_err(|err| err.to_string())?;
-        Ok(true)
+        }
+        diesel::replace_into(index_meta::table)
+            .values((
+                index_meta::key.eq("provider"),
+                index_meta::value.eq(provider),
+            ))
+            .execute(conn)?;
+        Ok(clear)
     }
 
     fn import_legacy_json(&self) -> Result<(), String> {
@@ -219,7 +213,11 @@ impl Library {
     }
 
     pub fn ttl(&self) -> u64 {
-        self.ttl
+        self.ttl.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_ttl(&self, ttl: u64) {
+        self.ttl.store(ttl.max(60), Ordering::Relaxed);
     }
 
     pub fn listed(&self, row: i64) -> bool {
@@ -417,7 +415,7 @@ impl Library {
             .select((flat::cid, flat::pickcode, flat::saved_at))
             .first::<(Option<String>, Option<String>, i64)>(&mut *conn)
             .ok()?;
-        if now_epoch().saturating_sub(saved_at.max(0) as u64) >= self.ttl {
+        if now_epoch().saturating_sub(saved_at.max(0) as u64) >= self.ttl() {
             return None;
         }
         Some((cid?, pickcode?))

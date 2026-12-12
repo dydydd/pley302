@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::geoip::GeoIp;
 use crate::library::Library;
 use crate::playback::LiveDetails;
-use crate::schema::{personal_115, viewing_regions, viewings};
+use crate::schema::{guangya_accounts, guangya_copies, personal_115, viewing_regions, viewings};
 use crate::watch::{self, WatchStore};
 
 #[derive(Clone, PartialEq, Eq, Queryable, Selectable)]
@@ -16,6 +16,17 @@ pub(crate) struct Personal115 {
     pub cookie: String,
     pub cid: String,
     pub folder: String,
+}
+
+/// A portal user's own Guangya account and the folder their transfers land in.
+#[derive(Clone, PartialEq, Eq, Queryable, Selectable)]
+#[diesel(table_name = guangya_accounts)]
+pub(crate) struct PersonalGuangya {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub folder_id: String,
+    pub folder_name: String,
+    pub updated_at: i64,
 }
 
 #[derive(Serialize, Queryable, Selectable, Insertable, AsChangeset)]
@@ -108,6 +119,180 @@ impl Library {
     pub(crate) fn remove_personal_account(&self, server: &str, user: &str) -> Result<(), String> {
         let mut conn = self.lock()?;
         diesel::delete(personal_115::table.find((server, user)))
+            .execute(&mut *conn)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn personal_guangya(
+        &self,
+        username: &str,
+    ) -> Result<Option<PersonalGuangya>, String> {
+        let mut conn = self.lock()?;
+        guangya_accounts::table
+            .find(username)
+            .select((
+                guangya_accounts::access_token,
+                guangya_accounts::refresh_token,
+                guangya_accounts::folder_id,
+                guangya_accounts::folder_name,
+                guangya_accounts::updated_at,
+            ))
+            .first::<PersonalGuangya>(&mut *conn)
+            .optional()
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn personal_guangya_accounts(
+        &self,
+    ) -> Result<Vec<(String, PersonalGuangya)>, String> {
+        let mut conn = self.lock()?;
+        let rows = guangya_accounts::table
+            .select((
+                guangya_accounts::username,
+                guangya_accounts::access_token,
+                guangya_accounts::refresh_token,
+                guangya_accounts::folder_id,
+                guangya_accounts::folder_name,
+                guangya_accounts::updated_at,
+            ))
+            .load::<(String, String, String, String, String, i64)>(&mut *conn)
+            .map_err(|err| err.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(username, access_token, refresh_token, folder_id, folder_name, updated_at)| {
+                    (
+                        username,
+                        PersonalGuangya {
+                            access_token,
+                            refresh_token,
+                            folder_id,
+                            folder_name,
+                            updated_at,
+                        },
+                    )
+                },
+            )
+            .collect())
+    }
+
+    pub(crate) fn personal_guangya_binding_count(&self) -> Result<i64, String> {
+        let mut conn = self.lock()?;
+        guangya_accounts::table
+            .count()
+            .get_result(&mut *conn)
+            .map_err(|err| err.to_string())
+    }
+
+    /// The name, media user id and transfer folder of each bound Guangya account.
+    pub(crate) fn personal_guangya_bindings(
+        &self,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        let mut conn = self.lock()?;
+        guangya_accounts::table
+            .select((
+                guangya_accounts::username,
+                guangya_accounts::user_id,
+                guangya_accounts::folder_name,
+            ))
+            .order(guangya_accounts::username.asc())
+            .load(&mut *conn)
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn save_personal_guangya(
+        &self,
+        username: &str,
+        server: &str,
+        user: &str,
+        account: &PersonalGuangya,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        diesel::replace_into(guangya_accounts::table)
+            .values((
+                guangya_accounts::username.eq(username),
+                guangya_accounts::server.eq(server),
+                guangya_accounts::user_id.eq(user),
+                guangya_accounts::access_token.eq(&account.access_token),
+                guangya_accounts::refresh_token.eq(&account.refresh_token),
+                guangya_accounts::folder_id.eq(&account.folder_id),
+                guangya_accounts::folder_name.eq(&account.folder_name),
+                guangya_accounts::updated_at.eq(account.updated_at),
+            ))
+            .execute(&mut *conn)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn update_personal_guangya_tokens(
+        &self,
+        username: &str,
+        access: &str,
+        refresh: &str,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        diesel::update(guangya_accounts::table.find(username))
+            .set((
+                guangya_accounts::access_token.eq(access),
+                guangya_accounts::refresh_token.eq(refresh),
+            ))
+            .execute(&mut *conn)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn remove_personal_guangya(&self, username: &str) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            diesel::delete(guangya_copies::table.filter(guangya_copies::username.eq(username)))
+                .execute(conn)?;
+            diesel::delete(guangya_accounts::table.find(username)).execute(conn)?;
+            Ok(())
+        })
+        .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn save_guangya_copy(
+        &self,
+        username: &str,
+        server: &str,
+        user: &str,
+        source: &str,
+        target: &str,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        diesel::replace_into(guangya_copies::table)
+            .values((
+                guangya_copies::username.eq(username),
+                guangya_copies::server.eq(server),
+                guangya_copies::user_id.eq(user),
+                guangya_copies::source_id.eq(source),
+                guangya_copies::target_id.eq(target),
+                guangya_copies::updated_at.eq(watch::now_ms()),
+            ))
+            .execute(&mut *conn)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn guangya_copy(
+        &self,
+        username: &str,
+        source: &str,
+    ) -> Result<Option<String>, String> {
+        let mut conn = self.lock()?;
+        guangya_copies::table
+            .find((username, source))
+            .select(guangya_copies::target_id)
+            .first::<String>(&mut *conn)
+            .optional()
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn remove_guangya_copy(&self, username: &str, source: &str) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        diesel::delete(guangya_copies::table.find((username, source)))
             .execute(&mut *conn)
             .map(|_| ())
             .map_err(|err| err.to_string())

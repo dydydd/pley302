@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tokio::sync::Mutex;
 
+use crate::flash;
 use crate::library::{FileId, Library};
 use crate::metrics;
 
@@ -37,36 +38,41 @@ impl Rapid115 {
         library: &Library,
         file: &FileId,
         ua: &str,
+        session: &str,
     ) -> Result<String, String> {
         let code = &file.pickcode;
         if !is_pickcode(code) {
             return Err("主号文件的 pickcode 无效".into());
         }
-        let mut previous_failure = None;
-        let destination = library.rapid_copy(&self.scope, code)?;
-        if let Some(destination) = destination {
-            match self.mint(&destination, ua).await {
-                Ok(url) => return Ok(url),
-                Err(err) => previous_failure = Some((destination, err)),
-            }
+        // One copy per device: a player's probe/range/reconnect requests share
+        // a session, while another viewer gets a separate timestamped file.
+        let copy_key = if session.is_empty() {
+            code.clone()
+        } else {
+            format!("{code}@{session}")
+        };
+        if let Some(cached) = library.rapid_copy(&self.scope, &copy_key)?
+            && let Ok(url) = self.mint(&cached, ua).await
+        {
+            return Ok(url);
         }
 
-        let index = usize::try_from(crc32fast::hash(code.as_bytes())).unwrap_or_default();
+        let index = usize::try_from(crc32fast::hash(copy_key.as_bytes())).unwrap_or_default();
         let gate = self.gates[index % self.gates.len()].lock().await;
-        let cached = library.rapid_copy(&self.scope, code)?;
-        let pickcode = match (&previous_failure, cached) {
-            (None, Some(cached)) => cached,
-            (Some((failed, _)), Some(cached)) if failed != &cached => cached,
-            _ => {
-                let pickcode = self.find_or_copy(source, file, ua).await?;
-                if let Some((failed, message)) = previous_failure
-                    && failed == pickcode
-                {
-                    return Err(message);
-                }
-                library.store_rapid_copy(&self.scope, code, &pickcode)?;
+        if let Some(cached) = library.rapid_copy(&self.scope, &copy_key)?
+            && let Ok(url) = self.mint(&cached, ua).await
+        {
+            return Ok(url);
+        }
+        let pickcode = match self.find_or_copy(source, file, ua).await {
+            Ok(pickcode) => {
+                library.store_rapid_copy(&self.scope, &copy_key, &pickcode)?;
                 pickcode
             }
+            Err(err) => match library.rapid_copy(&self.scope, &copy_key)? {
+                Some(cached) => cached,
+                None => return Err(err),
+            },
         };
         drop(gate);
         self.mint(&pickcode, ua).await
@@ -92,11 +98,7 @@ impl Rapid115 {
             None => &file.id,
         };
         let media = Media::load(source, id).await?;
-        // A stable name lets us recover a transfer that succeeded before SQLite was updated.
         let name = media.destination_name(&file.pickcode);
-        if let Some(code) = self.existing_copy(&name, &media).await? {
-            return Ok(code);
-        }
 
         let session = upload::Session::open(&self.destination, &self.cid).await?;
         let mut reply = session.init(&media, &name, None).await?;
@@ -216,7 +218,11 @@ impl Media {
     }
 
     fn destination_name(&self, pickcode: &str) -> String {
-        let name = format!("pley302-{:x}", Sha1::digest(pickcode));
+        let name = format!(
+            "pley302-{:x}-{}",
+            Sha1::digest(pickcode),
+            flash::timestamp_suffix()
+        );
         match self.name.rsplit_once('.') {
             Some((_, ext))
                 if !ext.is_empty()
@@ -432,9 +438,8 @@ mod tests {
         let media = Media::from_info(&file).unwrap();
         assert_eq!(media.size, 12_345_678_901);
         assert_eq!(media.sha1, "A9993E364706816ABA3E25717850C26C9CD0D89D");
-        assert_eq!(
-            media.destination_name("abc"),
-            "pley302-a9993e364706816aba3e25717850c26c9cd0d89d.mkv"
-        );
+        let name = media.destination_name("abc");
+        assert!(name.starts_with("pley302-a9993e364706816aba3e25717850c26c9cd0d89d-"));
+        assert!(name.ends_with(".mkv"));
     }
 }

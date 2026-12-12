@@ -3,9 +3,9 @@ use std::fmt::Display;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{OriginalUri, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -15,7 +15,7 @@ use sha1::{Digest, Sha1};
 use crate::account_store::EXPIRED_MESSAGE;
 use crate::admin::Runtime;
 use crate::config::{
-    Config, MediaServer, MediaServerKind, Server, normalize_user_id, normalize_username,
+    Config, MediaServer, MediaServerKind, Provider, Server, normalize_user_id, normalize_username,
 };
 
 use crate::portal_store::WatchDashboard;
@@ -24,8 +24,9 @@ use crate::upstream;
 use crate::watch;
 
 mod folders;
+mod guangya;
 
-const PORTAL: &str = include_str!("../assets/portal.html");
+pub(crate) const PORTAL: &str = include_str!("../assets/portal.html");
 const SESSION_COOKIE: &str = "pley302_session";
 const SESSION_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 pub(crate) static MEDIA_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -89,6 +90,7 @@ pub(crate) struct Session {
     server_name: String,
     expires: Instant,
     binding: Arc<tokio::sync::Mutex<Option<folders::Binding>>>,
+    guangya: Arc<tokio::sync::Mutex<Option<guangya::Binding>>>,
 }
 
 #[derive(Clone)]
@@ -139,7 +141,9 @@ impl Access {
 
 fn local_credential(config: &Server) -> Option<[u8; 20]> {
     let user = normalize_username(&config.admin_username)?;
-    (!config.admin_token.trim().is_empty()).then(|| credential_hash(&user, &config.admin_token))
+    config
+        .has_admin()
+        .then(|| credential_hash(&user, &config.admin_token))
 }
 
 fn credential_hash(username: &str, password: &str) -> [u8; 20] {
@@ -267,10 +271,21 @@ pub(crate) fn routes() -> Router<Arc<Runtime>> {
         .route("/api/portal/me", get(me))
         .route("/api/portal/watch", get(watch))
         .merge(folders::routes())
+        .merge(guangya::routes())
 }
 
-async fn login_page() -> Html<&'static str> {
-    Html(PORTAL)
+async fn login_page(
+    State(runtime): State<Arc<Runtime>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let view = if runtime.setup_code().is_some()
+        && (uri.path() == "/admin/login" || runtime.config().enabled().next().is_none())
+    {
+        Redirect::to("/setup").into_response()
+    } else {
+        Html(PORTAL).into_response()
+    };
+    ([(header::CACHE_CONTROL, "no-store")], view).into_response()
 }
 
 async fn servers(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
@@ -319,6 +334,7 @@ async fn login(
             server_name: "本地账号".into(),
             expires: Instant::now() + SESSION_AGE,
             binding: Default::default(),
+            guangya: Default::default(),
         }
     } else {
         let server = config
@@ -425,6 +441,7 @@ async fn authenticate_media(
         server_name: server.name.clone(),
         expires: Instant::now() + SESSION_AGE,
         binding: Default::default(),
+        guangya: Default::default(),
     })
 }
 
@@ -441,8 +458,12 @@ async fn logout(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
 
 async fn me(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let (user, access) = session_access(&runtime, &headers)?;
+    let provider = runtime.config().provider();
     let profile = if access.has_media() {
-        folders::profile(&runtime, &user)?
+        match provider {
+            Provider::Guangya => guangya::profile(&runtime, &user)?,
+            Provider::P115 => folders::profile(&runtime, &user)?,
+        }
     } else {
         None
     };
@@ -450,7 +471,7 @@ async fn me(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> ApiResul
         "username": user.username, "server": user.server_name,
         "role": if access.is_admin() { "admin" } else { "user" },
         "media": access.has_media(),
-        "provider": runtime.config().provider(),
+        "provider": provider,
         "account": profile,
     })))
 }

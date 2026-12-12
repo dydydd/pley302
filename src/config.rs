@@ -1,14 +1,15 @@
-//! The configuration file: one entry per media server, the selected cloud
-//! drive account, and the cache knobs.
+//! Media servers, cloud-drive accounts, and runtime settings.
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io::ErrorKind;
 use std::net::IpAddr;
-use std::path::{self, Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+pub(crate) const DEFAULT_DATABASE: &str = "library.sqlite3";
 
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
@@ -66,7 +67,7 @@ impl Default for Server {
             redirect_cache_ttl: 900,
             file_id_ttl: 0,
             relist_guard_seconds: 30,
-            file_id_cache_file: "library.sqlite3".into(),
+            file_id_cache_file: DEFAULT_DATABASE.into(),
             geoip_database: String::new(),
             trusted_proxies: Vec::new(),
             url_reuse_seconds: 60,
@@ -81,6 +82,10 @@ impl Default for Server {
 }
 
 impl Server {
+    pub(crate) fn has_admin(&self) -> bool {
+        !self.admin_token.trim().is_empty()
+    }
+
     pub fn bind_address(&self, port: u16) -> String {
         if self.host.parse::<std::net::Ipv6Addr>().is_ok() {
             format!("[{}]:{port}", self.host)
@@ -398,11 +403,6 @@ impl MediaServer {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
-        Self::parse(path, &text)
-    }
-
     fn parse(path: &Path, text: &str) -> Result<Self, String> {
         let config: Config =
             serde_yaml::from_str(text).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -410,76 +410,12 @@ impl Config {
         Ok(config)
     }
 
-    /// Create initial credentials only when the configuration file does not exist.
-    pub fn load_or_initialize(path: &Path) -> Result<(Self, bool), String> {
+    pub(crate) fn load_legacy(path: &Path) -> Result<Option<Self>, String> {
         match fs::read_to_string(path) {
-            Ok(text) => return Self::parse(path, &text).map(|config| (config, false)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("{}: {err}", path.display())),
-        }
-        let mut random = [0; 24];
-        getrandom::fill(&mut random).map_err(|err| format!("无法生成管理员密码: {err}"))?;
-        let mut config = Self::default();
-        if let Some(port) = env_setting("ADMIN_PORT") {
-            config.server.admin_port = port
-                .trim()
-                .parse::<u16>()
-                .ok()
-                .filter(|port| *port != 0)
-                .ok_or("YINGDU_ADMIN_PORT 须为 1 至 65535 的整数")?;
-        }
-        config.server.admin_token = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        config.server.file_id_cache_file = path::absolute(path.with_file_name("library.sqlite3"))
-            .map_err(|err| err.to_string())?
-            .to_string_lossy()
-            .into_owned();
-        let temporary = config.write_temporary(path)?;
-        let result = fs::hard_link(&temporary, path);
-        let _ = fs::remove_file(temporary);
-        match result {
-            Ok(()) => Ok((config, true)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                Self::load(path).map(|config| (config, false))
-            }
+            Ok(text) => Self::parse(path, &text).map(Some),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(format!("{}: {err}", path.display())),
         }
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let temporary = self.write_temporary(path)?;
-        fs::rename(&temporary, path).map_err(|err| {
-            let _ = fs::remove_file(temporary);
-            err.to_string()
-        })
-    }
-
-    fn write_temporary(&self, path: &Path) -> Result<PathBuf, String> {
-        let body = serde_yaml::to_string(self).map_err(|err| err.to_string())?;
-        let text = format!("# written by the Yingdu admin panel\n{body}");
-        let directory = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(directory).map_err(|err| err.to_string())?;
-        let suffix = getrandom::u64().map_err(|err| err.to_string())?;
-        let temporary = directory.join(format!(".config-{suffix:x}.yaml"));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary).map_err(|err| err.to_string())?;
-        let result = file
-            .write_all(text.as_bytes())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        result.map_err(|err| {
-            let _ = fs::remove_file(&temporary);
-            err.to_string()
-        })?;
-        Ok(temporary)
     }
 
     pub fn check(&self) -> Result<(), String> {
@@ -593,29 +529,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initializes_missing_configuration_once_and_preserves_existing_files() {
-        let directory =
-            std::env::temp_dir().join(format!("yingdu-init-{:x}", getrandom::u64().unwrap()));
-        let path = directory.join("config.yaml");
-        let (fresh, initialized) = Config::load_or_initialize(&path).unwrap();
-        assert!(initialized);
-        assert_eq!(fresh.server.admin_username, "admin");
-        assert_eq!(fresh.server.admin_token.len(), 48);
-        assert_eq!(
-            Path::new(&fresh.server.file_id_cache_file),
-            directory.join("library.sqlite3")
-        );
-        assert!(fresh.emby_servers.is_empty());
-        let (existing, initialized) = Config::load_or_initialize(&path).unwrap();
-        assert!(!initialized);
-        assert!(existing.server.admin_token == fresh.server.admin_token);
-        fs::write(&path, "invalid: [").unwrap();
-        assert!(Config::load_or_initialize(&path).is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "invalid: [");
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
     fn reads_legacy_servers_and_keeps_retired_pley_disabled() {
         let config: Config = serde_yaml::from_str(
             r#"
@@ -673,16 +586,5 @@ emby_servers:
         assert!(!saved.contains("rapid_upload"));
         assert!(!saved.contains("user_115"));
         assert!(!saved.contains("old-"));
-    }
-
-    #[test]
-    fn the_example_configuration_loads() {
-        let config: Config = serde_yaml::from_str(include_str!("../config.example.yaml")).unwrap();
-        assert_eq!(config.provider(), Provider::P115);
-        config.check().unwrap();
-        assert_eq!(
-            serde_yaml::to_string(&Provider::Guangya).unwrap().trim(),
-            "guangya"
-        );
     }
 }

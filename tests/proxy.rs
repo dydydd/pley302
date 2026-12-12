@@ -17,7 +17,7 @@ use yingdu::cache::{Redirects, Ttl};
 use yingdu::config::{MediaServer, MediaServerKind, PlaybackLine};
 use yingdu::mapping::{Mapping, StrmIndex, Target};
 use yingdu::proxy::{self, Proxy};
-use yingdu::resolver::Resolver;
+use yingdu::resolver::{Resolver, Viewer};
 
 struct Stub115 {
     url: String,
@@ -32,8 +32,9 @@ impl Resolver for Stub115 {
         target: &Target,
         _agent: &str,
         _fresh: bool,
-        user_id: &str,
+        viewer: Viewer<'_>,
     ) -> Result<Option<String>, String> {
+        let user_id = viewer.id;
         if !self.bound.lock().unwrap().contains(user_id) {
             return Ok(None);
         }
@@ -218,7 +219,7 @@ async fn uses_the_authenticated_users_115_account_and_isolates_cached_redirects(
     stub.bound.lock().unwrap().remove("uid-bob");
     let (status, _, message) = call(proxy, "GET", "/Videos/42/stream?api_key=bob-session").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(message.contains("自己的 115 账号"));
+    assert!(message.contains("绑定自己的网盘播放账号"));
 }
 
 #[tokio::test]
@@ -548,6 +549,114 @@ async fn playback_info_is_pointed_back_at_us() {
     assert!(path.contains("MediaSourceId=src-1"));
     assert_eq!(source["Protocol"], "Http");
     assert_eq!(source["IsRemote"], true);
+}
+
+#[tokio::test]
+async fn playback_info_reuses_the_token_sent_in_the_query() {
+    let app = Router::new().fallback(any(|request: Request<Body>| async move {
+        if request.uri().path() == "/Items/42/PlaybackInfo" {
+            let headers = request
+                .headers()
+                .get_all("x-emby-token")
+                .iter()
+                .collect::<Vec<_>>();
+            if headers.len() != 1 {
+                return (StatusCode::UNAUTHORIZED, "duplicated token header").into_response();
+            }
+            let token = request
+                .headers()
+                .get("x-emby-token")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            if token != "query-token" {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    "Access token is invalid or expired.",
+                )
+                    .into_response();
+            }
+            return axum::Json(serde_json::json!({
+                "MediaSources": [{
+                    "Id": "src-1",
+                    "Path": "/mnt/cloud/115/媒体库/电影/片.mkv",
+                    "Container": "mkv",
+                    "Name": "片.mkv"
+                }]
+            }))
+            .into_response();
+        }
+        (StatusCode::NOT_FOUND, "no").into_response()
+    }));
+    let host = serve(app).await;
+    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", "https://cdn.example/x.mkv");
+    let (status, _, _) = call(
+        proxy,
+        "POST",
+        "/Items/42/PlaybackInfo?X-Emby-Token=query-token&UserId=u",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn seek_containers_are_redirected_like_the_rest() {
+    let app = Router::new().fallback(any(|request: Request<Body>| async move {
+        match request.uri().path() {
+            "/Users/Me" => axum::Json(serde_json::json!({
+                "Id": "uid-iso",
+                "Name": "iso",
+            }))
+            .into_response(),
+            "/Items/42/PlaybackInfo" => axum::Json(serde_json::json!({
+                "MediaSources": [{
+                    "Id": "src-iso",
+                    "Path": "/mnt/alist/movie.iso",
+                    "Container": "iso",
+                    "Name": "movie.iso"
+                }]
+            }))
+            .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }));
+    let host = serve(app).await;
+    let (proxy, _) = make_proxy(
+        &host,
+        "/mnt/alist => https://cdn.example/files",
+        "https://unused",
+    );
+    let (status, headers, _) = call(proxy, "GET", "/Videos/42/stream?api_key=iso-token").await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(
+        headers.get("location").map(String::as_str),
+        Some("https://cdn.example/files/movie.iso")
+    );
+}
+
+#[tokio::test]
+async fn emby_items_without_media_sources_fall_back_to_upstream() {
+    let app = Router::new().fallback(any(|request: Request<Body>| async move {
+        match request.uri().path() {
+            "/Users/Me" => axum::Json(serde_json::json!({
+                "Id": "uid-plain",
+                "Name": "plain",
+            }))
+            .into_response(),
+            "/Items/42/PlaybackInfo" => axum::Json(serde_json::json!({})).into_response(),
+            "/Videos/42/stream" => (StatusCode::OK, "native stream").into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }));
+    let host = serve(app).await;
+    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", "https://unused");
+    let (status, _, body) = call(
+        proxy,
+        "GET",
+        "/Videos/42/stream?MediaSourceId=src-1&api_key=plain-token",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "native stream");
 }
 
 #[tokio::test]

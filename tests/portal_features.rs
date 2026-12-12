@@ -6,11 +6,13 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::any;
+use diesel::connection::SimpleConnection;
 use diesel::{Connection, RunQueryDsl, SqliteConnection, sql_types::Text};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use yingdu::admin::{self, Runtime};
 use yingdu::config::{Config, MediaServer};
+use yingdu::library::Library;
 
 const ADMIN: &str = "portal-test-token";
 
@@ -118,7 +120,11 @@ async fn setup(dir: &TempDir) -> (Router, String) {
         management_api_key: Some("fixture-management".into()),
         ..MediaServer::default()
     }];
-    let runtime = Runtime::new(dir.0.join("config.yaml"), config).unwrap();
+    let legacy_path = dir.0.join("config.yaml");
+    std::fs::write(&legacy_path, serde_yaml::to_string(&config).unwrap()).unwrap();
+    let runtime = Runtime::open(Some(&database), Some(&legacy_path)).unwrap();
+    assert!(runtime.setup_code().is_none());
+    std::fs::remove_file(legacy_path).unwrap();
     runtime.start().await.unwrap();
     let mut conn = SqliteConnection::establish(database.to_str().unwrap()).unwrap();
     diesel::sql_query(
@@ -181,6 +187,106 @@ async fn login(app: &Router, port: &str, name: &str) -> String {
 }
 
 #[tokio::test]
+async fn first_run_creates_one_admin_and_recovers_it_from_sqlite() {
+    let dir = TempDir::create();
+    let database = dir.0.join("data.sqlite");
+    let legacy = dir.0.join("config.yaml");
+    let runtime = Runtime::open(Some(&database), Some(&legacy)).unwrap();
+    let code = runtime.setup_code().unwrap().to_owned();
+    let app = admin::app(runtime);
+    for path in ["/", "/admin", "/admin/login"] {
+        let (status, headers, _) = request(&app, "GET", path, None, Value::Null).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/setup");
+    }
+    assert_eq!(
+        request(&app, "GET", "/setup", None, Value::Null).await.0,
+        StatusCode::OK
+    );
+
+    let setup = "/api/portal/setup";
+    let mut form = json!({"code":"wrong", "username":"operator", "password":"fixture-password"});
+    assert_eq!(
+        request(&app, "POST", setup, None, form.clone()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    form["code"] = json!(code);
+    let (first, second) = tokio::join!(
+        request(&app, "POST", setup, None, form.clone()),
+        request(&app, "POST", setup, None, form.clone()),
+    );
+    assert!(matches!(
+        (first.0, second.0),
+        (StatusCode::NO_CONTENT, StatusCode::CONFLICT)
+            | (StatusCode::CONFLICT, StatusCode::NO_CONTENT)
+    ));
+    assert!(!legacy.exists());
+    drop(app);
+
+    // A leftover YAML must not be consulted after the database has settings.
+    std::fs::write(&legacy, "invalid: [").unwrap();
+    let runtime = Runtime::open(Some(&database), Some(&legacy)).unwrap();
+    assert!(runtime.setup_code().is_none());
+    let app = admin::app(runtime);
+    let (status, headers, _) = request(&app, "GET", "/setup", None, Value::Null).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers[header::LOCATION], "/admin/login");
+    let login = json!({"server":0,"username":"operator","password":"fixture-password"});
+    let (status, headers, _) = request(&app, "POST", "/api/portal/login", None, login).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.contains_key(header::SET_COOKIE));
+    assert_eq!(std::fs::read_to_string(legacy).unwrap(), "invalid: [");
+}
+
+#[test]
+fn imports_legacy_settings_in_place_and_preserves_existing_data() {
+    let dir = TempDir::create();
+    let database = dir.0.join("old.sqlite");
+    let legacy = dir.0.join("old.yaml");
+    let _ = Library::open(&database, 0).unwrap();
+    let mut conn = SqliteConnection::establish(database.to_str().unwrap()).unwrap();
+    conn.batch_execute(concat!(
+        include_str!("../migrations/00000000000018_settings/down.sql"),
+        "DELETE FROM __diesel_schema_migrations WHERE version = '00000000000018';"
+    ))
+    .unwrap();
+    diesel::sql_query(
+        "INSERT INTO media_requests (server,user_id,username,kind,tmdb_id,title,poster,status,note,created_at,updated_at)
+         VALUES ('http://upstream','alice','alice','movie',11,'Existing ticket','','pending','',1,1)",
+    )
+    .execute(&mut conn)
+    .unwrap();
+    let legacy_text = format!(
+        "server:\n  admin_token: {ADMIN}\n  file_id_cache_file: {}\nemby_servers:\n  - name: Legacy Emby\n    switch: false\n",
+        serde_json::to_string(&database.to_str().unwrap()).unwrap()
+    );
+    std::fs::write(&legacy, &legacy_text).unwrap();
+
+    let runtime = Runtime::open(Some(&database), Some(&legacy)).unwrap();
+    let config = runtime.config();
+    assert!(runtime.setup_code().is_none());
+    assert_eq!(config.server.admin_token, ADMIN);
+    assert_eq!(config.emby_servers[0].name, "Legacy Emby");
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), legacy_text);
+    drop(runtime);
+    std::fs::remove_file(&legacy).unwrap();
+
+    let saved = Runtime::open(Some(&database), Some(&legacy))
+        .unwrap()
+        .config();
+    assert_eq!(saved.emby_servers[0].name, "Legacy Emby");
+    #[derive(diesel::QueryableByName)]
+    struct RequestTitle {
+        #[diesel(sql_type = Text)]
+        title: String,
+    }
+    let ticket: RequestTitle = diesel::sql_query("SELECT title FROM media_requests")
+        .get_result(&mut conn)
+        .unwrap();
+    assert_eq!(ticket.title, "Existing ticket");
+}
+
+#[tokio::test]
 async fn publishes_only_admin_configured_lines_and_keeps_legacy_address_compatible() {
     let dir = TempDir::create();
     let (app, port) = setup(&dir).await;
@@ -216,7 +322,12 @@ async fn publishes_only_admin_configured_lines_and_keeps_legacy_address_compatib
     assert_eq!(published[1]["public_address"], "https://backup.example/");
     assert_eq!(published[0]["port"], published[1]["port"]);
     assert_eq!(published[0]["online"], true);
-    let saved = Config::load(&dir.0.join("config.yaml")).unwrap();
+    let saved = Library::open(&dir.0.join("data.sqlite"), 0)
+        .unwrap()
+        .settings()
+        .unwrap()
+        .unwrap();
+    assert!(!dir.0.join("config.yaml").exists());
     assert_eq!(
         saved.emby_servers[0].playback_lines.as_ref().unwrap().len(),
         3

@@ -40,6 +40,71 @@ const requestKey = (kind, id) => kind + ':' + id;
 const requestPages = (total) => Math.max(1, Math.ceil(total / 30));
 const shortDate = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
 
+export function SetupApp() {
+  const theme = useTheme();
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submit(event) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const password = fields.get('password');
+    if (password !== fields.get('confirmation')) {
+      setError('两次输入的密码不一致。');
+      return;
+    }
+    setError('');
+    setBusy(true);
+    try {
+      await portalApi('/setup', { method: 'POST', body: {
+        code: fields.get('code'), username: fields.get('username'), password,
+      } });
+      location.replace('/admin/login');
+    } catch (error) {
+      if (error.status === 409) {
+        location.replace('/admin/login');
+        return;
+      }
+      setError(error.message);
+      setBusy(false);
+    }
+  }
+
+  return <main className="login-shell">
+    <header className="login-header">
+      <Brand label="管理控制台" />
+      <ThemeButton {...theme} />
+    </header>
+    <div className="login-stage">
+      <section className="login-pitch">
+        <h1>初始化映渡</h1>
+        <p className="login-description">创建本地管理员后，登录管理控制台添加媒体服务器和网盘。</p>
+      </section>
+      <div className="login-card">
+        <div className="login-card-head"><h2>创建管理员</h2></div>
+        <form className="login-form" onSubmit={submit}>
+          <Field label="初始化码" hint="在映渡本次启动的终端或容器日志中查看。">
+            <input name="code" type="password" required autoComplete="off" disabled={busy} />
+          </Field>
+          <Field label="用户名">
+            <input name="username" required autoComplete="username" defaultValue="admin" maxLength={128} disabled={busy} />
+          </Field>
+          <Field label="密码" hint="至少 12 个字符。">
+            <input name="password" type="password" required autoComplete="new-password" minLength={12} maxLength={1024} disabled={busy} />
+          </Field>
+          <Field label="确认密码">
+            <input name="confirmation" type="password" required autoComplete="new-password" maxLength={1024} disabled={busy} />
+          </Field>
+          <Feedback>{error}</Feedback>
+          <Button variant="dark" type="submit" className="login-submit" disabled={busy}>
+            {busy ? '正在初始化…' : '创建并前往登录'}<ArrowRight size={16} aria-hidden="true" />
+          </Button>
+        </form>
+      </div>
+    </div>
+  </main>;
+}
+
 function Login({ onLogin, theme, adminOnly }) {
   const sources = useResource(portalApi, '/servers');
   const [error, setError] = useState('');
@@ -84,13 +149,13 @@ function Login({ onLogin, theme, adminOnly }) {
         <p className="page-eyebrow">{adminOnly ? 'ADMIN CONSOLE' : 'MEDIA PORTAL'}</p>
         <h1>{adminOnly ? '本地管理员登录' : '轻盈直连，专注观影'}</h1>
         <p className="login-description">
-          {adminOnly ? '使用映渡的本地管理员账号进入控制台，管理服务器、115 主号与全站运行状态。'
-            : servers.length === 1 ? `使用你的 ${servers[0].name} 账号登录，探索片库、追踪新剧与管理个人 115 播放直链。`
-              : '使用媒体服务器账号登录，探索片库、发起求片并管理个人 115 播放直链。'}
+          {adminOnly ? '使用映渡的本地管理员账号进入控制台，管理服务器、网盘主号与全站运行状态。'
+            : servers.length === 1 ? `使用你的 ${servers[0].name} 账号登录，探索片库、追踪新剧与管理个人网盘播放直链。`
+              : '使用媒体服务器账号登录，探索片库、发起求片并管理个人网盘播放直链。'}
         </p>
         <div className="login-highlights" aria-hidden="true">
           <span>302 直链加速</span>
-          <span>115 个人绑定</span>
+          <span>个人网盘绑定</span>
           <span>追剧与求片</span>
         </div>
       </section>
@@ -195,9 +260,7 @@ export function PortalApp() {
 
   if (profile === undefined) return <p className="boot" role="status">正在检查登录状态…</p>;
   if (!profile) return <Login onLogin={() => enter(true)} theme={theme} adminOnly={adminOnly} />;
-  const groups = profile.provider === 'guangya'
-    ? navigation.map((group) => ({ ...group, items: group.items.filter((item) => item.id !== 'account') }))
-    : navigation;
+  const groups = navigation;
 
   return <PortalCache><Shell layout="topnav" label="用户面板" groups={groups} page={page} onNavigate={(next) => { setError(''); setPage(next); }}
     profile={profile} theme={theme} tools={<Notifications load={load} onRequests={() => setPage('requests')} />}
@@ -260,7 +323,7 @@ function Home({ profile, load, requestVersion, remember, onNavigate, onSelect })
             {profile.server || '媒体库'}{library.error ? ' 暂不可用' : library.data ? ' 在线' : ''}
           </Badge>
           {profile.provider === 'guangya'
-            ? <Badge tone="info">光鸭直链</Badge>
+            ? <Badge tone={account ? 'info' : 'warning'}>{account ? '光鸭已绑定' : '待绑定光鸭'}</Badge>
             : <Badge tone={account ? 'info' : 'warning'}>{account ? '115 已绑定' : '待绑定 115'}</Badge>}
         </div>
         <h1>你好，{profile.username}</h1>
@@ -282,10 +345,10 @@ function Home({ profile, load, requestVersion, remember, onNavigate, onSelect })
 
     <section className="home-footer-strip" aria-label="账号与快捷入口">
       <div className="home-meta-group">
-        {profile.provider !== 'guangya' && <div>
-          <span className="muted"><Cloud size={13} aria-hidden="true" /> 115 播放目录</span>
+        <div>
+          <span className="muted"><Cloud size={13} aria-hidden="true" /> {profile.provider === 'guangya' ? '光鸭播放目录' : '115 播放目录'}</span>
           <strong title={account?.folder}>{account?.folder || '未配置'}</strong>
-        </div>}
+        </div>
         <div>
           <span className="muted"><Play size={13} aria-hidden="true" /> 上次播放</span>
           <strong className="tabular">{lastPlay}</strong>
@@ -294,7 +357,9 @@ function Home({ profile, load, requestVersion, remember, onNavigate, onSelect })
       <div className="actions">
         <Button variant="ghost" icon={Server} onClick={() => onNavigate('lines')}>播放线路</Button>
         <Button variant="ghost" icon={CalendarDays} onClick={() => onNavigate('calendar')}>追剧日历</Button>
-        {profile.provider !== 'guangya' && <Button variant="ghost" icon={User} onClick={() => onNavigate('account')}>账户与 115</Button>}
+        <Button variant="ghost" icon={User} onClick={() => onNavigate('account')}>
+          {profile.provider === 'guangya' ? '账户与光鸭' : '账户与 115'}
+        </Button>
       </div>
     </section>
   </>;

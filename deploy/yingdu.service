@@ -6,12 +6,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/yingdu
-Environment=YINGDU_CONFIG=/opt/yingdu/config.yaml
 Environment=RUST_LOG=info
 ExecStart=/opt/yingdu/yingdu
 Restart=always
 RestartSec=3
-# The config holds the 115 cookie: keep it off other accounts.
+# The SQLite database holds service credentials.
 UMask=0077
 
 [Install]

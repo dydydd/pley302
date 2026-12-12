@@ -1,11 +1,25 @@
-//! What the proxy needs from 115, so a test can stand in for it.
+//! What the proxy needs from a cloud drive, so a test can stand in for it.
 
 use async_trait::async_trait;
 
 use crate::library::Stats;
 use crate::mapping::Target;
 
-/// Issues 115 playback links for an authenticated user's binding.
+/// The signed-in media user a playback link is minted for.
+///
+/// `name` is the normalised account name. Personal drive bindings follow that
+/// name, so replacing the media server keeps the same user on the same account.
+#[derive(Clone, Copy)]
+pub struct Viewer<'a> {
+    pub id: &'a str,
+    pub name: Option<&'a str>,
+    /// A stable per-device playback key (usually a hash of the access token),
+    /// used to keep one copy per device while still separating concurrent
+    /// viewers that watch the same file.
+    pub session: &'a str,
+}
+
+/// Issues playback links for an authenticated user's drive binding.
 ///
 /// The proxy holds a trait object so tests can supply a resolver without driving 115.
 #[async_trait]
@@ -16,7 +30,7 @@ pub trait Resolver: Send + Sync {
         target: &Target,
         user_agent: &str,
         fresh: bool,
-        user_id: &str,
+        viewer: Viewer<'_>,
     ) -> Result<Option<String>, String>;
 
     /// Drop the links minted so far; the source index stays.
@@ -26,31 +40,10 @@ pub trait Resolver: Send + Sync {
     fn clear_index(&self);
 
     fn stats(&self) -> Stats;
-}
 
-#[async_trait]
-impl Resolver for crate::guangya::Guangya {
-    async fn resolve_for_user(
-        &self,
-        target: &Target,
-        user_agent: &str,
-        fresh: bool,
-        _user_id: &str,
-    ) -> Result<Option<String>, String> {
-        crate::guangya::Guangya::resolve(self, target, user_agent, fresh)
-            .await
-            .map(Some)
-    }
-
-    fn clear(&self) {
-        crate::guangya::Guangya::clear(self)
-    }
-
-    fn clear_index(&self) {
-        crate::guangya::Guangya::clear_index(self)
-    }
-
-    fn stats(&self) -> crate::library::Stats {
-        crate::guangya::Guangya::library(self).stats()
+    /// Refresh any long-lived tokens the drive owns. Called periodically by the
+    /// runtime so playback does not wait for an expired token to be noticed.
+    async fn refresh_tokens(&self) -> Result<(), String> {
+        Ok(())
     }
 }

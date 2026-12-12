@@ -76,8 +76,7 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" .
       - name: Check container health
         run: |
-          container=$(docker run --detach --publish 127.0.0.1::15896 \
-            --mount "type=bind,source=$PWD/config.example.yaml,target=/data/config.yaml,readonly" yingdu:ci)
+          container=$(docker run --detach --publish 127.0.0.1::15896 yingdu:ci)
           trap 'docker rm -f "$container" >/dev/null' EXIT
           if ! address=$(docker port "$container" 15896/tcp) ||
             ! curl --fail --silent --show-error --max-time 3 --retry 15 \
@@ -85,6 +84,7 @@ jobs:
             docker logs "$container"
             exit 1
           fi
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' "http://$address/setup")" = 200
       - name: Push platform image
         env:
           ARCH: ${{ matrix.arch }}

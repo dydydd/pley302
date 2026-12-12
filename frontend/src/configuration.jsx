@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Plus, Server } from 'lucide-react';
 import { adminApi } from './admin-api.js';
 import { SelectMenu } from './select-menu.jsx';
@@ -34,7 +34,6 @@ export function savePayload(settings, canManageCredentials) {
     server: {
       admin_token: server.admin_token?.trim() ?? '',
       admin_username: server.admin_username?.trim() ?? '',
-      file_id_cache_file: server.file_id_cache_file?.trim() ?? '',
       ...(canManageCredentials && {
         geoip_database: server.geoip_database?.trim() ?? '',
         host: server.host.trim(),
@@ -421,9 +420,10 @@ function Settings({ settings, onEdit, canManageCredentials }) {
           {numericFields.map(({ key, label, hint, min = 0 }) => <Field label={label} hint={hint} key={key}>
             <input {...field(key)} type="number" min={min} />
           </Field>)}
-          <Field label="SQLite 数据文件" className="field--full" hint="保存目录索引、用户绑定、观影记录和求片。">
-            <input {...field('file_id_cache_file')} />
-          </Field>
+          {canManageCredentials && <Field label="SQLite 数据文件" className="field--full"
+            hint="保存站点设置和用户数据。部署环境通过 YINGDU_DATABASE 指定路径。">
+            <input value={server.file_id_cache_file} readOnly />
+          </Field>}
         </div>
         <div className="form-divider" />
         <div className="actions checkbox-actions">{Object.entries(toggles).map(([key, label]) => <Check key={key}
@@ -450,9 +450,9 @@ function Drive({ settings, onEdit }) {
             value={provider} onChange={(value) => onEdit((next) => { next.provider = value; })} />
         </Field>
         <Feedback tone="info">
-          {provider === '115'
+          {'网盘来源只由管理员在这里切换，用户端不能自行选择。' + (provider === '115'
             ? '当前使用 115：用户在「我的账户」扫码绑定个人 115 账号后，播放走各自网盘直链。'
-            : '当前使用光鸭：使用 refresh_token 自动续期并获取直链，不参与 115 的个人账号绑定。'}
+            : '当前使用光鸭：主号只负责检索目录；用户在「我的账户」扫码绑定自己的光鸭号后，播放时会从主号秒传到用户目录再取直链。')}
         </Feedback>
       </div>
     </Panel>
@@ -489,7 +489,7 @@ function GuangyaSettings({ guangya, onEdit }) {
 
   return <div className="settings-stack">
     <div className="split-grid">
-      <Panel title="光鸭账号" actions={<Configured status={guangya.token_set} />}>
+      <Panel title="光鸭主号" actions={<Configured status={guangya.token_set} />}>
         <div className="panel-body form-stack">
           <Field label="刷新令牌（refresh_token）" hint={guangya.token_hint || '留空保留当前配置。'}>
             <textarea value={guangya.refresh_token ?? ''} autoComplete="off" spellCheck={false} rows={3}
@@ -524,9 +524,177 @@ function GuangyaSettings({ guangya, onEdit }) {
         </div>
       </Panel>
     </div>
+    <Panel title="主号登录" actions={<Badge tone="info">管理员</Badge>}>
+      <div className="panel-body form-stack">
+        <p className="muted" style={{ fontSize: 13 }}>
+          扫码或使用手机号验证码登录光鸭主号。登录成功后令牌会填入上方表单，点击「保存并应用」后生效。
+        </p>
+        <GuangyaAccountLogin onEdit={onEdit} />
+      </div>
+    </Panel>
     <Feedback>
       路径替换与 115 相同：把媒体库路径映射到光鸭中的目录。切换网盘后旧索引会自动清空并重建。
+      普通用户在「用户面板 → 我的账户」扫码绑定自己的光鸭号并选择接收目录；未绑定时仍由主号直接播放。
     </Feedback>
+  </div>;
+}
+
+function GuangyaAccountLogin({ onEdit }) {
+  const [mode, setMode] = useState('qr');
+  const [phone, setPhone] = useState('');
+  const [code, setCode] = useState('');
+  const [challenge, setChallenge] = useState(null);
+  const [cooldown, setCooldown] = useState(0);
+  const [qr, setQr] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState(null);
+  const poll = useRef(null);
+  const polling = useRef(false);
+
+  useEffect(() => () => stopQr(), []);
+  useEffect(() => {
+    if (!cooldown) return undefined;
+    const timer = setTimeout(() => setCooldown((value) => value - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [cooldown]);
+
+  function stopQr() {
+    clearInterval(poll.current);
+    poll.current = null;
+  }
+
+  function switchMode(next) {
+    if (next === mode) return;
+    stopQr();
+    setQr(null);
+    setFeedback(null);
+    setMode(next);
+  }
+
+  function applyTokens(data) {
+    if (!data.access_token || !data.refresh_token) {
+      setFeedback({ tone: 'error', message: '光鸭没有返回完整令牌，请重新登录。' });
+      return;
+    }
+    onEdit((next) => {
+      next.guangya ??= {};
+      next.guangya.access_token = data.access_token;
+      next.guangya.refresh_token = data.refresh_token;
+    });
+    stopQr();
+    setQr(null);
+    setChallenge(null);
+    setCode('');
+    setFeedback({ tone: 'success', message: '已获取光鸭主号令牌，点击「保存并应用」后生效。' });
+  }
+
+  async function startQr() {
+    stopQr();
+    setBusy(true);
+    setFeedback({ tone: 'info', message: '正在获取光鸭登录二维码…' });
+    try {
+      const { data } = await adminApi('/api/v1/guangya/qr', { method: 'POST', body: {} });
+      setQr(data);
+      setFeedback({ tone: 'info', message: '使用光鸭 App 扫描二维码，并在手机上确认登录。' });
+      const delay = Math.max(2, Number(data.interval) || 5) * 1000;
+      poll.current = setInterval(() => pollQr(data.device_code), delay);
+    } catch (error) {
+      setFeedback({ tone: 'error', message: error.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function pollQr(deviceCode) {
+    if (polling.current) return;
+    polling.current = true;
+    try {
+      const { data } = await adminApi('/api/v1/guangya/qr/poll?device_code=' + encodeURIComponent(deviceCode));
+      if (data.status === 'pending') return;
+      stopQr();
+      if (data.status === 'ready') {
+        applyTokens(data);
+      } else {
+        setQr(null);
+        setFeedback({ tone: 'error', message: data.message || '二维码已过期，请重新获取。' });
+      }
+    } catch (error) {
+      stopQr();
+      setQr(null);
+      setFeedback({ tone: 'error', message: error.message });
+    } finally {
+      polling.current = false;
+    }
+  }
+
+  async function sendSms() {
+    setBusy(true);
+    setFeedback({ tone: 'info', message: '正在发送短信验证码…' });
+    try {
+      const { data } = await adminApi('/api/v1/guangya/sms', { method: 'POST', body: { phone } });
+      setChallenge(data);
+      setCooldown(60);
+      setFeedback({ tone: 'success', message: '验证码已发送，请查看手机短信。' });
+    } catch (error) {
+      setFeedback({ tone: 'error', message: error.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function loginWithSms() {
+    if (!challenge?.verification_id) {
+      setFeedback({ tone: 'error', message: '请先获取短信验证码。' });
+      return;
+    }
+    setBusy(true);
+    setFeedback({ tone: 'info', message: '正在验证手机号…' });
+    try {
+      const { data } = await adminApi('/api/v1/guangya/sms/login', {
+        method: 'POST',
+        body: { phone, verification_id: challenge.verification_id, code },
+      });
+      applyTokens(data);
+    } catch (error) {
+      setFeedback({ tone: 'error', message: error.message });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="form-stack">
+    <div className="actions">
+      <Button variant={mode === 'qr' ? 'primary' : 'ghost'} onClick={() => switchMode('qr')} disabled={busy}>扫码登录</Button>
+      <Button variant={mode === 'phone' ? 'primary' : 'ghost'} onClick={() => switchMode('phone')} disabled={busy}>手机号登录</Button>
+    </div>
+    {mode === 'qr' ? <>
+      <div className="actions">
+        <Button variant="primary" onClick={startQr} disabled={busy}>{busy ? '正在获取…' : '获取登录二维码'}</Button>
+      </div>
+      {qr && <div className="qr-box">
+        <img src={qr.image} alt="光鸭主号登录二维码" width="180" height="180" />
+        {qr.user_code && <p className="muted">确认码：<strong>{qr.user_code}</strong></p>}
+        <Button variant="ghost" onClick={() => { stopQr(); setQr(null); setFeedback(null); }}>取消扫码</Button>
+      </div>}
+    </> : <>
+      <div className="account-bind-form">
+        <Field label="手机号">
+          <input value={phone} inputMode="tel" autoComplete="tel" placeholder="+86 13800000000" disabled={busy}
+            onChange={(event) => setPhone(event.target.value)} />
+        </Field>
+        <Button variant={challenge ? 'default' : 'primary'} onClick={sendSms} disabled={busy || !phone.trim() || cooldown > 0}>
+          {cooldown > 0 ? cooldown + 's 后可重发' : challenge ? '重新发送验证码' : '发送验证码'}
+        </Button>
+      </div>
+      {challenge && <div className="account-bind-form" style={{ marginTop: 12 }}>
+        <Field label="短信验证码">
+          <input value={code} inputMode="numeric" autoComplete="one-time-code" maxLength={8} placeholder="请输入验证码"
+            disabled={busy} onChange={(event) => setCode(event.target.value.replace(/\D/g, ''))} />
+        </Field>
+        <Button variant="primary" onClick={loginWithSms} disabled={busy || !code}>验证并登录</Button>
+      </div>}
+    </>}
+    <Feedback tone={feedback?.tone}>{feedback?.message}</Feedback>
   </div>;
 }
 

@@ -219,8 +219,27 @@ impl Mapping {
                 });
             }
         }
+        if let Some(relative) = clouddrive_relative(&path) {
+            return Some(Target {
+                kind: Kind::Path,
+                value: relative,
+                source: path,
+            });
+        }
         None
     }
+}
+
+/// CloudDrive2 exposes each mounted drive under `/CloudNAS/CloudDrive/<name>`.
+/// Emby reports that mount path, while the drive API expects the path below
+/// the mount root. Recognise the convention when no explicit rule matches.
+fn clouddrive_relative(path: &str) -> Option<String> {
+    const MARKER: &str = "/clouddrive/";
+    let lowered = path.to_ascii_lowercase();
+    let index = lowered.find(MARKER)?;
+    let rest = &path[index + MARKER.len()..];
+    let (_, tail) = rest.split_once('/')?;
+    (!tail.is_empty()).then(|| format!("/{tail}"))
 }
 
 /// Name -> the address a `.strm` file names, so a PlaybackInfo that carries
@@ -374,6 +393,13 @@ fn media_target(
     let lowered = media.to_ascii_lowercase();
     if lowered.starts_with("http://") || lowered.starts_with("https://") {
         let address = media.split('|').next().unwrap_or(&media).trim();
+        if let Some(file_id) = guangya_play_file(address) {
+            return Some(Target {
+                kind: Kind::Pickcode,
+                value: file_id,
+                source: path.to_string(),
+            });
+        }
         if let Some(inner) = self_reference(address) {
             return map(&inner);
         }
@@ -384,6 +410,20 @@ fn media_target(
         });
     }
     map(&media)
+}
+
+/// Existing Guangya `.strm` files often point at a local player route shaped
+/// like `/playgy/<fileId>/<token>/<timestamp>/<name>`. The file id is enough to
+/// resolve the same file through the configured Guangya account.
+fn guangya_play_file(address: &str) -> Option<String> {
+    let parsed = url::Url::parse(address).ok()?;
+    let mut segments = parsed.path_segments()?;
+    if segments.next()? != "playgy" {
+        return None;
+    }
+    let file_id = segments.next()?.trim();
+    (file_id.len() >= 10 && file_id.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| file_id.to_string())
 }
 
 /// Our own `/d/` or `/r/` address on a private host: resolve it here instead
@@ -500,6 +540,23 @@ mod tests {
     }
 
     #[test]
+    fn clouddrive_mounts_resolve_below_the_mount_root() {
+        let mapping = Mapping::new(&server(""));
+        let target = mapping
+            .map("/CloudNAS/CloudDrive/光鸭云盘/媒体库/电影/片 (2026)/片 (2026) - 2160p.mkv");
+        assert_eq!(target.kind, Kind::Path);
+        assert_eq!(target.value, "/媒体库/电影/片 (2026)/片 (2026) - 2160p.mkv");
+
+        let explicit = Mapping::new(&server("/CloudNAS/CloudDrive/光鸭云盘 => /光鸭"));
+        assert_eq!(
+            explicit
+                .map("/CloudNAS/CloudDrive/光鸭云盘/媒体库/片.mkv")
+                .value,
+            "/光鸭/媒体库/片.mkv"
+        );
+    }
+
+    #[test]
     fn our_own_direct_address_is_resolved_here() {
         let mapping = Mapping::new(&server("/CloudNAS/115 => /"));
         let mut index = Mutex::new(StrmIndex::new(&[]));
@@ -534,6 +591,26 @@ mod tests {
         assert_eq!(target.kind, Kind::Http);
         assert_eq!(target.value, "https://cdn.example.com/a.mkv");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_guangya_play_address_uses_the_embedded_file_id() {
+        let index = Mutex::new(StrmIndex::new(&[]));
+        let mapping = Mapping::new(&server(""));
+        let target = resolve_media(
+            &index,
+            &mapping,
+            "http://127.0.0.1:12366/playgy/1978453338882474069/ADA9B2B9/17661107102/Movie.mkv",
+        );
+        assert_eq!(target.kind, Kind::Pickcode);
+        assert_eq!(target.value, "1978453338882474069");
+
+        let other = resolve_media(
+            &index,
+            &mapping,
+            "http://127.0.0.1:12366/playgy/not-a-file/token/time/Movie.mkv",
+        );
+        assert_eq!(other.kind, Kind::Http);
     }
 
     #[test]

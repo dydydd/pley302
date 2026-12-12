@@ -69,11 +69,12 @@ function ServerAccounts({ port, tab, onTab, onServers, onSettings }) {
   }, [active.refresh]);
 
   const configured = connection.data?.configured;
-  return <ResourceState resource={connection} loading="正在读取管理配置…">{({ rules, bound_accounts }) => <>
-    <div className="metric-row metric-row--3">
+  return <ResourceState resource={connection} loading="正在读取管理配置…">{({ rules, bound_accounts, bound_guangya }) => <>
+    <div className="metric-row metric-row--4">
       <Metric label="正在播放" value={active.data?.streams ?? '—'} icon={Play} tone="sky" />
       <Metric label="正在观看的用户" value={active.data?.viewers ?? '—'} icon={Users} tone="emerald" />
       <Metric label="已绑定个人 115" value={bound_accounts ?? '—'} icon={Cloud} tone="violet" />
+      <Metric label="已绑定光鸭" value={bound_guangya ?? '—'} icon={Cloud} tone="amber" />
     </div>
     <div className="tab-strip">
       <nav aria-label="用户管理分类" className="tab-strip-nav">
@@ -102,7 +103,11 @@ function AccountsTable({ path, users, templates }) {
   const items = users.data?.items ?? [];
   const libraries = users.data?.libraries ?? [];
   const matches = items.filter((user) => user.username.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase())
-    && (bindingFilter === 'all' || Boolean(user.binding) === (bindingFilter === 'bound')));
+    && (bindingFilter === 'all'
+      || (bindingFilter === 'p115' && Boolean(user.binding))
+      || (bindingFilter === 'guangya' && Boolean(user.guangya_binding))
+      || (bindingFilter === 'bound' && Boolean(user.binding || user.guangya_binding))
+      || (bindingFilter === 'unbound' && !user.binding && !user.guangya_binding)));
   const pages = Math.max(1, Math.ceil(matches.length / 30));
   const current = Math.min(pages, page);
   const names = new Map(libraries.map((library) => [library.id, library.name]));
@@ -116,15 +121,15 @@ function AccountsTable({ path, users, templates }) {
           <input type="search" aria-label="搜索用户名" placeholder="搜索用户名…" value={filter}
             onChange={(event) => { setFilter(event.target.value); setPage(1); }} />
         </label>
-        <div className="segments" role="group" aria-label="筛选个人 115">
-          {[['all', '全部'], ['bound', '已绑定 115'], ['unbound', '未绑定']].map(([value, label]) => (
+        <div className="segments" role="group" aria-label="筛选个人网盘绑定">
+          {[['all', '全部'], ['p115', '115'], ['guangya', '光鸭'], ['unbound', '未绑定']].map(([value, label]) => (
             <button type="button" key={value} aria-pressed={bindingFilter === value}
               onClick={() => { setBindingFilter(value); setPage(1); }}>{label}</button>
           ))}
         </div>
         <small className="muted tabular">共 {matches.length} 个账号</small>
       </div>
-      {matches.length ? <Table label="媒体账号" columns={['用户名', '状态', '到期时间', '媒体库', '个人 115', '最近活动', '操作']}>
+      {matches.length ? <Table label="媒体账号" columns={['用户名', '状态', '到期时间', '媒体库', '个人 115', '个人光鸭', '最近活动', '操作']}>
         {matches.slice((current - 1) * 30, current * 30).map((user) => {
           const [status, tone] = stateOf(user);
           return <tr key={user.id}>
@@ -134,6 +139,8 @@ function AccountsTable({ path, users, templates }) {
             <td className="account-library-cell">{user.access.all_libraries ? '全部媒体库' : user.access.library_ids.map((id) => names.get(id) || '已移除的库').join('、') || '无'}</td>
             <td><Badge tone={user.binding ? 'success' : 'neutral'}>{user.binding ? '已绑定' : '待绑定'}</Badge>
               {user.binding?.folder && <small title={user.binding.folder}>{user.binding.folder}</small>}</td>
+            <td><Badge tone={user.guangya_binding ? 'success' : 'neutral'}>{user.guangya_binding ? '已绑定' : '待绑定'}</Badge>
+              {user.guangya_binding?.folder && <small title={user.guangya_binding.folder}>{user.guangya_binding.folder}</small>}</td>
             <td>{dateLabel(user.last_activity)}</td>
             <td>{user.editable ? <Button aria-label={'编辑 ' + user.username} onClick={() => setEditing(user)}>编辑</Button> : '—'}</td>
           </tr>;
@@ -181,7 +188,7 @@ function PermissionOptions({ permissions, onChange, disabled, expanded = false }
           onChange={(event) => set('remote_bitrate_kbps', event.target.value === '' ? null : Number(event.target.value))} />
       </Field>
     </div>
-    <small className="muted">转码、码率和并发限制由上游执行，115 直链由播放器直接访问。</small>
+    <small className="muted">转码、码率和并发限制由上游执行，网盘直链由播放器直接访问。</small>
   </details>;
 }
 
@@ -246,11 +253,18 @@ function AccountEditor({ path, user, templates, libraries, onClose, onSaved }) {
         </Field>
         <LibraryOptions access={access} libraries={libraries} onChange={setAccess} disabled={busy} />
         <PermissionOptions permissions={permissions} onChange={setPermissions} disabled={busy} />
-        {!creating && <div className="account-binding-summary">
-          <strong>个人 115</strong>
-          <Badge tone={user.binding ? 'success' : 'neutral'}>{user.binding ? '已绑定' : '待绑定'}</Badge>
-          {user.binding?.folder && <small>{user.binding.folder}</small>}
-        </div>}
+        {!creating && <>
+          <div className="account-binding-summary">
+            <strong>个人 115</strong>
+            <Badge tone={user.binding ? 'success' : 'neutral'}>{user.binding ? '已绑定' : '待绑定'}</Badge>
+            {user.binding?.folder && <small>{user.binding.folder}</small>}
+          </div>
+          <div className="account-binding-summary">
+            <strong>个人光鸭</strong>
+            <Badge tone={user.guangya_binding ? 'success' : 'neutral'}>{user.guangya_binding ? '已绑定' : '待绑定'}</Badge>
+            {user.guangya_binding?.folder && <small>{user.guangya_binding.folder}</small>}
+          </div>
+        </>}
         <Feedback>{error}</Feedback>
       </div>
       <footer><Button onClick={onClose} disabled={busy}>取消</Button>

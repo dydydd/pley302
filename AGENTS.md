@@ -1,10 +1,28 @@
-# AGENTS.md
+# 映渡 Yingdu 开发约定
 
 ## 项目
 
-- 映渡 Yingdu 是一个 Rust Edition 2024 的 Emby 和 Jellyfin 反代。后端在 `src/`，集成测试在 `tests/`，React 面板源码在 `frontend/src/`。
-- 修改前端源码后，执行 `pnpm --dir frontend run build` 并带上生成的 `assets/app.js`。Rust 构建会嵌入这个文件和 `assets/console.css`。
-- 保持已有 API 的 JSON 字段、上游兼容行为和 SQLite 数据可读性。需要调整 SQLite 结构时，新增 Diesel 迁移。勿提交真实 Cookie、令牌或本地配置。
+映渡是面向 Emby 和 Jellyfin 的播放网关，支持个人 115 或光鸭网盘播放，并提供用户面板和管理控制台。后端使用 Rust Edition 2024，面板使用 React。架构、播放分流和持久化约定见 [DESIGN.md](DESIGN.md)，运行和部署说明见 [README.md](README.md)。
+
+## 代码入口
+
+| 修改内容 | 入口 |
+| --- | --- |
+| 启动、配置与监听 | `src/main.rs`、`src/config.rs`、`src/admin.rs` |
+| 媒体反代、上游协议与路径映射 | `src/proxy.rs`、`src/upstream.rs`、`src/mapping.rs` |
+| 网盘查找、个人绑定与换链 | `src/resolver.rs`、`src/v115.rs`、`src/rapid115.rs`、`src/guangya.rs`、`src/portal/` |
+| 面板会话、媒体账号与本地数据 | `src/portal.rs`、`src/account_management.rs`、`src/library.rs`、`src/*_store.rs`、`src/schema.rs`、`migrations/` |
+| 求片、追剧日历与观影统计 | `src/media_requests.rs`、`src/media_automation.rs`、`src/watch.rs`、`src/watch_analytics.rs` |
+| React 页面、样式与构建 | `frontend/src/`、`assets/console.css`、`frontend/build.mjs` |
+| 代理与面板集成测试 | `tests/proxy.rs`、`tests/portal_features.rs` |
+
+## 修改要求
+
+- **协议与配置。** 保持已有 API 的 JSON 字段、枚举值、配置别名和上游兼容行为。迁移旧 YAML 时同时读取 `media_servers` 和 `emby_servers`。面板设置 API 继续使用 `emby_servers`。配置变更涉及用户填写方式时，同步检查初始化页面、后台设置和使用说明。
+- **播放与身份。** 修改播放分流时分别验证 Emby 的 `PlaybackInfo` 改写与 Jellyfin 的原生播放、转码和 WebSocket 转发。发放网盘直链前，以经上游核验的用户身份和条目权限为依据，并保留个人绑定和播放会话的隔离。
+- **SQLite。** 保持旧数据可读。表结构变更新增 Diesel `up.sql` 和 `down.sql`，同步更新 `src/schema.rs`，检查旧库升级和空库初始化。`YINGDU_DATABASE` 指定的 SQLite 同时保存站点设置、个人绑定、观影与求片等业务数据。
+- **前端。** 修改 `frontend/src/` 后，通过构建重生成 `assets/app.js` 并随源码一起提交。Rust 直接嵌入 JS 和 `assets/console.css`，CI 校验 JS 产物与源码一致。
+- **凭据。** 勿提交真实 Cookie、令牌、主机上的本地配置或数据库。用占位值和本地 mock 验证。API 和日志沿用现有脱敏处理。
 
 ## Rust 编码规则
 
@@ -27,4 +45,12 @@
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
+```
+
+前端有改动时，使用 Node.js 24 和 `frontend/package.json` 声明的 pnpm 版本执行以下命令，并检查产物差异。
+
+```sh
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend run build
+git diff -- assets/app.js
 ```

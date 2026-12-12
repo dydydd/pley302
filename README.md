@@ -24,9 +24,8 @@ docker run -d --name yingdu --restart unless-stopped \
 docker logs yingdu
 ```
 
-首次启动会在 `data/` 生成 `config.yaml` 和 `library.sqlite3`，并在启动日志输出初始管理员账号和随机密码。
-打开 `http://<部署主机>:15896/admin/login` 登录，在「服务器」添加容器可访问的 Emby 或 Jellyfin，然后保存并应用。
-管理密码、网盘凭据、TMDB 和 MoviePilot 等配置都可以在后台填写，保存后自动写回配置文件。
+首次启动会在 `data/` 创建 `library.sqlite3`。从启动日志复制初始化码，打开 `http://<部署主机>:15896/setup` 创建管理员。
+登录后，在「服务器」添加容器可访问的 Emby 或 Jellyfin，然后保存并应用。管理密码、网盘凭据、TMDB 和 MoviePilot 等设置都保存在同一个 SQLite 数据库。
 
 Compose 启动、同机访问上游、端口映射和升级步骤见 [Docker 部署指南](docs/docker.md)。
 
@@ -51,65 +50,13 @@ Compose 启动、同机访问上游、端口映射和升级步骤见 [Docker 部
 3. Jellyfin 保留原生 `PlaybackInfo`、会话 ID、字幕和转码决定。只有命中配置的直放或下载才由映渡接管。普通本地媒体、转码、字幕和 WebSocket 交给 Jellyfin。
 4. 其它请求转发给上游，响应体流式回传。
 
-映渡还提供 `/d/<path>` 直链和 `/r/<path>` 字节中转。115 模式下播放需要通过媒体条目校验个人账号。
+映渡还提供 `/d/<path>` 直链和 `/r/<path>` 字节中转。115 和光鸭模式下，播放都会先校验媒体条目与用户身份。
 
-## 配置文件示例
+## 管理后台配置
 
-日常配置直接在后台保存。已有的配置文件仍可用于启动，也可以用文件进行自动化部署。下面的路径以直接运行映渡为例，
-容器内的路径和上游地址见 [Docker 部署指南](docs/docker.md)。
-
-```yaml
-server:
-  host: 0.0.0.0
-  admin_port: 15896
-  admin_token: "换成你的令牌"
-  redirect_cache_ttl: 900      # 直链缓存多久
-  file_id_ttl: 0               # 0 表示目录索引长期保留
-  file_id_cache_file: /opt/yingdu/library.sqlite3
-  url_reuse_seconds: 60        # 刚换到的直链在这段时间内复用
-  url_share_limit: 2           # 115 对同一文件的并发开流很敏感
-  mediasources_cache_ttl: 3600
-  rewrite_cors_js: true        # 修补网页播放器的 crossorigin
-  verify_redirect: false       # 回 302 前先 HEAD 一下直链
-
-p115:
-  cookie: "UID=...; CID=...; SEID=...; KID=..."
-  user_agent: "..."            # 换直链时用的 UA；播放器的 UA 逐请求透传
-
-provider: 115                  # 115 或 guangya，二选一
-
-guangya:
-  refresh_token: ""            # 光鸭刷新令牌，服务自动续期
-  access_token: ""             # 可选，通常留空
-  client_id: aMe-8VSlkrbQXpUR
-  user_agent: "..."
-  api: https://api.guangyapan.com
-  account_api: https://account.guangyapan.com
-  timeout: 20
-
-media_servers:
-  - name: Emby
-    kind: emby
-    host: http://127.0.0.1:7539
-    proxy_port: 8096
-    switch: true
-    playback_lines:
-      - name: 主线路
-        address: https://media.example.com
-      - name: 备用线路
-        address: https://backup.example.com
-    filepath_mapping: /CloudNAS/CloudDrive/115open/emby => /emby
-    local_filepath: ""
-    direct_path: ""
-    library_roots: /root/media   # 扫这里的 .strm，按文件名还原路径
-    strm_link: true              # 读 .strm 里那一行地址；false 则 .strm 当普通路径
-  - name: Jellyfin
-    kind: jellyfin
-    host: http://127.0.0.1:8097/jellyfin    # 保留 Jellyfin 设置的基础 URL，可省略子路径
-    proxy_port: 8098
-    switch: true
-    filepath_mapping: /mnt/cloud/115 => /emby
-```
+- 在「服务器」选择 Emby 或 Jellyfin，填写上游地址和代理端口。上游启用了基础 URL 时，地址保留对应子路径。
+- 在「网盘」选择 115 或光鸭，填写提供媒体源的主号凭据。
+- 在「设置」调整管理入口、外部集成和缓存。SQLite 路径由部署时的 `YINGDU_DATABASE` 决定。
 
 `filepath_mapping` 一行一个 `a => b`，按最长前缀匹配。`a` 取上游 `PlaybackInfo` 返回的媒体源路径前缀，`b` 可以是当前网盘里的路径、
 `pickcode:xxx`，或者一个 `https://` 地址（如 OpenList），后者直接 302 过去。
@@ -122,28 +69,45 @@ media_servers:
 
 播放时，代理向上游核验媒体用户身份和条目访问权限，用秒传把影片放入用户自己的 115 目录，
 再从该账号生成 302 直链。未绑定的用户请求 115 播放会收到 403。通过 `/d/` 或 `/r/` 按路径直接请求 115 文件也会收到 403。
-秒传文件命名为 `pley302-<文件标识哈希>.<原扩展名>`。秒传关系保存在 SQLite，重启后可以复用。
+秒传文件命名为 `pley302-<文件标识哈希>-<时间戳>.<原扩展名>`。同一登录令牌复用同一份副本，
+只有新设备（新令牌）才生成新副本，既避免一次播放因探测、拖动产生多个文件，也让不同设备可以同时观看同一影片。
 对于不支持 `GET /Users/Me` 的 Emby，请在播放器里通过当前代理重新登录一次，以便代理在播放时用 `/Users/{Id}` 核验令牌。
 
 从旧版升级时，已由用户扫码绑定的账号可继续使用。旧配置里的
 `p115.rapid_upload`、`user_115` 和 `user_115_by_name` 会被忽略，原先使用共用或管理员分配账号的用户需扫码绑定。
 
+## 使用个人光鸭账号播放
+
+在管理控制台「网盘」把来源选为光鸭（来源只由管理员切换，用户端不能自行选择），然后在「主号登录」用光鸭 App 扫码或手机号验证码登录主号；也可以直接填入主号的 `refresh_token`。最后把媒体库路径映射到主号目录。
+已有 `.strm` 若指向 `/playgy/<文件 ID>/...`，映渡会直接取其中的文件 ID，不需要额外填写路径替换；播放器应连接映渡代理，而不是直接访问 `.strm` 里的旧地址。
+普通用户进入用户面板「我的」，可以用光鸭 App 扫码，也可以输入手机号和短信验证码登录自己的账号，再选择接收转存文件的目录。
+凭证、目录和秒传映射都保存在服务端 SQLite。服务每 10 分钟刷新一次主号和已绑定用户的 token；播放遇到 401 时仍会即时续期。
+主号令牌仍然必需：它负责检索源文件并读取秒传所需的文件大小、MD5 与 GCID。
+
+播放时，主号先按路径定位源文件并读取文件大小、MD5 与 GCID；服务调用光鸭资源中心把文件秒传到该用户选择的目录，
+并在文件名中附加时间戳，然后用用户自己的 access_token 生成 302 直链。同一登录令牌复用同一份副本，
+新设备才会新增副本；换服务器后只要媒体用户名不变，仍命中同一绑定。
+未绑定光鸭的用户请求播放会收到 403，不会借用主号；绑定后流量和直链都走用户自己的账号。
+解除绑定会同时删除该用户的转存映射。
+
 ## 从源码运行
 
 ```bash
 cargo build --locked --release
-./target/release/yingdu /opt/yingdu/config.yaml   # 或者 YINGDU_CONFIG=...
+./target/release/yingdu
+# 可选：YINGDU_DATABASE=/opt/yingdu/library.sqlite3 ./target/release/yingdu
 ```
 
 systemd 单元见 [`deploy/yingdu.service`](deploy/yingdu.service)。
-配置文件不存在时，源码运行方式也会生成初始密码，并在启动终端输出。systemd 可用 `journalctl -u yingdu` 查看首次启动的日志。
-若首次启动时默认管理端口已被占用，可通过 `YINGDU_ADMIN_PORT` 指定初始化端口。后续从后台「设置」修改。
+默认数据库是工作目录下的 `library.sqlite3`。通过终端输出的初始化码在 `/setup` 创建管理员。systemd 可用 `journalctl -u yingdu` 查看日志。
+若默认管理端口已被占用，初始化期间可通过 `YINGDU_ADMIN_PORT` 指定端口。初始化完成后从后台「设置」修改。
 
 ## 从 pley302 升级
 
-- 直接使用旧配置和原数据库路径。旧的 `emby_servers`、`PLEY302_CONFIG`、`PLEY302_TMDB_TOKEN` 仍可读取，新配置使用 `media_servers` 和 `YINGDU_*`。Docker 沿用原 `/data` 挂载。
+- 升级前备份旧 YAML 和数据库。首次升级会将旧设置导入原 SQLite，可继续使用原管理员账号。未设置本地管理员的旧部署可在 `/setup` 创建。
+- 默认从工作目录的 `config.yaml` 导入。旧配置位于其他位置时，可在首次升级时传入旧路径参数，或使用 `YINGDU_CONFIG`（兼容 `PLEY302_CONFIG`）。旧 YAML 的 `emby_servers` 和 `media_servers` 均可导入。
 - 缺少 `kind` 的旧线路默认按 Emby 处理。旧配置中名为 `pley` 或明确标记为 `kind: pley` 的线路保留在后台并停用。若给 Pley 线路起过其他名字，请在后台改用 Emby 或 Jellyfin 的上游地址。映渡会拒绝旧 Pley 登录令牌。
-- 保留既有 Emby 上游地址和 SQLite 文件即可沿用用户数据。若更换 systemd 安装目录，请让相对数据库路径继续指向原文件，或在 `server.file_id_cache_file` 填原数据库的绝对路径。迁移到另一台上游时，每台服务的用户 ID 和数据分别管理。
+- 确认后台设置和用户数据都已迁移后，可移走旧 YAML 并移除旧的配置路径参数。若原数据库位于非默认路径，先将 `YINGDU_DATABASE` 指向原 SQLite。Docker 部署沿用原 `/data` 挂载。
 - Jellyfin 使用独立的反代端口，先在「服务器」选择 Jellyfin，再填写上游地址。上游启用了基础 URL 时，地址保留 `/jellyfin` 等子路径。前置反代需要支持 WebSocket。如需 Jellyfin 识别客户端真实 IP，在 Jellyfin 的 Known Proxies 中添加映渡的连接 IP。
 
 ## 用户面板与管理控制台
@@ -156,8 +120,8 @@ pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend run build
 ```
 
-- 媒体用户通过 `/` 或 `/portal` 用 Emby 或 Jellyfin 账号登录。只有一个启用的媒体服务器时，登录页直接使用该服务器。本地管理员通过 `/admin/login` 登录，用户名为 `server.admin_username`（默认 `admin`），密码为 `server.admin_token`。
-- 管理员在「服务器 → 编辑」的「面板管理员用户名」里按行授权媒体账号，也可以配置 `media_servers[].portal_admins`。用户名需与该服务器上的账号大小写一致。管理权限按服务器配置，授权后进入 `/admin` 并可切换回用户面板。
+- 媒体用户通过 `/` 或 `/portal` 用 Emby 或 Jellyfin 账号登录。只有一个启用的媒体服务器时，登录页直接使用该服务器。本地管理员通过 `/admin/login` 登录，使用初始化时设置的用户名和密码。
+- 管理员在「服务器 → 编辑」的「面板管理员用户名」里按行授权媒体账号。用户名需与该服务器上的账号大小写一致。管理权限按服务器配置，授权后进入 `/admin` 并可切换回用户面板。
 - 「观影记录」汇总经此代理上报的播放事件。观看时长根据播放进度和经过时间累计，暂停和向前拖进度不会把整段跳跃计入。历史从启用后开始记录。
 - 「求片」提供 TMDB 趋势、电影、电视剧和搜索。管理员在「设置 → 访问与求片」填入 TMDB v3 API Key 或 API 读取令牌，也可以设置 `YINGDU_TMDB_TOKEN`。用户可以查看自己的求片状态，管理员在「求片管理」填写处理结果和说明。
 - 首页按登录账号的媒体库权限读取电影、剧集收录数和最近入库海报。点海报查看影片详情、TMDB 资料及在库状态。收藏保存在本地 SQLite，可在「我的收藏」按类型浏览。
@@ -165,7 +129,7 @@ pnpm --dir frontend run build
 - 全站求片列表可加入进行中的工单。同片提交会加入现有工单，管理端可按支持人数排序。审核、入库及驳回通知会送达发起人与支持者。管理员可在「全站公告」发布站内公告。
 - 「观影统计」展示全站数据，「实时日志」通过 SSE 推送最近 1,000 条服务日志，默认显示全部级别，并提供级别标签及详细视图。日志明细包含时间、来源、代码位置和脱敏字段。`RUST_LOG` 控制终端输出级别。反代管理端口时保留 SSE 流式响应并关闭响应缓冲。
 
-`server.file_id_cache_file` 指向包含个人绑定和记录的数据库，备份时保留该文件。若改用新路径，服务会打开新数据库。
+备份 SQLite 时保留站点设置、个人绑定和业务记录。迁移部署时将 `YINGDU_DATABASE` 指向迁移后的数据库。
 
 ## 求片订阅与追剧日历
 
@@ -182,7 +146,7 @@ pnpm --dir frontend run build
 支持 Emby 和 Jellyfin。开户和媒体库权限会直接写入上游，修改权限时保留该账号的其他上游策略。
 可注册账号、设置或续期到期时间。开户模板可保存常用的有效天数、媒体库、远程访问、播放、下载、转码、转封装、并发路数和远程流媒体码率。
 也可以从现有普通用户复制媒体库和这些权限，再按需调整。并发、码率和转码设置由上游媒体服务执行。
-「用户管理」的账号列表可按个人 115 绑定状态筛选，并显示每位用户的播放目录。
+「用户管理」的账号列表可按个人 115 或光鸭绑定状态筛选，并显示每位用户的播放目录。
 管理员账号的权限由上游维护。开户模板只保存规则，密码由管理员在开户时填写。
 
 到期后，账号无法通过映渡 登录或发起新播放，已有用户面板会话也会在后续请求中失效。
@@ -192,7 +156,7 @@ pnpm --dir frontend run build
 允许列表留空时，未命中拦截的 UA 可继续播放。规则适用于新的代理播放请求。
 
 新保存的管理密钥写入对应服务器的 `management_api_key` 字段，在面板中仅显示配置状态。已有 SQLite 密钥可继续使用。
-到期时间、UA 规则和开户模板保存在 `server.file_id_cache_file` 指向的 SQLite 中。
+到期时间、UA 规则和开户模板保存在 SQLite 中。
 
 ### 实时播放
 
@@ -218,7 +182,7 @@ pnpm --dir frontend run build
 1. **目录没列过** → 列一次（一次请求拿到整目录的子项，之后同目录的文件都不再问）。
 2. **已列出的目录找不到路径** → 把那一级目录重新列一次，用 115 的答案纠正树（新文件补进来，删掉的条目一起去掉），然后重试一次。真正不存在的路径会记在 `absent` 里，`relist_guard_seconds`（默认 30 秒）内不再重复列同一个目录。
 
-所以一个路径的开销是一次性的：第一次 N 次列目录，之后每次都是几条索引读取（≈5 µs）。重启不影响，索引就在 `file_id_cache_file` 那个文件里。
+所以一个路径的开销是一次性的：第一次 N 次列目录，之后每次都是几条索引读取（≈5 µs）。重启不影响，索引保存在 SQLite 中。
 
 `/api/v1/health` 里的 `counters` 能看出这些：`listings` 实际发出去的列目录请求、`listing_hits`/`index_hits` 命中、`mints` 换链次数、`url_hits` 直链缓存命中、`refreshes` 因为失败而重建索引的次数。
 

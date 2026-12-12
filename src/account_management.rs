@@ -147,9 +147,11 @@ async fn accounts(
     let token = runtime.management_key(server)?;
     let rules = db.agent_rules(host).map_err(ApiError::storage)?;
     let bound_accounts = db.personal_binding_count(host).map_err(ApiError::storage)?;
-    Ok(Json(
-        json!({"configured":!token.is_empty(), "rules":rules, "bound_accounts":bound_accounts}),
-    ))
+    let bound_guangya = db
+        .personal_guangya_binding_count()
+        .map_err(ApiError::storage)?;
+    Ok(Json(json!({"configured":!token.is_empty(), "rules":rules,
+            "bound_accounts":bound_accounts, "bound_guangya":bound_guangya})))
 }
 
 async fn list(
@@ -172,16 +174,33 @@ async fn list(
         .iter()
         .map(|binding| (binding.user_id.as_str(), binding))
         .collect();
+    let guangya = db.personal_guangya_bindings().map_err(ApiError::storage)?;
+    let guangya_by_id: HashMap<_, _> = guangya
+        .iter()
+        .map(|(name, id, folder)| (id.as_str(), (name.as_str(), folder.as_str())))
+        .collect();
+    let guangya_by_name: HashMap<_, _> = guangya
+        .iter()
+        .map(|(name, _, folder)| (name.as_str(), (name.as_str(), folder.as_str())))
+        .collect();
     let items = items
         .into_iter()
         .filter_map(|user| {
             let id = normalize_user_id(&user.id)?;
+            let name = normalize_username(&user.name);
+            let guangya_binding = guangya_by_id.get(id.as_str()).or_else(|| {
+                name.as_deref()
+                    .and_then(|name| guangya_by_name.get(name))
+            });
             Some(
                 json!({"id":user.id, "username":user.name, "is_admin":protected(&user, server),
             "disabled":user.is_disabled(), "editable":user.editable() && !protected(&user, server),
             "expire_at":dates.get(&id), "last_activity":user.last_activity_date,
             "access":user.access(), "permissions":user.permissions(),
-            "binding":bindings.get(id.as_str())}),
+            "binding":bindings.get(id.as_str()),
+            "guangya_binding":guangya_binding.map(|(name, folder)| json!({
+                "username":name, "folder":folder
+            }))}),
             )
         })
         .collect::<Vec<_>>();

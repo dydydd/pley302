@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use reqwest::{Method, RequestBuilder};
+use sha1::{Digest, Sha1};
 
 use crate::config::{MediaServer, MediaServerKind, normalize_user_id, normalize_username};
 
@@ -246,6 +247,35 @@ pub fn device_id_from(
     String::new()
 }
 
+/// A stable key for one player session.
+///
+/// The access token is minted per device login, so it survives clients that
+/// rotate `DeviceId` on every range request while still separating two devices
+/// that watch the same file at once. Hashed so the token never reaches logs or
+/// the database. Falls back to explicit play/device ids and finally the agent.
+pub fn playback_session(
+    query: &HashMap<String, String>,
+    token: &str,
+    device: &str,
+    agent: &str,
+) -> String {
+    if !token.is_empty() {
+        let digest = Sha1::digest(token.as_bytes());
+        return format!("t-{:x}", digest)[..18].to_string();
+    }
+    for name in ["PlaySessionId", "playSessionId", "play_session_id"] {
+        if let Some(value) = query.get(name)
+            && !value.is_empty()
+        {
+            return format!("p-{value}");
+        }
+    }
+    if !device.is_empty() {
+        return device.to_string();
+    }
+    agent.to_string()
+}
+
 pub fn media_source_path(source: &Value) -> String {
     source
         .get("Path")
@@ -323,8 +353,16 @@ pub fn rewrite_playback_info(
         map.insert("IsRemote".into(), Value::Bool(true));
         map.insert("SupportsDirectPlay".into(), Value::Bool(true));
         map.insert("SupportsDirectStream".into(), Value::Bool(true));
+        map.insert("SupportsTranscoding".into(), Value::Bool(false));
         map.insert("RequiresOpening".into(), Value::Bool(false));
         map.insert("RequiresClosing".into(), Value::Bool(false));
+        for field in [
+            "TranscodingUrl",
+            "TranscodingContainer",
+            "TranscodingSubProtocol",
+        ] {
+            map.remove(field);
+        }
     }
     out
 }
@@ -389,18 +427,39 @@ impl PlaybackRequest<'_> {
         }
         let url = server.upstream_url(&format!("/Items/{item}/PlaybackInfo"));
         let mut request = http.request(method.clone(), url);
+        let token = api_key_from(query, headers);
         request = if server.kind() == MediaServerKind::Jellyfin {
             request.query(query)
         } else {
             request.query(&params)
         }
         .timeout(std::time::Duration::from_secs(60));
+        // Emby Web sends its token in the query string on PlaybackInfo. Only a
+        // few parameters are forwarded, so re-attach the token as a header or
+        // the upstream answers 401 and the item page shows a login error.
+        let mut auth_set = false;
+        if !token.is_empty() {
+            if server.kind() == MediaServerKind::Jellyfin {
+                let has_authorization = headers
+                    .get("authorization")
+                    .is_some_and(|value| authorization_token(value).is_some());
+                if !has_authorization {
+                    request =
+                        request.header("authorization", format!(r#"MediaBrowser Token="{token}""#));
+                    auth_set = true;
+                }
+            } else {
+                request = request.header("x-emby-token", &token);
+                auth_set = true;
+            }
+        }
         for (name, value) in headers {
             let lowered = name.to_ascii_lowercase();
             if matches!(
                 lowered.as_str(),
                 "content-length"
                     | "content-type"
+                    | "accept-encoding"
                     | "connection"
                     | "keep-alive"
                     | "proxy-authenticate"
@@ -410,6 +469,19 @@ impl PlaybackRequest<'_> {
                     | "transfer-encoding"
                     | "upgrade"
             ) {
+                continue;
+            }
+            // The token was just attached from the query string; forwarding the
+            // original header as well would send a duplicated, invalid value.
+            if auth_set
+                && matches!(
+                    lowered.as_str(),
+                    "x-emby-token"
+                        | "x-mediabrowser-token"
+                        | "x-emby-authorization"
+                        | "authorization"
+                )
+            {
                 continue;
             }
             request = request.header(name, value);
@@ -459,7 +531,12 @@ mod tests {
     use serde_json::json;
 
     fn info() -> Value {
-        json!({"MediaSources": [{"Id": "src-1", "Path": "/mnt/115/Media/x.mkv", "Container": "mkv"}]})
+        json!({"MediaSources": [{
+            "Id": "src-1",
+            "Path": "/mnt/115/Media/x.mkv",
+            "Container": "mkv",
+            "TranscodingUrl": "/videos/42/master.m3u8"
+        }]})
     }
 
     #[test]
@@ -468,6 +545,8 @@ mod tests {
         let source = &out["MediaSources"][0];
         assert_eq!(source["Protocol"], "Http");
         assert_eq!(source["IsRemote"], true);
+        assert_eq!(source["SupportsTranscoding"], false);
+        assert!(source.get("TranscodingUrl").is_none());
         let path = source["Path"].as_str().unwrap();
         assert!(path.starts_with("http://proxy/videos/42/stream?"));
         assert!(path.contains("MediaSourceId=src-1"));
@@ -521,5 +600,31 @@ mod tests {
         let mut query = HashMap::new();
         query.insert("DeviceId".to_string(), "dev-1".to_string());
         assert_eq!(device_id_from(&query, &HashMap::new()), "dev-1");
+    }
+
+    #[test]
+    fn a_session_survives_a_rotating_device_id() {
+        let mut first = HashMap::new();
+        first.insert("DeviceId".to_string(), "cli-e".to_string());
+        let mut second = HashMap::new();
+        second.insert("DeviceId".to_string(), "cli-f".to_string());
+        let one = playback_session(&first, "token-a", "cli-e", "ua");
+        let two = playback_session(&second, "token-a", "cli-f", "ua");
+        assert_eq!(one, two);
+        assert_ne!(one, playback_session(&first, "token-b", "cli-e", "ua"));
+        assert!(one.starts_with("t-"));
+        assert!(!one.contains("token-a"));
+    }
+
+    #[test]
+    fn a_session_falls_back_without_a_token() {
+        let mut query = HashMap::new();
+        query.insert("PlaySessionId".to_string(), "play-1".to_string());
+        assert_eq!(playback_session(&query, "", "dev-1", "ua"), "p-play-1");
+        assert_eq!(
+            playback_session(&HashMap::new(), "", "dev-1", "ua"),
+            "dev-1"
+        );
+        assert_eq!(playback_session(&HashMap::new(), "", "", "ua"), "ua");
     }
 }

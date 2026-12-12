@@ -14,7 +14,15 @@ const platforms = {
 };
 
 export function Account({ profile, onProfile, load }) {
+  const guangya = profile.provider === 'guangya';
+  const driveName = guangya ? '光鸭' : '115';
+  const prefix = guangya ? '/guangya' : '/115';
   const [platform, setPlatform] = useState('web');
+  const [loginMode, setLoginMode] = useState('qr');
+  const [phone, setPhone] = useState('');
+  const [code, setCode] = useState('');
+  const [sms, setSms] = useState(null);
+  const [smsCooldown, setSmsCooldown] = useState(0);
   const [qr, setQr] = useState(null);
   const [folders, setFolders] = useState(null);
   const [confirm, setConfirm] = useState(false);
@@ -22,6 +30,7 @@ export function Account({ profile, onProfile, load }) {
   const [feedback, setFeedback] = useState(null);
   const stream = useRef(null);
   const timer = useRef(null);
+  const smsTimer = useRef(null);
   const folderHeading = useRef(null);
   const account = profile.account;
 
@@ -32,20 +41,33 @@ export function Account({ profile, onProfile, load }) {
       controller.abort();
       stream.current?.abort();
       clearTimeout(timer.current);
+      clearInterval(smsTimer.current);
     };
   }, [load, onProfile]);
 
-  function cancel() {
+  function resetQr() {
     stream.current?.abort();
     clearTimeout(timer.current);
     setQr(null);
     setFolders(null);
-    setBusy(false);
     setFeedback(null);
   }
 
-  function begin() {
-    cancel();
+  function cancel() {
+    resetQr();
+    clearInterval(smsTimer.current);
+    setSms(null);
+    setSmsCooldown(0);
+    setCode('');
+    setBusy(false);
+  }
+
+  function begin(keepSms = false) {
+    if (keepSms) {
+      resetQr();
+    } else {
+      cancel();
+    }
     const controller = new AbortController();
     stream.current = controller;
     return controller.signal;
@@ -55,16 +77,80 @@ export function Account({ profile, onProfile, load }) {
     setFeedback({ message, tone });
   }
 
+  function switchMode(mode) {
+    if (mode === loginMode) return;
+    cancel();
+    setLoginMode(mode);
+  }
+
+  function startCooldown(seconds) {
+    clearInterval(smsTimer.current);
+    setSmsCooldown(seconds);
+    smsTimer.current = setInterval(() => {
+      setSmsCooldown((value) => {
+        if (value <= 1) {
+          clearInterval(smsTimer.current);
+          return 0;
+        }
+        return value - 1;
+      });
+    }, 1000);
+  }
+
+  async function sendSms() {
+    const signal = begin(true);
+    setBusy(true);
+    inform('正在发送短信验证码…');
+    try {
+      const reply = await load('/guangya/sms', { method: 'POST', body: { phone }, signal });
+      if (signal.aborted) return;
+      setSms({ attempt: reply.attempt });
+      startCooldown(60);
+      inform('验证码已发送，请查看手机短信。', 'success');
+    } catch (error) {
+      if (!signal.aborted) inform(error.message, 'error');
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  }
+
+  async function loginWithSms() {
+    if (!sms?.attempt) return inform('请先获取短信验证码', 'error');
+    const signal = begin(true);
+    setBusy(true);
+    inform('正在验证手机号…');
+    try {
+      const reply = await load('/guangya/sms/login', {
+        method: 'POST', body: { attempt: sms.attempt, code }, signal,
+      });
+      if (signal.aborted) return;
+      if (reply.status === 'choose_folder') {
+        setSms(null);
+        setCode('');
+        setFolders({});
+        return readFolders(signal);
+      }
+      inform('登录没有完成，请重新获取验证码。', 'error');
+    } catch (error) {
+      if (!signal.aborted) inform(error.message, 'error');
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  }
+
   async function startQr() {
     const signal = begin();
     setBusy(true);
     inform('正在获取二维码…');
     try {
-      const reply = await load('/115/qr?' + new URLSearchParams({ platform }), { method: 'POST', signal });
+      const reply = guangya
+        ? await load('/guangya/qr', { method: 'POST', signal })
+        : await load('/115/qr?' + new URLSearchParams({ platform }), { method: 'POST', signal });
       if (signal.aborted) return;
-      const label = Object.values(platforms).find((items) => items[platform])[platform];
-      setQr({ src: 'data:image/png;base64,' + reply.image, label });
-      inform('使用 115 App 扫描二维码，并确认「' + label + '」登录。');
+      const label = guangya ? '光鸭' : Object.values(platforms).find((items) => items[platform])[platform];
+      setQr({ src: guangya ? reply.image : 'data:image/png;base64,' + reply.image, label, code: reply.user_code });
+      inform(guangya ? '使用光鸭 App 扫描二维码，并在手机上确认登录。'
+        : '使用 115 App 扫描二维码，并确认「' + label + '」登录。');
       const deadline = Date.now() + reply.expires_in * 1000;
       timer.current = setTimeout(() => pollQr(signal, reply.attempt, deadline), 2300);
     } catch (error) {
@@ -82,7 +168,7 @@ export function Account({ profile, onProfile, load }) {
     }
     if (Date.now() >= deadline) return expire();
     try {
-      const reply = await load('/115/qr/poll?' + new URLSearchParams({ attempt }), { method: 'POST', signal });
+      const reply = await load(prefix + '/qr/poll?' + new URLSearchParams({ attempt }), { method: 'POST', signal });
       if (signal.aborted) return;
       if (reply.status === 'expired') return expire();
       if (reply.status === 'choose_folder') {
@@ -104,7 +190,7 @@ export function Account({ profile, onProfile, load }) {
     setBusy(true);
     inform('正在打开播放目录…');
     try {
-      await load('/115/folders/open', { method: 'POST', signal });
+      await load(prefix + '/folders/open', { method: 'POST', signal });
       if (signal.aborted) return;
       setFolders({});
       await readFolders(signal);
@@ -119,7 +205,7 @@ export function Account({ profile, onProfile, load }) {
     setBusy(true);
     inform('正在读取网盘目录…');
     try {
-      const response = await load('/115/folders', step ? {
+      const response = await load(prefix + '/folders', step ? {
         method: 'POST', body: { revision: folders.revision, ...step }, signal,
       } : { signal });
       if (signal.aborted) return;
@@ -141,7 +227,7 @@ export function Account({ profile, onProfile, load }) {
     setBusy(true);
     inform('正在保存播放目录…');
     try {
-      await load('/115/folders/save', { method: 'POST', body: { revision: folders.revision }, signal });
+      await load(prefix + '/folders/save', { method: 'POST', body: { revision: folders.revision }, signal });
       if (signal.aborted) return;
       setFolders(null);
       onProfile(await load('/me', { signal }));
@@ -160,7 +246,7 @@ export function Account({ profile, onProfile, load }) {
     const signal = begin();
     setBusy(true);
     try {
-      await load('/115', { method: 'DELETE', signal });
+      await load(prefix, { method: 'DELETE', signal });
       if (signal.aborted) return;
       setConfirm(false);
       onProfile(await load('/me', { signal }));
@@ -176,7 +262,8 @@ export function Account({ profile, onProfile, load }) {
   const folderLabel = account?.folder ? account.folder.split('/').filter(Boolean).pop() || '/' : '未设置';
 
   return <>
-    <PageHeading eyebrow="ACCOUNT" title="我的账户" description="管理个人账号信息与 115 网盘播放目录绑定。" />
+    <PageHeading eyebrow="ACCOUNT" title="我的账户"
+      description={'管理个人账号信息与 ' + driveName + ' 网盘播放目录绑定。'} />
 
     {!folders && !confirm && feedback && <div className="workspace-feedback">{message}</div>}
 
@@ -189,7 +276,7 @@ export function Account({ profile, onProfile, load }) {
               <h2>{profile.username}</h2>
               <div className="actions">
                 <Badge tone="info">{profile.role === 'admin' ? '管理员' : '标准用户'}</Badge>
-                <Badge tone={account ? 'success' : 'neutral'}>{account ? '115 已绑定' : '未绑定 115'}</Badge>
+                <Badge tone={account ? 'success' : 'neutral'}>{account ? driveName + ' 已绑定' : '未绑定 ' + driveName}</Badge>
               </div>
             </div>
           </div>
@@ -202,12 +289,12 @@ export function Account({ profile, onProfile, load }) {
         </div>
       </section>
 
-      <Panel title="115 播放账号" actions={<Badge tone={account ? 'success' : 'warning'}>{account ? '已就绪' : '待绑定'}</Badge>}>
+      <Panel title={driveName + ' 播放账号'} actions={<Badge tone={account ? 'success' : 'warning'}>{account ? '已就绪' : '待绑定'}</Badge>}>
         <div className="panel-body account-drive-body">
           <div className="account-drive-row">
             <div>
               <span className="muted">当前播放目录</span>
-              <p className="account-folder-value">{account ? account.folder : '尚未绑定 115 播放账号，请在下方扫码完成绑定。'}</p>
+              <p className="account-folder-value">{account ? account.folder : '尚未绑定 ' + driveName + ' 播放账号，请在下方扫码完成绑定。'}</p>
             </div>
             <div className="actions">
               <Button variant={account ? 'primary' : 'default'} icon={FolderOpen} onClick={openFolders} disabled={!account || busy}>
@@ -220,29 +307,63 @@ export function Account({ profile, onProfile, load }) {
           <div className="form-divider" />
 
           <div className="account-bind-section">
-            <div className="account-bind-controls">
-              <div>
-                <h3>{account ? '换绑 / 重新扫码' : '扫码绑定 115'}</h3>
-                <p className="muted">选择对应的 115 登录端，生成二维码后使用 115 App 扫码确认。</p>
-              </div>
-              <div className="account-bind-form">
-                <Field label="115 登录端"><SelectMenu value={platform} groups={platforms} disabled={busy} onChange={(value) => {
-                  if (value === platform) return;
-                  setPlatform(value);
-                  if (qr) {
-                    cancel();
-                    inform('已切换登录端，请重新获取二维码。');
-                  }
-                }} /></Field>
-                <Button variant={account ? 'default' : 'primary'} icon={QrCode} onClick={startQr} disabled={busy}>
-                  {account ? '重新扫码绑定' : '获取登录二维码'}
-                </Button>
-              </div>
-            </div>
-            {qr && <div className="qr-box">
-              <img src={qr.src} alt={qr.label + '登录二维码'} width="180" height="180" />
-              <Button variant="ghost" onClick={cancel}>取消扫码</Button>
+            {guangya && <div className="actions" style={{ marginBottom: 12 }}>
+              <Button variant={loginMode === 'qr' ? 'primary' : 'ghost'} onClick={() => switchMode('qr')} disabled={busy}>扫码登录</Button>
+              <Button variant={loginMode === 'phone' ? 'primary' : 'ghost'} onClick={() => switchMode('phone')} disabled={busy}>手机号登录</Button>
             </div>}
+
+            {(!guangya || loginMode === 'qr') && <>
+              <div className="account-bind-controls">
+                <div>
+                  <h3>{account ? '换绑 / 重新扫码' : '扫码绑定 ' + driveName}</h3>
+                  <p className="muted">{guangya
+                    ? '生成光鸭登录二维码，用光鸭 App 扫码确认后选择接收转存文件的目录。'
+                    : '选择对应的 115 登录端，生成二维码后使用 115 App 扫码确认。'}</p>
+                </div>
+                <div className="account-bind-form">
+                  {!guangya && <Field label="115 登录端"><SelectMenu value={platform} groups={platforms} disabled={busy} onChange={(value) => {
+                      if (value === platform) return;
+                      setPlatform(value);
+                      if (qr) {
+                        cancel();
+                        inform('已切换登录端，请重新获取二维码。');
+                      }
+                    }} /></Field>}
+                  <Button variant={account ? 'default' : 'primary'} icon={QrCode} onClick={startQr} disabled={busy}>
+                    {account ? '重新扫码绑定' : '获取登录二维码'}
+                  </Button>
+                </div>
+              </div>
+              {qr && <div className="qr-box">
+                <img src={qr.src} alt={qr.label + '登录二维码'} width="180" height="180" />
+                {qr.code && <p className="muted">确认码：<strong>{qr.code}</strong></p>}
+                <Button variant="ghost" onClick={cancel}>取消扫码</Button>
+              </div>}
+            </>}
+
+            {guangya && loginMode === 'phone' && <>
+              <div className="account-bind-controls">
+                <div>
+                  <h3>{account ? '换绑 / 手机号登录' : '手机号登录光鸭'}</h3>
+                  <p className="muted">输入手机号获取短信验证码，验证后选择接收转存文件的目录。</p>
+                </div>
+                <div className="account-bind-form">
+                  <Field label="手机号"><input value={phone} inputMode="tel" autoComplete="tel"
+                    placeholder="+86 13800000000" disabled={busy}
+                    onChange={(event) => setPhone(event.target.value)} /></Field>
+                  <Button variant={sms?.attempt ? 'default' : 'primary'} onClick={sendSms}
+                    disabled={busy || !phone.trim() || smsCooldown > 0}>
+                    {smsCooldown > 0 ? smsCooldown + 's 后可重发' : sms?.attempt ? '重新发送验证码' : '发送验证码'}
+                  </Button>
+                </div>
+              </div>
+              {sms?.attempt && <div className="account-bind-form" style={{ marginTop: 12 }}>
+                <Field label="短信验证码"><input value={code} inputMode="numeric" autoComplete="one-time-code"
+                  maxLength={8} placeholder="请输入验证码" disabled={busy}
+                  onChange={(event) => setCode(event.target.value.replace(/\D/g, ''))} /></Field>
+                <Button variant="primary" onClick={loginWithSms} disabled={busy || !code}>验证并登录</Button>
+              </div>}
+            </>}
           </div>
         </div>
       </Panel>
@@ -270,6 +391,6 @@ export function Account({ profile, onProfile, load }) {
         <Button variant="primary" onClick={saveFolder} disabled={busy || !folders.revision}>使用这个目录</Button></footer>
     </Modal>}
     {confirm && <Confirm title="解除绑定" action="解除绑定" busy={busy} onClose={() => { setConfirm(false); setFeedback(null); }} onConfirm={unbind}
-      message={<><p>解除此 115 播放账号和已选播放目录的绑定？</p>{message}</>} />}
+      message={<><p>解除此 {driveName} 播放账号和已选播放目录的绑定？</p>{message}</>} />}
   </>;
 }

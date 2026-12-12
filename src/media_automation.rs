@@ -691,7 +691,7 @@ mod tests {
             management_api_key: Some("emby-test".into()),
             ..MediaServer::default()
         });
-        let runtime = Runtime::new(Default::default(), config.clone()).unwrap();
+        let runtime = Runtime::test_with_config(config.clone()).unwrap();
         let tmdb = runtime.tmdb().with_origin(&host);
         let db = runtime.library();
         let app = admin::app(runtime.clone());

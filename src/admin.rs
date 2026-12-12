@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -14,13 +14,16 @@ use axum::{Json, Router};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use url::Url;
 
 use crate::cache::{Redirects, Ttl};
-use crate::config::{Config, MediaServer, MediaServerKind, Provider, env_setting, mask_cookie};
+use crate::config::{
+    Config, MediaServer, MediaServerKind, Provider, env_setting, mask_cookie, normalize_username,
+};
 use crate::geoip::GeoIp;
-use crate::guangya::Guangya;
+use crate::guangya::{self, DevicePoll, Guangya, GuangyaShared};
 use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
 use crate::media_admin::MediaAdmin;
@@ -29,6 +32,7 @@ use crate::portal::{self, ApiError, ApiResult};
 use crate::portal_store::WatchDashboard;
 use crate::proxy::{self, Proxy};
 use crate::resolver::Resolver;
+use crate::settings_store;
 use crate::tmdb::{Tmdb, TmdbThrottle};
 use crate::v115::V115;
 use crate::watch_analytics;
@@ -46,12 +50,18 @@ struct Listener {
     proxy: Arc<Proxy>,
 }
 
+struct BoundListener {
+    socket: TcpListener,
+    address: String,
+    proxy: Arc<Proxy>,
+}
+
 /// Owns the current configuration, database and running proxy listeners.
 pub struct Runtime {
-    pub config_path: PathBuf,
-    pub config: RwLock<Config>,
+    config: RwLock<Config>,
+    setup_code: Option<String>,
     listeners: Mutex<HashMap<u16, Listener>>,
-    library: RwLock<Arc<Library>>,
+    library: Arc<Library>,
     pub(crate) settings_update: tokio::sync::Mutex<()>,
     pub(crate) media_sync: media_automation::Coordinator,
     pub(crate) http: reqwest::Client,
@@ -70,18 +80,32 @@ pub struct Saved {
 }
 
 impl Runtime {
-    pub fn new(config_path: PathBuf, config: Config) -> Result<Arc<Self>, String> {
-        let library = Self::build_library(&config)?;
-        let geoip = GeoIp::open(&config.server.geoip_database).unwrap_or_else(|err| {
-            tracing::warn!(%err, "could not load GeoIP database");
+    /// Open the persistent runtime and import legacy YAML if the database has no settings.
+    pub fn open(database: Option<&Path>, legacy_path: Option<&Path>) -> Result<Arc<Self>, String> {
+        let (library, config) = settings_store::open(database, legacy_path)?;
+        Self::new(library, config)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_config(config: Config) -> Result<Arc<Self>, String> {
+        let library = Library::memory(config.server.file_id_ttl)?;
+        library.initialize_settings(&config)?;
+        Self::new(library, config)
+    }
+
+    fn new(library: Library, config: Config) -> Result<Arc<Self>, String> {
+        let setup_code = if config.server.has_admin() {
             None
-        });
-        library.set_geoip(geoip);
+        } else {
+            let mut bytes = [0; 24];
+            getrandom::fill(&mut bytes).map_err(|err| format!("无法生成初始化码: {err}"))?;
+            Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+        };
         Ok(Arc::new(Self {
-            config_path,
             config: RwLock::new(config),
+            setup_code,
             listeners: Mutex::new(HashMap::new()),
-            library: RwLock::new(library),
+            library: Arc::new(library),
             settings_update: tokio::sync::Mutex::new(()),
             media_sync: media_automation::Coordinator::default(),
             tmdb_throttle: TmdbThrottle::default(),
@@ -100,7 +124,19 @@ impl Runtime {
     }
 
     pub(crate) fn library(&self) -> Arc<Library> {
-        self.library.read().expect("library handle").clone()
+        self.library.clone()
+    }
+
+    /// The code is available to the process operator while setup is pending.
+    pub fn setup_code(&self) -> Option<&str> {
+        self.setup_code.as_deref().filter(|_| {
+            !self
+                .config
+                .read()
+                .expect("settings lock")
+                .server
+                .has_admin()
+        })
     }
 
     pub(crate) fn geoip(&self) -> Option<Arc<GeoIp>> {
@@ -116,6 +152,42 @@ impl Runtime {
 
     pub fn start_media_automation(self: &Arc<Self>) {
         media_automation::spawn(self);
+    }
+
+    /// Refresh cloud-drive tokens on a timer so a playback does not pay for an
+    /// expired access token. Listeners are replaced on config changes, so the
+    /// task only holds a weak runtime handle and reads the current drives each
+    /// tick.
+    pub fn start_token_refresh(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(600));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(runtime) = weak.upgrade() else {
+                    break;
+                };
+                for drive in runtime.drives() {
+                    if let Err(err) = drive.refresh_tokens().await {
+                        tracing::warn!(%err, "could not refresh drive tokens");
+                    }
+                }
+            }
+        });
+    }
+
+    fn drives(&self) -> Vec<Arc<dyn Resolver>> {
+        self.listeners
+            .lock()
+            .map(|listeners| {
+                listeners
+                    .values()
+                    .map(|listener| listener.proxy.drive.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub(crate) fn tmdb(&self) -> Tmdb<'_> {
@@ -142,7 +214,9 @@ impl Runtime {
             .find(|item| item.proxy_port == port && item.is_enabled())
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "找不到启用中的媒体服务器"))?;
         server.management_api_key = Some(key);
-        next.save(&self.config_path).map_err(ApiError::storage)?;
+        self.library
+            .save_settings(&next)
+            .map_err(ApiError::storage)?;
         *config = next;
         Ok(())
     }
@@ -162,30 +236,6 @@ impl Runtime {
             .unwrap_or_default();
         ports.sort_unstable();
         ports
-    }
-
-    fn build_library(config: &Config) -> Result<Arc<Library>, String> {
-        let shared = &config.server;
-        let library_path = if shared.file_id_cache_file.is_empty() {
-            PathBuf::from("library.sqlite3")
-        } else {
-            PathBuf::from(&shared.file_id_cache_file)
-        };
-        let library = Arc::new(Library::open(&library_path, shared.file_id_ttl)?);
-        if library.ensure_provider(config.provider().as_str())? {
-            tracing::info!(
-                "index cleared because the active drive changed to {}",
-                config.provider().as_str()
-            );
-        }
-        let stats = library.stats();
-        tracing::info!(
-            "index: {} 目录 / {} 文件 / {} 旧记录",
-            stats.directories,
-            stats.files,
-            stats.legacy
-        );
-        Ok(library)
     }
 
     fn build_proxy(
@@ -224,22 +274,21 @@ impl Runtime {
         }
     }
 
-    async fn start_port(
-        self: &Arc<Self>,
+    async fn bind_port(
+        &self,
         config: &Config,
         server: &MediaServer,
         drive: Arc<dyn Resolver>,
         login_library: Option<Arc<Library>>,
-    ) -> Result<(), String> {
+    ) -> Result<BoundListener, String> {
         let proxy = Arc::new(self.build_proxy(config, server, drive, login_library));
-        let app = proxy::app(proxy.clone());
         let address = config.server.bind_address(server.proxy_port);
         let socket: SocketAddr = address.parse().map_err(|err| format!("{address}: {err}"))?;
         // A save rebuilds the listeners, so the previous one on this port may
         // still be closing: give it a moment rather than losing the port.
         let mut attempt = 0;
         let listener = loop {
-            match tokio::net::TcpListener::bind(socket).await {
+            match TcpListener::bind(socket).await {
                 Ok(listener) => break listener,
                 Err(err) if attempt < 40 => {
                     attempt += 1;
@@ -251,25 +300,39 @@ impl Runtime {
                 Err(err) => return Err(format!("{address}: {err}")),
             }
         };
-        let (stop, stopped) = oneshot::channel();
-        let port = server.proxy_port;
-        let handle = tokio::spawn(async move {
-            let served = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let _ = stopped.await;
-            })
-            .await;
-            if let Err(err) = served {
-                tracing::error!(port, %err, "proxy listener stopped");
-            }
-        });
-        self.listeners
-            .lock()
-            .map_err(|_| "listener table poisoned".to_string())?
-            .insert(
+        Ok(BoundListener {
+            socket: listener,
+            address,
+            proxy,
+        })
+    }
+
+    fn serve_listeners(&self, bound: Vec<BoundListener>) {
+        let mut listeners = self.listeners.lock().expect("listener table");
+        for BoundListener {
+            socket,
+            address,
+            proxy,
+        } in bound
+        {
+            let (stop, stopped) = oneshot::channel();
+            let port = proxy.server.proxy_port;
+            let app = proxy::app(proxy.clone());
+            let handle = tokio::spawn(async move {
+                let served = axum::serve(
+                    socket,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await;
+                if let Err(err) = served {
+                    tracing::error!(port, %err, "proxy listener stopped");
+                }
+            });
+            tracing::info!(server = %proxy.server.name, %address, "proxy listener started");
+            listeners.insert(
                 port,
                 Listener {
                     stop,
@@ -277,8 +340,7 @@ impl Runtime {
                     proxy,
                 },
             );
-        tracing::info!("listening for {} on {address}", server.name);
-        Ok(())
+        }
     }
 
     async fn stop_all(&self) {
@@ -302,29 +364,59 @@ impl Runtime {
 
     pub async fn start(self: &Arc<Self>) -> Result<(), String> {
         let config = self.config();
-        self.start_with(&config, self.library()).await
+        let library = self.library();
+        if library.ensure_provider(config.provider().as_str())? {
+            tracing::info!(provider = %config.provider().as_str(), "drive index reset");
+        }
+        let geoip = GeoIp::open(&config.server.geoip_database).unwrap_or_else(|err| {
+            tracing::warn!(%err, "could not load GeoIP database");
+            None
+        });
+        library.set_geoip(geoip);
+        let stats = library.stats();
+        tracing::info!(
+            directories = stats.directories,
+            files = stats.files,
+            legacy = stats.legacy,
+            "drive index loaded"
+        );
+        let listeners = self.bind_listeners(&config).await?;
+        self.serve_listeners(listeners);
+        Ok(())
     }
 
-    async fn start_with(
-        self: &Arc<Self>,
-        config: &Config,
-        library: Arc<Library>,
-    ) -> Result<(), String> {
+    async fn bind_listeners(&self, config: &Config) -> Result<Vec<BoundListener>, String> {
+        let mut listeners = Vec::new();
         if config.enabled().next().is_none() {
-            return Ok(());
+            return Ok(listeners);
         }
+        let library = self.library();
         let shared = &config.server;
-        let guangya: Arc<dyn Resolver> = Arc::new(Guangya::new(
-            &config.guangya,
-            library.clone(),
-            shared.url_reuse_seconds,
-            shared.url_share_limit,
-            shared.relist_guard_seconds,
-        ));
+        let guangya_source = (config.provider() == Provider::Guangya).then(|| {
+            Arc::new(Guangya::new(
+                &config.guangya,
+                library.clone(),
+                shared.url_reuse_seconds,
+                shared.url_share_limit,
+                shared.relist_guard_seconds,
+            ))
+        });
         for server in config.enabled() {
             let (drive, login): (Arc<dyn Resolver>, Option<Arc<Library>>) =
                 if config.provider() == Provider::Guangya {
-                    (guangya.clone(), Some(library.clone()))
+                    let source = guangya_source
+                        .as_ref()
+                        .expect("the Guangya source exists when the provider is Guangya");
+                    let drive = Arc::new(GuangyaShared::new(
+                        &config.guangya,
+                        source.clone(),
+                        library.clone(),
+                        server.host.trim_end_matches('/'),
+                        shared.url_reuse_seconds,
+                        shared.url_share_limit,
+                        shared.relist_guard_seconds,
+                    ));
+                    (drive, Some(library.clone()))
                 } else {
                     let p115 = &config.p115;
                     let v115 = V115::new(
@@ -339,16 +431,15 @@ impl Runtime {
                     let login = v115.library().clone();
                     (Arc::new(v115), Some(login))
                 };
-            self.start_port(config, server, drive, login).await?;
+            listeners.push(self.bind_port(config, server, drive, login).await?);
         }
-        Ok(())
+        Ok(listeners)
     }
 
-    pub async fn apply(self: &Arc<Self>, new_config: Config) -> Result<Saved, String> {
+    async fn apply(self: &Arc<Self>, new_config: Config) -> Result<Saved, String> {
         new_config.check()?;
         let before = self.ports();
         let previous = self.config();
-        let previous_library = self.library();
         let geoip = if new_config.server.geoip_database == previous.server.geoip_database {
             self.geoip().map_or_else(
                 || GeoIp::open(&new_config.server.geoip_database),
@@ -357,39 +448,30 @@ impl Runtime {
         } else {
             GeoIp::open(&new_config.server.geoip_database)?
         };
-        let library = if new_config.server.file_id_cache_file == previous.server.file_id_cache_file
-            && new_config.server.file_id_ttl == previous.server.file_id_ttl
-        {
-            previous_library.clone()
-        } else {
-            Self::build_library(&new_config)?
-        };
-        if library.ensure_provider(new_config.provider().as_str())? {
-            tracing::info!(
-                "index cleared because the active drive changed to {}",
-                new_config.provider().as_str()
-            );
-        }
         self.stop_all().await;
-        if let Err(err) = self
-            .start_with(&new_config, library.clone())
+        let result = self
+            .bind_listeners(&new_config)
             .await
-            .and_then(|()| new_config.save(&self.config_path))
-        {
-            tracing::error!(%err, "could not apply the new configuration");
-            self.stop_all().await;
-            if let Err(err) = library.ensure_provider(previous.provider().as_str()) {
-                tracing::error!("could not restore the previous drive index: {err}");
+            .and_then(|listeners| {
+                let mut config = self.config.write().map_err(|err| err.to_string())?;
+                self.library.save_settings(&new_config)?;
+                self.library.set_ttl(new_config.server.file_id_ttl);
+                self.library.set_geoip(geoip);
+                *config = new_config.clone();
+                Ok(listeners)
+            });
+        match result {
+            Ok(listeners) => self.serve_listeners(listeners),
+            Err(err) => {
+                tracing::error!(%err, "could not apply the new configuration");
+                match self.bind_listeners(&previous).await {
+                    Ok(listeners) => self.serve_listeners(listeners),
+                    Err(rollback_err) => {
+                        tracing::error!(%rollback_err, "could not restore the previous configuration");
+                    }
+                }
+                return Err(err);
             }
-            if let Err(rollback) = self.start_with(&previous, previous_library).await {
-                tracing::error!("could not restore the previous configuration: {rollback}");
-            }
-            return Err(err);
-        }
-        if let Ok(mut guard) = self.config.write() {
-            library.set_geoip(geoip);
-            *self.library.write().expect("library handle") = library;
-            *guard = new_config.clone();
         }
         let after = self.ports();
         let removed: Vec<u16> = before
@@ -517,7 +599,7 @@ pub fn settings_view(config: &Config) -> Value {
             "host": config.server.host,
             "admin_port": config.server.admin_port,
             "admin_username": config.server.admin_username,
-            "admin_token_set": !config.server.admin_token.is_empty(),
+            "admin_token_set": config.server.has_admin(),
             "redirect_cache_ttl": config.server.redirect_cache_ttl,
             "file_id_ttl": config.server.file_id_ttl,
             "relist_guard_seconds": config.server.relist_guard_seconds,
@@ -631,7 +713,7 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
             next.server.admin_username = username.trim().to_string();
         }
         if let Some(token) = server.get("admin_token").and_then(Value::as_str)
-            && !token.is_empty()
+            && !token.trim().is_empty()
         {
             next.server.admin_token = token.to_string();
         }
@@ -640,8 +722,10 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
         next.server.file_id_ttl = pick_u64("file_id_ttl", current.server.file_id_ttl);
         next.server.relist_guard_seconds =
             pick_u64("relist_guard_seconds", current.server.relist_guard_seconds);
-        if let Some(path) = server.get("file_id_cache_file").and_then(Value::as_str) {
-            next.server.file_id_cache_file = path.to_string();
+        if let Some(path) = server.get("file_id_cache_file").and_then(Value::as_str)
+            && path != current.server.file_id_cache_file
+        {
+            return Err("请通过部署环境的 YINGDU_DATABASE 指定 SQLite 数据库路径".into());
         }
         next.server.url_reuse_seconds =
             pick_u64("url_reuse_seconds", current.server.url_reuse_seconds);
@@ -841,6 +925,8 @@ pub fn config_from_payload(payload: &Value, current: &Config) -> Result<Config, 
 pub fn app(runtime: Arc<Runtime>) -> Router {
     Router::new()
         .route("/admin", get(panel))
+        .route("/setup", get(setup_page))
+        .route("/api/portal/setup", post(complete_setup))
         .merge(portal::routes())
         .merge(account_management::routes())
         .merge(media_requests::routes())
@@ -904,6 +990,10 @@ pub fn app(runtime: Arc<Runtime>) -> Router {
         .route("/api/v1/network/probe", post(network_probe))
         .route("/api/v1/p115/test", post(p115_test))
         .route("/api/v1/guangya/test", post(guangya_test))
+        .route("/api/v1/guangya/qr", post(guangya_qr))
+        .route("/api/v1/guangya/qr/poll", get(guangya_qr_poll))
+        .route("/api/v1/guangya/sms", post(guangya_sms))
+        .route("/api/v1/guangya/sms/login", post(guangya_sms_login))
         .route("/api/v1/reverse/cache/url_cache", get(url_cache))
         .route("/api/v1/reverse/cache/clear_url_cache", post(clear_one))
         .route("/api/v1/reverse/cache/clear_all_url_cache", post(clear_all))
@@ -915,9 +1005,72 @@ async fn panel(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Respo
     let view = match portal::session_access(&runtime, &headers) {
         Ok((_, access)) if access.is_admin() => Html(PANEL).into_response(),
         Ok(_) => Redirect::to("/portal").into_response(),
+        Err(_) if runtime.setup_code().is_some() => Redirect::to("/setup").into_response(),
         Err(_) => Redirect::to("/admin/login").into_response(),
     };
     ([(header::CACHE_CONTROL, "no-store")], view).into_response()
+}
+
+async fn setup_page(State(runtime): State<Arc<Runtime>>) -> Response {
+    let view = if runtime.setup_code().is_some() {
+        Html(portal::PORTAL).into_response()
+    } else {
+        Redirect::to("/admin/login").into_response()
+    };
+    ([(header::CACHE_CONTROL, "no-store")], view).into_response()
+}
+
+#[derive(Deserialize)]
+struct Setup {
+    code: String,
+    username: String,
+    password: String,
+}
+
+async fn complete_setup(
+    State(runtime): State<Arc<Runtime>>,
+    Json(input): Json<Setup>,
+) -> ApiResult<StatusCode> {
+    let already_configured = || ApiError::new(StatusCode::CONFLICT, "映渡已初始化，请登录");
+    let _update = runtime.settings_update.lock().await;
+    let code = runtime.setup_code().ok_or_else(already_configured)?;
+    if input.code.trim() != code {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "初始化码无效，请查看本次启动日志",
+        ));
+    }
+    let username = input.username.trim();
+    if normalize_username(username).is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "请输入有效的管理员用户名",
+        ));
+    }
+    let password = &input.password;
+    if password.chars().count() < 12
+        || password.len() > 1024
+        || password.trim() != password
+        || password.chars().any(char::is_control)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "密码至少 12 个字符、最多 1024 字节，且首尾不能有空白或包含控制字符",
+        ));
+    }
+    let mut config = runtime.config.write().map_err(ApiError::storage)?;
+    let mut next = config.clone();
+    next.server.admin_username = username.into();
+    next.server.admin_token = input.password;
+    if !runtime
+        .library
+        .complete_setup(&next)
+        .map_err(ApiError::storage)?
+    {
+        return Err(already_configured());
+    }
+    *config = next;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn version() -> Json<Value> {
@@ -1025,7 +1178,6 @@ async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> 
     if !local
         && (next.server.admin_token != current.server.admin_token
             || next.server.admin_username != current.server.admin_username
-            || next.server.file_id_cache_file != current.server.file_id_cache_file
             || next.server.geoip_database != current.server.geoip_database
             || next.server.host != current.server.host
             || next.server.admin_port != current.server.admin_port
@@ -1036,7 +1188,7 @@ async fn put_settings(State(runtime): State<Arc<Runtime>>, request: Request) -> 
     {
         return ApiError::new(
             StatusCode::FORBIDDEN,
-            "请使用本地管理员入口修改管理凭据、监听设置或数据库路径",
+            "请使用本地管理员入口修改管理凭据、监听设置或 GeoIP 数据库路径",
         )
         .into_response();
     }
@@ -1366,6 +1518,173 @@ async fn guangya_test(State(runtime): State<Arc<Runtime>>, request: Request) -> 
         runtime.config().server.relist_guard_seconds,
     );
     Json(json!({"success": true, "data": probe.test().await})).into_response()
+}
+
+fn guangya_login_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({"success": false, "error": message.into()})),
+    )
+        .into_response()
+}
+
+async fn guangya_login_body(request: Request) -> Value {
+    let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+async fn guangya_qr(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
+    }
+    let login = match guangya::start_device_login(&runtime.config().guangya).await {
+        Ok(login) => login,
+        Err(err) => {
+            tracing::warn!(%err, "could not start the Guangya device login");
+            return guangya_login_error(
+                StatusCode::BAD_GATEWAY,
+                "暂时无法生成光鸭登录二维码，请稍后重试",
+            );
+        }
+    };
+    let image = match guangya::qr_data_url(&login.verification_uri_complete) {
+        Ok(image) => image,
+        Err(err) => {
+            tracing::warn!(%err, "could not render the Guangya login QR code");
+            return guangya_login_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+        }
+    };
+    Json(json!({
+        "success": true,
+        "data": {
+            "image": image,
+            "device_code": login.device_code,
+            "user_code": login.user_code,
+            "verification_uri": login.verification_uri,
+            "expires_in": login.expires_in,
+            "interval": login.interval,
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct GuangyaQrPoll {
+    device_code: String,
+}
+
+async fn guangya_qr_poll(
+    State(runtime): State<Arc<Runtime>>,
+    headers: HeaderMap,
+    Query(input): Query<GuangyaQrPoll>,
+) -> Response {
+    if let Err(error) = require_admin(&runtime, &headers) {
+        return error.into_response();
+    }
+    if input.device_code.trim().is_empty() {
+        return guangya_login_error(StatusCode::BAD_REQUEST, "缺少光鸭设备码");
+    }
+    match guangya::poll_device_login(&runtime.config().guangya, input.device_code.trim()).await {
+        Ok(DevicePoll::Pending) => {
+            Json(json!({"success": true, "data": {"status": "pending"}})).into_response()
+        }
+        Ok(DevicePoll::Ready(tokens)) => Json(json!({
+            "success": true,
+            "data": {
+                "status": "ready",
+                "access_token": tokens.access,
+                "refresh_token": tokens.refresh,
+            }
+        }))
+        .into_response(),
+        Err(err) => {
+            tracing::warn!(%err, "Guangya device login did not complete");
+            Json(json!({
+                "success": true,
+                "data": {"status": "expired", "message": err}
+            }))
+            .into_response()
+        }
+    }
+}
+
+async fn guangya_sms(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
+    }
+    let payload = guangya_login_body(request).await;
+    let phone = payload
+        .get("phone")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let phone = match guangya::normalize_phone(phone) {
+        Ok(phone) => phone,
+        Err(message) => return guangya_login_error(StatusCode::BAD_REQUEST, message),
+    };
+    match guangya::send_phone_code(&runtime.config().guangya, &phone).await {
+        Ok(challenge) => Json(json!({
+            "success": true,
+            "data": {
+                "verification_id": challenge.verification_id,
+                "expires_in": challenge.expires_in,
+            }
+        }))
+        .into_response(),
+        Err(err) => {
+            tracing::warn!(%err, "could not send the Guangya SMS code");
+            guangya_login_error(
+                StatusCode::BAD_GATEWAY,
+                format!("发送光鸭验证码失败：{err}"),
+            )
+        }
+    }
+}
+
+async fn guangya_sms_login(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {
+    if let Err(error) = authorize_request(&runtime, &request) {
+        return error.into_response();
+    }
+    let payload = guangya_login_body(request).await;
+    let text = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let phone = match guangya::normalize_phone(&text("phone")) {
+        Ok(phone) => phone,
+        Err(message) => return guangya_login_error(StatusCode::BAD_REQUEST, message),
+    };
+    let verification_id = text("verification_id");
+    let code = text("code");
+    if verification_id.is_empty() {
+        return guangya_login_error(StatusCode::BAD_REQUEST, "请先获取光鸭验证码");
+    }
+    if code.is_empty() || code.len() > 12 {
+        return guangya_login_error(StatusCode::BAD_REQUEST, "请填写手机收到的验证码");
+    }
+    match guangya::signin_phone(&runtime.config().guangya, &phone, &verification_id, &code).await {
+        Ok(tokens) => Json(json!({
+            "success": true,
+            "data": {
+                "access_token": tokens.access,
+                "refresh_token": tokens.refresh,
+            }
+        }))
+        .into_response(),
+        Err(err) => {
+            tracing::warn!(%err, "Guangya phone login failed");
+            guangya_login_error(
+                StatusCode::BAD_REQUEST,
+                format!("光鸭手机号登录失败：{err}"),
+            )
+        }
+    }
 }
 
 async fn url_cache(State(runtime): State<Arc<Runtime>>, request: Request) -> Response {

@@ -1,7 +1,7 @@
 # 用 Docker 部署映渡
 
-映渡从容器的 `/data` 读取配置并保存 SQLite 数据。首次启动时，空的数据目录会自动生成配置和随机管理员密码。
-日常配置在管理后台完成。
+映渡默认把站点设置和业务数据保存在容器的 `/data/library.sqlite3`。
+首次启动时在网页创建管理员，之后在管理后台配置媒体服务器和网盘。
 
 ## 使用 Docker Compose
 
@@ -25,7 +25,7 @@ docker compose up -d
 docker compose logs yingdu
 ```
 
-1. 打开 `http://<部署主机>:15896/admin/login`，用首次启动日志里的管理员账号和密码登录。已有 `data/config.yaml` 的部署继续使用其中的凭据。
+1. 打开 `http://<部署主机>:15896/setup`，输入启动日志里的初始化码并创建管理员，然后登录。
 2. 在「服务器 → 添加服务器」选择 Emby 或 Jellyfin，填写容器可访问的上游地址，并将映渡的反代端口设为 `8096`。Jellyfin 开启了基础 URL 时，上游地址保留该路径，例如 `http://jellyfin:8096/jellyfin`。
 3. 点击「保存并应用」。按需要在「115 网盘」填写主号 Cookie，在「设置」填写 TMDB 和 MoviePilot 等配置。
 
@@ -70,7 +70,7 @@ extra_hosts:
 
 ## 持久化和升级
 
-`./data:/data` 应保持可写，供后台保存 `config.yaml` 和 SQLite 数据。升级前备份整个数据目录，容器重建时沿用原挂载和端口。若把 SQLite 路径改到了其它目录，也一并保留该目录。
+`./data:/data` 应保持可写。升级前备份整个数据目录，容器重建时沿用原挂载和端口。若通过 `YINGDU_DATABASE` 指定了其他 SQLite 路径，保留对应的可写挂载。
 
 使用发布镜像的 Compose 部署可执行以下命令升级。通过 `docker run` 部署时，拉取新镜像并用原来的挂载与端口重新创建容器。 [Docker Compose 拉取镜像说明](https://docs.docker.com/reference/cli/docker/compose/pull/)
 
@@ -79,4 +79,4 @@ docker compose pull yingdu
 docker compose up -d yingdu
 ```
 
-从 pley302 升级可继续使用原来的 YAML 和 SQLite。旧配置中显式设置的 `public_address` 会显示在后台线路页，可在那里编辑、隐藏或替换。
+从 pley302 升级时，首次启动会将 `/data/config.yaml` 导入旧 SQLite。确认设置和业务数据都已保留后，可移走 YAML。如果旧数据库位于其他位置，先将 `YINGDU_DATABASE` 指向原文件。迁移后的 `public_address` 会显示在后台线路页。
