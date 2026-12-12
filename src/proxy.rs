@@ -559,7 +559,7 @@ impl Proxy {
 
     async fn playback_user(&self, token: &str) -> Result<PlaybackUser, UpstreamError> {
         upstream::current_user(
-            &self.http,
+            &self.upstream_http,
             self.login_names
                 .as_deref()
                 .map(|store| store as &dyn PlaybackLogins),
@@ -790,27 +790,46 @@ impl Proxy {
             Err(err) => return Some(playback_error(&err)),
         };
         if jellyfin {
-            // Handing out a CDN URL bypasses Jellyfin's stream endpoint, so verify item access here.
-            let path = self.server.upstream_url(&format!("/Items/{item}"));
-            let check = upstream::with_token(self.http.get(path), self.server.kind(), &token)
-                .query(&[("userId", &user.id)])
-                .timeout(Duration::from_secs(8))
-                .send()
-                .await;
-            match check {
-                Ok(response) if response.status().is_success() => {}
-                Ok(response) => {
-                    let status = response.status();
-                    return Some(error(
-                        if status.is_client_error() {
-                            status
-                        } else {
-                            StatusCode::BAD_GATEWAY
-                        },
-                        "无法访问该媒体条目",
-                    ));
-                }
-                Err(_) => return Some(error(StatusCode::BAD_GATEWAY, "无法核验媒体条目权限")),
+            // Validate the item before bypassing Jellyfin's stream endpoint.
+            let Some(expected) = urlencoding::decode(item)
+                .ok()
+                .and_then(|id| normalize_user_id(&id))
+            else {
+                return Some(error(StatusCode::BAD_REQUEST, "媒体条目标识无效"));
+            };
+            let path = self.server.upstream_url(&format!("/Items/{expected}"));
+            let check =
+                upstream::with_token(self.upstream_http.get(path), self.server.kind(), &token)
+                    .query(&[("userId", &user.id)])
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await;
+            let Ok(response) = check else {
+                return Some(error(StatusCode::BAD_GATEWAY, "无法核验媒体条目权限"));
+            };
+            let status = response.status();
+            if !status.is_success() {
+                return Some(error(
+                    if status.is_client_error() {
+                        status
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    },
+                    "无法访问该媒体条目",
+                ));
+            }
+            let confirmed = response.json::<Value>().await.is_ok_and(|item| {
+                item.get("Id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .and_then(normalize_user_id)
+                    .is_some_and(|id| id == expected)
+            });
+            if !confirmed {
+                return Some(error(
+                    StatusCode::BAD_GATEWAY,
+                    "媒体服务器返回的条目与请求不匹配",
+                ));
             }
         }
         match target.kind {
