@@ -722,6 +722,19 @@ impl Proxy {
             return Some(error(StatusCode::FORBIDDEN, "当前账号的上游权限禁止此操作"));
         }
 
+        let token_hash = Sha1::digest(&token);
+        let redirect_key = user.as_ref().ok().map(|user| {
+            let purpose = if download { "download" } else { "stream" };
+            format!("{purpose}:{item}:{wanted}:{}:{token_hash:x}", user.id)
+        });
+        if let Some(key) = &redirect_key
+            && let Some(url) = self.redirects.reuse(key, &agent, &device)
+            && (!self.verify || self.reachable(&url, &agent).await)
+        {
+            tracing::info!("302 from cache for {item}");
+            return Some(redirect_response(&url));
+        }
+
         // For a verified user, check item access with the same identity and token.
         let (mut authorized_query, mut authorized_headers);
         let (upstream_query, upstream_headers) = if let Ok(user) = &user {
@@ -873,15 +886,12 @@ impl Proxy {
                 return Some(error(StatusCode::BAD_GATEWAY, &err));
             }
         };
-        let token_hash = Sha1::digest(&token);
-        let cache_key = format!(
-            "{item}:{wanted}:{}:{token_hash:x}:{}",
-            user.id, target.value
-        );
         let response = redirect_response(&url);
-        if response.status() == StatusCode::FOUND {
+        if response.status() == StatusCode::FOUND
+            && let Some(key) = redirect_key
+        {
             tracing::info!("302 for {item}");
-            self.redirects.put(&cache_key, &agent, &device, &url);
+            self.redirects.put(&key, &agent, &device, &url);
         }
         Some(response)
     }

@@ -182,11 +182,7 @@ async fn uses_the_authenticated_users_115_account_and_isolates_cached_redirects(
     assert_eq!(headers["location"], "https://edge.example/uid-alice");
     assert_eq!(
         *stub.asked.lock().unwrap(),
-        [
-            "uid-alice:/film.mkv",
-            "uid-bob:/film.mkv",
-            "uid-alice:/film.mkv"
-        ]
+        ["uid-alice:/film.mkv", "uid-bob:/film.mkv"]
     );
 
     allow_alice.store(false, Ordering::Relaxed);
@@ -220,6 +216,56 @@ async fn uses_the_authenticated_users_115_account_and_isolates_cached_redirects(
     let (status, _, message) = call(proxy, "GET", "/Videos/42/stream?api_key=bob-session").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(message.contains("绑定自己的网盘播放账号"));
+}
+
+#[tokio::test]
+async fn reconnect_reuses_the_authorized_redirect_without_reasking_playback_info() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let playback_info_calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().fallback(any({
+        let playback_info_calls = playback_info_calls.clone();
+        move |request: Request<Body>| {
+            let playback_info_calls = playback_info_calls.clone();
+            async move {
+                match request.uri().path() {
+                    "/Users/Me" => axum::Json(serde_json::json!({
+                        "Id": "uid-alice",
+                        "Name": "alice",
+                    }))
+                    .into_response(),
+                    "/Items/42/PlaybackInfo" => {
+                        let call = playback_info_calls.fetch_add(1, Ordering::Relaxed);
+                        if call == 0 {
+                            axum::Json(serde_json::json!({
+                                "MediaSources": [{
+                                    "Id": "src-1",
+                                    "Path": "/mnt/cloud/115/film.mkv",
+                                }]
+                            }))
+                            .into_response()
+                        } else {
+                            StatusCode::NOT_FOUND.into_response()
+                        }
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }
+    }));
+    let host = serve(app).await;
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://edge.example");
+    let stream = "/Videos/42/stream?MediaSourceId=src-1&DeviceId=device-1&api_key=alice-session";
+
+    let (status, headers, _) = call(proxy.clone(), "GET", stream).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "https://edge.example/uid-alice");
+
+    let (status, headers, _) = call(proxy, "GET", stream).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "https://edge.example/uid-alice");
+    assert_eq!(playback_info_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(*stub.asked.lock().unwrap(), ["uid-alice:/film.mkv"]);
 }
 
 #[tokio::test]
