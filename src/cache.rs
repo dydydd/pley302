@@ -112,6 +112,17 @@ impl Redirects {
             .map(|entry| entry.url.clone())
     }
 
+    pub(crate) fn active_count(&self) -> usize {
+        self.map
+            .lock()
+            .map(|map| {
+                map.values()
+                    .filter(|entry| entry.created.elapsed() <= self.ttl)
+                    .count()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn snapshot(&self) -> Vec<RedirectEntry> {
         let Ok(map) = self.map.lock() else {
             return Vec::new();

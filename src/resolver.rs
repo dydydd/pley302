@@ -7,8 +7,7 @@ use crate::mapping::Target;
 
 /// The signed-in media user a playback link is minted for.
 ///
-/// `name` is the normalised account name. Personal drive bindings follow that
-/// name, so replacing the media server keeps the same user on the same account.
+/// The verified user ID is scoped by the upstream. `name` is optional account metadata.
 #[derive(Clone, Copy)]
 pub struct Viewer<'a> {
     pub id: &'a str,

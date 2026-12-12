@@ -46,7 +46,7 @@ const PANEL: &str = include_str!("../assets/panel.html");
 
 struct Listener {
     // Dropping the sender stops accepting connections and lets current responses drain.
-    _stop: oneshot::Sender<()>,
+    stop: oneshot::Sender<()>,
     proxy: Arc<RwLock<Arc<Proxy>>>,
 }
 
@@ -233,6 +233,7 @@ impl Runtime {
             .map(|listeners| {
                 listeners
                     .values()
+                    .filter(|listener| !listener.stop.is_closed())
                     .filter_map(|listener| listener.proxy.read().ok().map(|proxy| proxy.clone()))
                     .collect()
             })
@@ -310,7 +311,7 @@ impl Runtime {
                 Err(err) => tracing::error!(port, %err, "proxy listener stopped"),
             }
         });
-        Listener { _stop: stop, proxy }
+        Listener { stop, proxy }
     }
 
     fn publish_listeners(listeners: &mut HashMap<u16, Listener>, mut plan: ListenerPlan) {
@@ -461,7 +462,20 @@ impl Runtime {
             }
     }
 
+    fn restart_required(&self, config: &Config) -> bool {
+        self.bound_admin_port != config.server.admin_port
+            || self.bind_host != config.server.host
+            || self.startup_log_level != config.server.log_level
+    }
+
     async fn apply(self: &Arc<Self>, new_config: Config) -> Result<Saved, String> {
+        let started = Instant::now();
+        let result = self.apply_config(new_config).await;
+        metrics::SETTINGS_APPLY.record(started.elapsed(), result.is_err());
+        result
+    }
+
+    async fn apply_config(self: &Arc<Self>, new_config: Config) -> Result<Saved, String> {
         new_config.check()?;
         if new_config
             .enabled()
@@ -484,9 +498,7 @@ impl Runtime {
             Some(self.prepare_listeners(&new_config, &before).await?)
         };
         let admin_port_changed = previous.server.admin_port != new_config.server.admin_port;
-        let restart_required = self.bound_admin_port != new_config.server.admin_port
-            || self.bind_host != new_config.server.host
-            || self.startup_log_level != new_config.server.log_level;
+        let restart_required = self.restart_required(&new_config);
         {
             let mut config = self.config.write().map_err(|err| err.to_string())?;
             let mut listeners = self.listeners.lock().map_err(|err| err.to_string())?;
@@ -1113,25 +1125,32 @@ async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
             .into_response();
     }
     let config = runtime.config();
+    let proxies: HashMap<_, _> = runtime
+        .active_proxies()
+        .into_iter()
+        .map(|proxy| (proxy.server.proxy_port, proxy))
+        .collect();
+    let index = if let Some(proxy) = proxies.values().next() {
+        let drive = proxy.drive.clone();
+        tokio::task::spawn_blocking(move || drive.stats())
+            .await
+            .inspect_err(|err| tracing::warn!(%err, "could not read drive index statistics"))
+            .ok()
+    } else {
+        None
+    };
     let servers: Vec<Value> = config
-        .emby_servers
-        .iter()
-        .filter(|item| item.is_enabled())
-        .map(|item| {
-            let redirects = runtime
-                .proxy_for(item.proxy_port)
-                .map(|proxy| proxy.redirects.snapshot().len())
-                .unwrap_or(0);
-            let index = runtime
-                .proxy_for(item.proxy_port)
-                .map(|proxy| proxy.drive.stats());
+        .enabled()
+        .map(|server| {
+            let proxy = proxies.get(&server.proxy_port);
             json!({
-                "name": item.name,
-                "host": item.host,
-                "proxy_port": item.proxy_port,
-                "redirects": redirects,
-                "directories": index.as_ref().map(|stats| stats.directories).unwrap_or(0),
-                "files": index.as_ref().map(|stats| stats.files).unwrap_or(0),
+                "name": server.name,
+                "host": server.host,
+                "proxy_port": server.proxy_port,
+                "listening": proxy.is_some(),
+                "redirects": proxy.map_or(0, |proxy| proxy.redirects.active_count()),
+                "directories": index.as_ref().map_or(0, |stats| stats.directories),
+                "files": index.as_ref().map_or(0, |stats| stats.files),
             })
         })
         .collect();
@@ -1143,6 +1162,7 @@ async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
                 "version": VERSION,
                 "uptime_seconds": uptime,
                 "counters": metrics::snapshot(),
+                "restart_required": runtime.restart_required(&config),
                 "servers": servers,
             }
         })),
