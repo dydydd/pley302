@@ -29,6 +29,27 @@ pub struct Redirects {
     map: Mutex<HashMap<(String, String, String), RedirectEntry>>,
 }
 
+#[derive(Debug)]
+struct PlaybackEntry {
+    source_id: String,
+    user_agent: String,
+    url: Option<String>,
+    active: bool,
+    last_seen: Instant,
+}
+
+/// Links pinned to an active playback session.
+///
+/// A player can seek or change networks before sending `PlaybackStopped`.
+/// During that interval it must keep the URL it already started with. Session
+/// events clear the pin, and the entry limit prevents abandoned clients from
+/// growing the map without bound.
+#[derive(Debug)]
+pub struct PlaybackSessions {
+    max_entries: usize,
+    map: Mutex<HashMap<(String, String), PlaybackEntry>>,
+}
+
 impl Redirects {
     pub fn new(ttl_secs: u64, share_limit: usize, max_entries: usize) -> Self {
         Self {
@@ -138,6 +159,135 @@ impl Redirects {
     }
 }
 
+impl PlaybackSessions {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(16),
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn key(item: &str, device: &str) -> (String, String) {
+        (item.to_string(), device.to_string())
+    }
+
+    fn update(&self, item: &str, device: &str, source_id: &str, user_agent: &str, active: bool) {
+        let Ok(mut map) = self.map.lock() else {
+            return;
+        };
+        let key = Self::key(item, device);
+        if !map.contains_key(&key)
+            && map.len() >= self.max_entries
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_seen)
+                .map(|(key, _)| key.clone())
+        {
+            map.remove(&oldest);
+        }
+        let entry = map.entry(key).or_insert_with(|| PlaybackEntry {
+            source_id: source_id.to_string(),
+            user_agent: user_agent.to_string(),
+            url: None,
+            active,
+            last_seen: Instant::now(),
+        });
+        if !source_id.is_empty() {
+            entry.source_id = source_id.to_string();
+        }
+        if !user_agent.is_empty() {
+            entry.user_agent = user_agent.to_string();
+        }
+        entry.active = active;
+        entry.last_seen = Instant::now();
+    }
+
+    /// Mark a playback as active while preserving any link already handed out.
+    pub fn start(&self, item: &str, device: &str, source_id: &str, user_agent: &str) {
+        self.update(item, device, source_id, user_agent, true);
+    }
+
+    /// Refresh an active playback session without changing its pinned link.
+    pub fn progress(&self, item: &str, device: &str, source_id: &str, user_agent: &str) {
+        self.update(item, device, source_id, user_agent, true);
+    }
+
+    /// Release the pin after the player reports a completed or stopped playback.
+    pub fn stop(&self, item: &str, device: &str) {
+        let Ok(mut map) = self.map.lock() else {
+            return;
+        };
+        map.retain(|(entry_item, entry_device), _| {
+            entry_item != item || (!device.is_empty() && entry_device != device)
+        });
+    }
+
+    /// Attach the latest URL and User-Agent to the session.
+    pub fn remember(&self, item: &str, device: &str, source_id: &str, user_agent: &str, url: &str) {
+        let Ok(mut map) = self.map.lock() else {
+            return;
+        };
+        let key = Self::key(item, device);
+        if !map.contains_key(&key)
+            && map.len() >= self.max_entries
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_seen)
+                .map(|(key, _)| key.clone())
+        {
+            map.remove(&oldest);
+        }
+        let entry = map.entry(key).or_insert_with(|| PlaybackEntry {
+            source_id: source_id.to_string(),
+            user_agent: user_agent.to_string(),
+            url: None,
+            active: false,
+            last_seen: Instant::now(),
+        });
+        if !source_id.is_empty() {
+            entry.source_id = source_id.to_string();
+        }
+        entry.user_agent = user_agent.to_string();
+        entry.url = Some(url.to_string());
+        entry.last_seen = Instant::now();
+    }
+
+    /// The pinned URL for an active session and matching media source.
+    pub fn reuse(
+        &self,
+        item: &str,
+        device: &str,
+        source_id: &str,
+        user_agent: &str,
+    ) -> Option<String> {
+        let map = self.map.lock().ok()?;
+        let entry = map.get(&Self::key(item, device))?;
+        if !entry.active
+            || entry.user_agent != user_agent
+            || (!source_id.is_empty()
+                && !entry.source_id.is_empty()
+                && entry.source_id != source_id)
+        {
+            return None;
+        }
+        entry.url.clone()
+    }
+
+    /// Whether the same media and player currently have an active session.
+    pub fn is_active(&self, item: &str, device: &str, source_id: &str, user_agent: &str) -> bool {
+        let Ok(map) = self.map.lock() else {
+            return false;
+        };
+        map.get(&Self::key(item, device)).is_some_and(|entry| {
+            entry.active
+                && entry.user_agent == user_agent
+                && (source_id.is_empty()
+                    || entry.source_id.is_empty()
+                    || entry.source_id == source_id)
+        })
+    }
+}
+
 /// A small TTL map, for PlaybackInfo answers.
 #[derive(Debug)]
 pub struct Ttl<V> {
@@ -214,5 +364,23 @@ mod tests {
         assert_eq!(entries[0].device_id, "dev");
         assert!(cache.drop_key("dev:/v:UA"));
         assert!(cache.snapshot().is_empty());
+    }
+
+    #[test]
+    fn active_playback_keeps_its_link_until_stopped() {
+        let sessions = PlaybackSessions::new(64);
+        sessions.remember("item", "device", "source", "UA", "https://cdn/old");
+        assert_eq!(sessions.reuse("item", "device", "source", "UA"), None);
+
+        sessions.start("item", "device", "source", "UA");
+        assert_eq!(
+            sessions.reuse("item", "device", "source", "UA").as_deref(),
+            Some("https://cdn/old")
+        );
+        assert!(sessions.is_active("item", "device", "source", "UA"));
+
+        sessions.stop("item", "device");
+        assert_eq!(sessions.reuse("item", "device", "source", "UA"), None);
+        assert!(!sessions.is_active("item", "device", "source", "UA"));
     }
 }

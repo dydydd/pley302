@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::cache::{Redirects, Ttl};
+use crate::cache::{PlaybackSessions, Redirects, Ttl};
 use crate::config::{Config, EmbyServer, mask_cookie};
 use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
@@ -126,6 +126,7 @@ impl Runtime {
                 shared.url_share_limit,
                 shared.max_cache_entries,
             ),
+            sessions: PlaybackSessions::new(shared.max_cache_entries),
             playback: Ttl::new(shared.mediasources_cache_ttl),
             v115: Arc::new(V115::new(
                 &config.p115.cookie,

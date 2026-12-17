@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::any;
 use http_body_util::BodyExt;
-use pley302::cache::{Redirects, Ttl};
+use pley302::cache::{PlaybackSessions, Redirects, Ttl};
 use pley302::config::EmbyServer;
 use pley302::mapping::{Mapping, StrmIndex, Target};
 use pley302::proxy::{self, Proxy};
@@ -104,6 +104,7 @@ fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>
         mapping: Mapping::new(&server),
         index: Mutex::new(StrmIndex::new(&[])),
         redirects: Redirects::new(60, 2, 64),
+        sessions: PlaybackSessions::new(64),
         playback: Ttl::new(60),
         v115: stub.clone(),
         http: reqwest::Client::new(),
@@ -218,6 +219,88 @@ async fn a_changed_forwarded_client_network_mints_a_new_link_behind_nginx() {
         assert_eq!(response.status(), StatusCode::FOUND);
     }
     assert_eq!(*stub.fresh.lock().unwrap(), [false, true]);
+}
+
+#[tokio::test]
+async fn an_active_playback_keeps_its_link_across_network_changes_until_stopped() {
+    let host = upstream().await;
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://cdn.example/x.mkv");
+    let stream = "/videos/42/stream?MediaSourceId=src-1&DeviceId=device-1";
+
+    let request = Request::get(stream)
+        .header("user-agent", "SenPlayer/6.3.1")
+        .header("x-real-ip", "198.51.100.10")
+        .extension(ConnectInfo(
+            "127.0.0.1:31000".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+
+    let event = serde_json::json!({
+        "ItemId": "42",
+        "MediaSourceId": "src-1",
+        "DeviceId": "device-1"
+    })
+    .to_string();
+    let request = Request::post("/Sessions/Playing?DeviceId=device-1")
+        .header("user-agent", "SenPlayer/6.3.1")
+        .header("content-type", "application/json")
+        .header("x-real-ip", "198.51.100.10")
+        .extension(ConnectInfo(
+            "127.0.0.1:31000".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(Body::from(event.clone()))
+        .unwrap();
+    let _ = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), request)
+        .await
+        .unwrap();
+
+    let request = Request::get(stream)
+        .header("user-agent", "SenPlayer/6.3.1")
+        .header("x-real-ip", "203.0.113.20")
+        .extension(ConnectInfo(
+            "127.0.0.1:32000".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(*stub.fresh.lock().unwrap(), [false]);
+    assert_eq!(stub.asked.lock().unwrap().len(), 1);
+
+    let request = Request::post("/Sessions/Playing/Stopped?DeviceId=device-1")
+        .header("user-agent", "SenPlayer/6.3.1")
+        .header("content-type", "application/json")
+        .header("x-real-ip", "203.0.113.20")
+        .extension(ConnectInfo(
+            "127.0.0.1:32000".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(Body::from(event))
+        .unwrap();
+    let _ = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), request)
+        .await
+        .unwrap();
+
+    let request = Request::get(stream)
+        .header("user-agent", "SenPlayer/6.3.1")
+        .header("x-real-ip", "203.0.113.20")
+        .extension(ConnectInfo(
+            "127.0.0.1:32000".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(*stub.fresh.lock().unwrap(), [false, true]);
+    assert_eq!(stub.asked.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
