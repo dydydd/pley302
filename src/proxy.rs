@@ -169,7 +169,14 @@ async fn dispatch(State(proxy): State<Arc<Proxy>>, request: axum::extract::Reque
             .or_else(|| DOWNLOAD.captures(&path))
             .and_then(|c| c.name("item").map(|m| m.as_str().to_string()))
             .unwrap_or_default();
-        return play(&proxy, &item, &query, &headers, peer.map(|peer| peer.ip())).await;
+        return play(
+            &proxy,
+            &item,
+            &query,
+            &headers,
+            client_ip(&headers, peer.map(|peer| peer.ip())),
+        )
+        .await;
     }
     let force_buffer = proxy.rewrite_cors_js && BASEHTML.is_match(&path);
     passthrough(
@@ -388,6 +395,34 @@ async fn play(
     );
     proxy.redirects.put(&cache_key, &agent, &device, &url);
     redirect_response(&url)
+}
+
+/// The public client address saved by a reverse proxy on this host.
+///
+/// The direct peer is authoritative unless it is loopback. Nginx overwrites
+/// X-Real-IP and appends the direct client to X-Forwarded-For, so accepting
+/// these headers only from loopback keeps a directly exposed listener from
+/// letting callers choose their network key.
+fn client_ip(headers: &HashMap<String, String>, peer: Option<IpAddr>) -> Option<IpAddr> {
+    let peer = peer?;
+    if !peer.is_loopback() {
+        return Some(peer);
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|value| forwarded_ip(value))
+        .or_else(|| {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|value| forwarded_ip(value))
+        })
+        .or(Some(peer))
+}
+
+fn forwarded_ip(value: &str) -> Option<IpAddr> {
+    value
+        .rsplit(',')
+        .find_map(|part| part.trim().parse::<IpAddr>().ok())
 }
 
 fn network_key(ip: Option<IpAddr>) -> String {

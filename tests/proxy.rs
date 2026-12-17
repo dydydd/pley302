@@ -199,6 +199,28 @@ async fn a_changed_client_network_mints_a_new_link_instead_of_reusing_the_bound_
 }
 
 #[tokio::test]
+async fn a_changed_forwarded_client_network_mints_a_new_link_behind_nginx() {
+    let host = upstream().await;
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://cdn.example/x.mkv");
+    let uri = "/videos/42/stream?MediaSourceId=src-1&DeviceId=device-1";
+    for forwarded in ["198.51.100.10", "203.0.113.20"] {
+        let request = Request::get(uri)
+            .header("user-agent", "SenPlayer/6.3.1")
+            .header("x-real-ip", forwarded)
+            .extension(ConnectInfo(
+                "127.0.0.1:31000".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+    }
+    assert_eq!(*stub.fresh.lock().unwrap(), [false, true]);
+}
+
+#[tokio::test]
 async fn playback_info_is_pointed_back_at_us() {
     let host = upstream().await;
     let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", "https://cdn.example/x.mkv");
