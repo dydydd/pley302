@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::cache::{PlaybackSessions, Redirects, Ttl};
+use crate::cache::{PinnedLinks, Redirects, Ttl};
 use crate::config::{Config, EmbyServer, mask_cookie};
 use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
@@ -126,7 +126,7 @@ impl Runtime {
                 shared.url_share_limit,
                 shared.max_cache_entries,
             ),
-            sessions: PlaybackSessions::new(shared.max_cache_entries),
+            pins: PinnedLinks::new(shared.max_cache_entries),
             playback: Ttl::new(shared.mediasources_cache_ttl),
             v115: Arc::new(V115::new(
                 &config.p115.cookie,
@@ -674,6 +674,7 @@ async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
     {
         if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
             proxy.redirects.clear();
+            proxy.pins.clear();
             proxy.playback.clear();
             proxy.v115.clear();
         }

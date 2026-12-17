@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::any;
 use http_body_util::BodyExt;
-use pley302::cache::{PlaybackSessions, Redirects, Ttl};
+use pley302::cache::{PinnedLinks, Redirects, Ttl};
 use pley302::config::EmbyServer;
 use pley302::mapping::{Mapping, StrmIndex, Target};
 use pley302::proxy::{self, Proxy};
@@ -104,7 +104,7 @@ fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>
         mapping: Mapping::new(&server),
         index: Mutex::new(StrmIndex::new(&[])),
         redirects: Redirects::new(60, 2, 64),
-        sessions: PlaybackSessions::new(64),
+        pins: PinnedLinks::new(64),
         playback: Ttl::new(60),
         v115: stub.clone(),
         http: reqwest::Client::new(),
@@ -181,7 +181,7 @@ async fn the_second_play_reuses_the_minted_link() {
 }
 
 #[tokio::test]
-async fn a_changed_client_network_mints_a_new_link_instead_of_reusing_the_bound_url() {
+async fn a_changed_client_network_keeps_the_pinned_link() {
     let host = upstream().await;
     let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://cdn.example/x.mkv");
     let uri = "/videos/42/stream?MediaSourceId=src-1&DeviceId=device-1";
@@ -196,11 +196,12 @@ async fn a_changed_client_network_mints_a_new_link_instead_of_reusing_the_bound_
             .unwrap();
         assert_eq!(response.status(), StatusCode::FOUND);
     }
-    assert_eq!(*stub.fresh.lock().unwrap(), [false, true]);
+    assert_eq!(*stub.fresh.lock().unwrap(), [false]);
+    assert_eq!(stub.asked.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn a_changed_forwarded_client_network_mints_a_new_link_behind_nginx() {
+async fn a_changed_forwarded_client_network_keeps_the_pinned_link_behind_nginx() {
     let host = upstream().await;
     let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://cdn.example/x.mkv");
     let uri = "/videos/42/stream?MediaSourceId=src-1&DeviceId=device-1";
@@ -218,11 +219,12 @@ async fn a_changed_forwarded_client_network_mints_a_new_link_behind_nginx() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::FOUND);
     }
-    assert_eq!(*stub.fresh.lock().unwrap(), [false, true]);
+    assert_eq!(*stub.fresh.lock().unwrap(), [false]);
+    assert_eq!(stub.asked.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn an_active_playback_keeps_its_link_across_network_changes_until_stopped() {
+async fn a_stopped_playback_keeps_its_link_when_playback_resumes() {
     let host = upstream().await;
     let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://cdn.example/x.mkv");
     let stream = "/videos/42/stream?MediaSourceId=src-1&DeviceId=device-1";
@@ -299,8 +301,8 @@ async fn an_active_playback_keeps_its_link_across_network_changes_until_stopped(
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(*stub.fresh.lock().unwrap(), [false, true]);
-    assert_eq!(stub.asked.lock().unwrap().len(), 2);
+    assert_eq!(*stub.fresh.lock().unwrap(), [false]);
+    assert_eq!(stub.asked.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

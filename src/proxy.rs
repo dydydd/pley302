@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
-use crate::cache::{PlaybackSessions, Redirects, Ttl};
+use crate::cache::{PinnedLinks, Redirects, Ttl};
 use crate::config::EmbyServer;
 use crate::emby::{
     self, UpstreamError, api_key_from, device_id_from, media_source_path, pick_source,
@@ -41,10 +41,6 @@ static DOWNLOAD: LazyLock<Regex> =
 static DIRECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/d/(?P<path>.+)$").unwrap());
 static RELAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/r/(?P<path>.+)$").unwrap());
 static BASEHTML: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)basehtmlplayer\.js").unwrap());
-static PLAYBACK_EVENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^/sessions/playing(?:/(?P<action>progress|stopped))?$").unwrap()
-});
-
 const HOP_HEADERS: [&str; 8] = [
     "connection",
     "keep-alive",
@@ -61,7 +57,7 @@ pub struct Proxy {
     pub mapping: Mapping,
     pub index: Mutex<StrmIndex>,
     pub redirects: Redirects,
-    pub sessions: PlaybackSessions,
+    pub pins: PinnedLinks,
     pub playback: Ttl<Value>,
     pub v115: Arc<dyn Resolver>,
     pub http: reqwest::Client,
@@ -131,16 +127,6 @@ async fn dispatch(State(proxy): State<Arc<Proxy>>, request: axum::extract::Reque
     } else {
         None
     };
-
-    if let Some(event) = PLAYBACK_EVENT.captures(&path) {
-        record_playback_event(
-            &proxy,
-            event.name("action").map(|value| value.as_str()),
-            &query,
-            &headers,
-            body.as_deref(),
-        );
-    }
 
     if let Some(captures) = PLAYBACKINFO.captures(&path) {
         let item = captures
@@ -223,57 +209,6 @@ fn cors_no_content() -> Response {
 
 fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(json!({ "error": message }))).into_response()
-}
-
-fn record_playback_event(
-    proxy: &Proxy,
-    action: Option<&str>,
-    query: &HashMap<String, String>,
-    headers: &HashMap<String, String>,
-    body: Option<&[u8]>,
-) {
-    let payload: Option<Value> = body.and_then(|bytes| serde_json::from_slice(bytes).ok());
-    let item = payload
-        .as_ref()
-        .and_then(|value| json_string(value, &["ItemId", "itemId", "item_id"]))
-        .or_else(|| query.get("ItemId").cloned())
-        .or_else(|| query.get("itemId").cloned())
-        .unwrap_or_default();
-    if item.is_empty() {
-        return;
-    }
-    let device = device_id_from(query, headers);
-    let source = payload
-        .as_ref()
-        .and_then(|value| {
-            json_string(
-                value,
-                &["MediaSourceId", "mediaSourceId", "media_source_id"],
-            )
-        })
-        .or_else(|| query.get("MediaSourceId").cloned())
-        .unwrap_or_default();
-    let agent = headers.get("user-agent").cloned().unwrap_or_default();
-    match action {
-        Some(action) if action.eq_ignore_ascii_case("stopped") => {
-            proxy.sessions.stop(&item, &device);
-            tracing::debug!("playback stopped for {item}");
-        }
-        Some(action) if action.eq_ignore_ascii_case("progress") => {
-            proxy.sessions.progress(&item, &device, &source, &agent);
-        }
-        _ => {
-            proxy.sessions.start(&item, &device, &source, &agent);
-            tracing::debug!("playback started for {item}");
-        }
-    }
-}
-
-fn json_string(value: &Value, names: &[&str]) -> Option<String> {
-    names
-        .iter()
-        .find_map(|name| value.get(*name).and_then(Value::as_str))
-        .map(str::to_string)
 }
 
 fn redirect_response(location: &str) -> Response {
@@ -394,23 +329,20 @@ async fn play(
     let device = device_id_from(query, headers);
     let wanted = query.get("MediaSourceId").cloned().unwrap_or_default();
 
-    if let Some(url) = proxy.sessions.reuse(item, &device, &wanted, &agent) {
+    if let Some(url) = proxy.pins.reuse(item, &device, &wanted, &agent) {
         crate::metrics::add(&crate::metrics::URL_HITS);
-        tracing::info!("302 from active session for {item}");
+        tracing::info!("302 from pinned link for {item}");
         return redirect_response(&url);
     }
     let cache_base = format!("{item}:{wanted}:{agent}:{device}");
     let cache_key = format!("{cache_base}:{}", network_key(ip));
     if let Some(url) = proxy.redirects.reuse(&cache_key, &agent, &device) {
-        proxy
-            .sessions
-            .remember(item, &device, &wanted, &agent, &url);
+        proxy.pins.remember(item, &device, &wanted, &agent, &url);
         crate::metrics::add(&crate::metrics::URL_HITS);
         tracing::info!("302 from cache for {item}");
         return redirect_response(&url);
     }
-    let active_session = proxy.sessions.is_active(item, &device, &wanted, &agent);
-    let address_changed = !active_session && proxy.redirects.has_prefix(&format!("{cache_base}:"));
+    let address_changed = proxy.redirects.has_prefix(&format!("{cache_base}:"));
 
     let answer = match emby::playback_info(
         &proxy.upstream_http,
@@ -453,11 +385,7 @@ async fn play(
             return error(StatusCode::BAD_GATEWAY, &message);
         }
     };
-    if !active_session
-        && !address_changed
-        && proxy.verify
-        && !reachable(&proxy.http, &url, &agent).await
-    {
+    if !address_changed && proxy.verify && !reachable(&proxy.http, &url, &agent).await {
         tracing::info!("the link for {item} did not answer; minting another");
         url = match proxy.v115.resolve(&target, &agent, true).await {
             Ok(url) => url,
@@ -472,9 +400,7 @@ async fn play(
         url.chars().take(80).collect::<String>()
     );
     proxy.redirects.put(&cache_key, &agent, &device, &url);
-    proxy
-        .sessions
-        .remember(item, &device, &wanted, &agent, &url);
+    proxy.pins.remember(item, &device, &wanted, &agent, &url);
     redirect_response(&url)
 }
 
