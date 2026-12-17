@@ -171,7 +171,8 @@ impl Runtime {
         let (stop, stopped) = oneshot::channel();
         let port = server.proxy_port;
         let handle = tokio::spawn(async move {
-            let served = axum::serve(listener, app)
+            let service = app.into_make_service_with_connect_info::<SocketAddr>();
+            let served = axum::serve(listener, service)
                 .with_graceful_shutdown(async move {
                     let _ = stopped.await;
                 })
