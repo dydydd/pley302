@@ -13,7 +13,7 @@ use axum::response::IntoResponse;
 use axum::routing::any;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
-use yingdu::cache::{Redirects, Ttl};
+use yingdu::cache::{PlaybackLeases, Redirects, Ttl};
 use yingdu::config::{MediaServer, MediaServerKind, PlaybackLine};
 use yingdu::mapping::{Mapping, StrmIndex, Target};
 use yingdu::proxy::{self, Proxy};
@@ -60,6 +60,7 @@ async fn upstream() -> String {
     let app = Router::new().fallback(any(|request: Request<Body>| async move {
         match request.uri().path() {
             "/Items/42/PlaybackInfo" => axum::Json(serde_json::json!({
+                "PlaySessionId": "upstream-session",
                 "MediaSources": [{
                     "Id": "src-1",
                     "Path": "/mnt/cloud/115/媒体库/电影/片.mkv",
@@ -103,6 +104,107 @@ async fn serve(app: Router) -> String {
         let _ = axum::serve(listener, app).await;
     });
     format!("http://{address}")
+}
+
+#[derive(Clone, Debug)]
+struct MediaRequest {
+    method: String,
+    range: Option<String>,
+    user_agent: String,
+}
+
+async fn media_server() -> (String, Arc<Mutex<Vec<MediaRequest>>>) {
+    use std::sync::atomic::AtomicU16;
+
+    let status = Arc::new(AtomicU16::new(StatusCode::OK.as_u16()));
+    let (url, _, requests) = media_server_with_status(status).await;
+    (url, requests)
+}
+
+async fn media_server_with_status(
+    status: Arc<std::sync::atomic::AtomicU16>,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicU16>,
+    Arc<Mutex<Vec<MediaRequest>>>,
+) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let response_status = status.clone();
+    let app = Router::new().fallback(any(move |request: Request<Body>| {
+        let seen = seen.clone();
+        let response_status = response_status.clone();
+        async move {
+            seen.lock().unwrap().push(MediaRequest {
+                method: request.method().as_str().to_owned(),
+                range: request
+                    .headers()
+                    .get("range")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned),
+                user_agent: request
+                    .headers()
+                    .get("user-agent")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned(),
+            });
+            let configured = response_status.load(std::sync::atomic::Ordering::Acquire);
+            if configured != StatusCode::OK.as_u16() {
+                return StatusCode::from_u16(configured).unwrap().into_response();
+            }
+            let content = b"0123456789abcdef";
+            let requested = request
+                .headers()
+                .get("range")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("bytes="))
+                .and_then(|value| value.split_once('-'));
+            let (status, start, end) = match requested {
+                Some((start, end)) if !start.is_empty() => {
+                    let start = start.parse::<usize>().unwrap();
+                    let end = end
+                        .parse::<usize>()
+                        .unwrap_or(content.len() - 1)
+                        .min(content.len() - 1);
+                    (StatusCode::PARTIAL_CONTENT, start, end)
+                }
+                _ => (StatusCode::OK, 0, content.len() - 1),
+            };
+            let body = if request.method() == axum::http::Method::HEAD {
+                Body::empty()
+            } else {
+                Body::from(content[start..=end].to_vec())
+            };
+            let mut response = axum::response::Response::new(body);
+            *response.status_mut() = status;
+            let headers = response.headers_mut();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("video/mp4"),
+            );
+            headers.insert(
+                axum::http::header::ACCEPT_RANGES,
+                axum::http::HeaderValue::from_static("bytes"),
+            );
+            headers.insert(
+                axum::http::header::CONTENT_LENGTH,
+                axum::http::HeaderValue::from_str(&(end - start + 1).to_string()).unwrap(),
+            );
+            if status == StatusCode::PARTIAL_CONTENT {
+                headers.insert(
+                    axum::http::header::CONTENT_RANGE,
+                    axum::http::HeaderValue::from_str(&format!(
+                        "bytes {start}-{end}/{}",
+                        content.len()
+                    ))
+                    .unwrap(),
+                );
+            }
+            response
+        }
+    }));
+    (serve(app).await, status, requests)
 }
 
 #[tokio::test]
@@ -156,38 +258,62 @@ async fn uses_the_authenticated_users_115_account_and_isolates_cached_redirects(
         }
     }));
     let host = serve(app).await;
-    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://edge.example");
+    let (media, media_requests) = media_server().await;
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", &media);
 
-    let (status, headers, _) = call(
+    let (status, _, body) = call(
         proxy.clone(),
         "GET",
         "/emby/Videos/42/stream?DeviceId=shared&UserId=uid-bob&Username=bob&api_key=alice-session",
     )
     .await;
-    assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(headers["location"], "https://edge.example/uid-alice");
-    let (status, headers, _) = call(
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "0123456789abcdef");
+    let (status, _, _) = call(
         proxy.clone(),
         "GET",
         "/Videos/42/stream?DeviceId=shared&UserId=alice&api_key=bob-session",
     )
     .await;
-    assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(headers["location"], "https://edge.example/uid-bob");
-    let (status, headers, _) = call(
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
         proxy.clone(),
         "GET",
         "/Videos/42/stream?DeviceId=shared&api_key=alice-session",
     )
     .await;
-    assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(headers["location"], "https://edge.example/uid-alice");
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(
         *stub.asked.lock().unwrap(),
         ["uid-alice:/film.mkv", "uid-bob:/film.mkv"]
     );
+    assert_eq!(
+        media_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.user_agent.as_str())
+            .collect::<Vec<_>>(),
+        ["SenPlayer/6.3.1"; 3]
+    );
 
     allow_alice.store(false, Ordering::Relaxed);
+    let (status, _, _) = call(
+        proxy.clone(),
+        "GET",
+        "/Videos/42/stream?DeviceId=shared&api_key=alice-session",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stub.asked.lock().unwrap().len(), 2);
+
+    let stop = Request::post("/Sessions/Playing/Stopped?DeviceId=shared&api_key=alice-session")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"ItemId": "42", "PlaySessionId": ""}).to_string(),
+        ))
+        .unwrap();
+    send(proxy.clone(), stop).await;
     let (status, _, _) = call(
         proxy.clone(),
         "GET",
@@ -214,8 +340,20 @@ async fn uses_the_authenticated_users_115_account_and_isolates_cached_redirects(
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
+    let stop = Request::post("/Sessions/Playing/Stopped?DeviceId=shared&api_key=bob-session")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"ItemId": "42", "PlaySessionId": ""}).to_string(),
+        ))
+        .unwrap();
+    let (_, _, _) = send(proxy.clone(), stop).await;
     stub.bound.lock().unwrap().remove("uid-bob");
-    let (status, _, message) = call(proxy, "GET", "/Videos/42/stream?api_key=bob-session").await;
+    let (status, _, message) = call(
+        proxy,
+        "GET",
+        "/Videos/42/stream?DeviceId=shared&api_key=bob-session",
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(message.contains("绑定自己的网盘播放账号"));
 }
@@ -256,22 +394,27 @@ async fn reconnect_reuses_the_authorized_redirect_without_reasking_playback_info
         }
     }));
     let host = serve(app).await;
-    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://edge.example");
+    let (media, _) = media_server().await;
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", &media);
     let stream = "/Videos/42/stream?MediaSourceId=src-1&DeviceId=device-1&api_key=alice-session";
 
-    let (status, headers, _) = call(proxy.clone(), "GET", stream).await;
-    assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(headers["location"], "https://edge.example/uid-alice");
+    let (status, _, body) = call(proxy.clone(), "GET", stream).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "0123456789abcdef");
 
-    let (status, headers, _) = call(proxy, "GET", stream).await;
-    assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(headers["location"], "https://edge.example/uid-alice");
+    let (status, _, body) = call(proxy.clone(), "GET", stream).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "0123456789abcdef");
+    let (status, headers, body) = call(proxy, "HEAD", stream).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-length"], "16");
+    assert!(body.is_empty());
     assert_eq!(playback_info_calls.load(Ordering::Relaxed), 1);
     assert_eq!(*stub.asked.lock().unwrap(), ["uid-alice:/film.mkv"]);
 }
 
 #[tokio::test]
-async fn a_changed_client_network_mints_a_new_link_instead_of_reusing_the_bound_url() {
+async fn a_changed_client_network_reuses_the_pinned_link_for_seek_ranges() {
     use std::net::SocketAddr;
 
     let host = serve(
@@ -294,7 +437,8 @@ async fn a_changed_client_network_mints_a_new_link_instead_of_reusing_the_bound_
         })),
     )
     .await;
-    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", "https://edge.example");
+    let (media, media_requests) = media_server().await;
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", &media);
     let stream = "/Videos/42/stream?MediaSourceId=src-1&DeviceId=device-1&api_key=alice-session";
 
     let first = Request::get(stream)
@@ -307,10 +451,14 @@ async fn a_changed_client_network_mints_a_new_link_instead_of_reusing_the_bound_
     let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy.clone()), first)
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.status(), StatusCode::OK);
+    let first = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(first.as_ref(), b"0123456789abcdef");
 
-    let second = Request::get(stream)
+    let resumed = "/Videos/42/stream?MediaSourceId=src-1&DeviceId=device-2&api_key=alice-session";
+    let second = Request::get(resumed)
         .header("user-agent", "SenPlayer/6.3.1")
+        .header("range", "bytes=2-5")
         .extension(ConnectInfo(
             "203.0.113.20:32000".parse::<SocketAddr>().unwrap(),
         ))
@@ -319,8 +467,102 @@ async fn a_changed_client_network_mints_a_new_link_instead_of_reusing_the_bound_
     let response = ServiceExt::<Request<Body>>::oneshot(proxy::app(proxy), second)
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(*stub.fresh.lock().unwrap(), [false, true]);
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()["content-range"], "bytes 2-5/16");
+    let second = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(second.as_ref(), b"2345");
+    let media_requests = media_requests.lock().unwrap();
+    assert_eq!(media_requests.len(), 2);
+    assert!(media_requests.iter().all(|request| request.method == "GET"));
+    assert_eq!(media_requests[0].range, None);
+    assert_eq!(media_requests[1].range.as_deref(), Some("bytes=2-5"));
+    assert_eq!(*stub.fresh.lock().unwrap(), [false]);
+    assert_eq!(stub.asked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_rejected_pinned_link_stays_pinned_until_that_play_session_stops() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    let host = serve(
+        Router::new().fallback(any(|request: Request<Body>| async move {
+            match request.uri().path() {
+                "/Users/Me" => axum::Json(serde_json::json!({
+                    "Id": "uid-alice",
+                    "Name": "alice",
+                }))
+                .into_response(),
+                "/Items/42/PlaybackInfo" => axum::Json(serde_json::json!({
+                    "MediaSources": [{
+                        "Id": "src-1",
+                        "Path": "/mnt/cloud/115/film.mkv",
+                    }]
+                }))
+                .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        })),
+    )
+    .await;
+    let status = Arc::new(AtomicU16::new(StatusCode::OK.as_u16()));
+    let (media, _, requests) = media_server_with_status(status.clone()).await;
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", &media);
+    let first = "/Videos/42/stream?MediaSourceId=src-1&DeviceId=device-1&PlaySessionId=play-1&api_key=alice-session";
+    let second = "/Videos/42/stream?MediaSourceId=src-1&DeviceId=device-1&PlaySessionId=play-2&api_key=alice-session";
+
+    assert_eq!(call(proxy.clone(), "GET", first).await.0, StatusCode::OK);
+    let pause = Request::post("/Sessions/Playing/Progress?DeviceId=device-1&api_key=alice-session")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "ItemId": "42",
+                "PlaySessionId": "play-1",
+                "IsPaused": true,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    send(proxy.clone(), pause).await;
+    assert_eq!(call(proxy.clone(), "GET", first).await.0, StatusCode::OK);
+    assert_eq!(stub.asked.lock().unwrap().len(), 1);
+
+    status.store(StatusCode::FORBIDDEN.as_u16(), Ordering::Release);
+    assert_eq!(
+        call(proxy.clone(), "GET", first).await.0,
+        StatusCode::FORBIDDEN
+    );
+    status.store(StatusCode::NOT_FOUND.as_u16(), Ordering::Release);
+    assert_eq!(
+        call(proxy.clone(), "GET", first).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(stub.asked.lock().unwrap().len(), 1);
+    assert_eq!(*stub.fresh.lock().unwrap(), [false]);
+
+    status.store(StatusCode::OK.as_u16(), Ordering::Release);
+    assert_eq!(call(proxy.clone(), "GET", second).await.0, StatusCode::OK);
+    assert_eq!(stub.asked.lock().unwrap().len(), 2);
+
+    let stop = Request::post("/Sessions/Playing/Stopped?DeviceId=device-1&api_key=alice-session")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"ItemId": "42", "PlaySessionId": "play-1"}).to_string(),
+        ))
+        .unwrap();
+    send(proxy.clone(), stop).await;
+
+    assert_eq!(call(proxy.clone(), "GET", second).await.0, StatusCode::OK);
+    assert_eq!(stub.asked.lock().unwrap().len(), 2);
+    assert_eq!(call(proxy.clone(), "GET", first).await.0, StatusCode::OK);
+    assert_eq!(stub.asked.lock().unwrap().len(), 3);
+    assert_eq!(*stub.fresh.lock().unwrap(), [false, false, false]);
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.user_agent == "SenPlayer/6.3.1")
+    );
 }
 
 #[tokio::test]
@@ -372,11 +614,8 @@ async fn emby_revalidates_the_user_from_a_successful_proxy_login() {
         }
     })))
     .await;
-    let (mut proxy, stub) = make_proxy(
-        &host,
-        "/CloudNAS/CloudDrive/115open/emby => /emby",
-        "https://edge.example",
-    );
+    let (media, _) = media_server().await;
+    let (mut proxy, stub) = make_proxy(&host, "/CloudNAS/CloudDrive/115open/emby => /emby", &media);
     let config = Arc::get_mut(&mut proxy).unwrap();
     let unique = getrandom::u64().unwrap();
     let directory = std::env::temp_dir().join(format!("pley302-proxy-{unique:x}"));
@@ -400,9 +639,9 @@ async fn emby_revalidates_the_user_from_a_successful_proxy_login() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let (status, headers, _) = call(proxy.clone(), "GET", stream).await;
-    assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(headers["location"], "https://edge.example/uid-alice");
+    let (status, _, body) = call(proxy.clone(), "GET", stream).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "0123456789abcdef");
     assert_eq!(*stub.asked.lock().unwrap(), ["uid-alice:/emby/film.mkv"]);
 
     revoked.store(true, Ordering::Relaxed);
@@ -429,7 +668,7 @@ async fn retired_pley_login_and_token_cannot_be_used() {
 }
 
 #[tokio::test]
-async fn jellyfin_preserves_native_playback_and_only_redirects_authorized_mapped_direct_play() {
+async fn jellyfin_preserves_native_playback_and_only_proxies_authorized_mapped_direct_play() {
     let host = serve(Router::new().fallback(any(|request: Request<Body>| async move {
         match (request.method().as_str(), request.uri().path()) {
             ("GET", "/jellyfin/Users/Me") => {
@@ -468,11 +707,8 @@ async fn jellyfin_preserves_native_playback_and_only_redirects_authorized_mapped
             _ => StatusCode::NOT_FOUND.into_response(),
         }
     }))).await;
-    let (mut proxy, stub) = make_proxy(
-        &format!("{host}/jellyfin"),
-        "/mnt/115 => /media",
-        "https://edge.example",
-    );
+    let (media, _) = media_server().await;
+    let (mut proxy, stub) = make_proxy(&format!("{host}/jellyfin"), "/mnt/115 => /media", &media);
     let server = &mut Arc::get_mut(&mut proxy).unwrap().server;
     server.kind = Some(MediaServerKind::Jellyfin);
     server.public_address = "https://media.example/watch".into();
@@ -494,14 +730,14 @@ async fn jellyfin_preserves_native_playback_and_only_redirects_authorized_mapped
         "/videos/42/master.m3u8"
     );
 
-    let (status, headers, _) = call(
+    let (status, _, body) = call(
         proxy.clone(),
         "GET",
         "/watch/Videos/42/stream.mp4?static=true&userId=uid-bob&api_key=user-token",
     )
     .await;
-    assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(headers["location"], "https://edge.example/uid-alice");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "0123456789abcdef");
     assert_eq!(*stub.asked.lock().unwrap(), ["uid-alice:/media/film.mp4"]);
 
     let (status, _, body) = call(
@@ -589,6 +825,7 @@ fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>
         mapping: Mapping::new(&server),
         index: Arc::new(Mutex::new(StrmIndex::new(&[]))),
         redirects: Redirects::new(60, 2, 64),
+        leases: PlaybackLeases::new(64),
         playback: Ttl::new(60),
         login_names: None,
         drive: stub.clone(),
@@ -598,7 +835,6 @@ fn make_proxy(host: &str, mapping: &str, url: &str) -> (Arc<Proxy>, Arc<Stub115>
             .build()
             .unwrap(),
         rewrite_cors_js: false,
-        verify: false,
         trusted_proxies: Vec::new(),
         server,
     });
@@ -610,13 +846,20 @@ async fn call(
     method: &str,
     uri: &str,
 ) -> (StatusCode, HashMap<String, String>, String) {
-    let app = proxy::app(proxy);
     let request = Request::builder()
         .method(method)
         .uri(uri)
         .header("user-agent", "SenPlayer/6.3.1")
         .body(Body::empty())
         .unwrap();
+    send(proxy, request).await
+}
+
+async fn send(
+    proxy: Arc<Proxy>,
+    request: Request<Body>,
+) -> (StatusCode, HashMap<String, String>, String) {
+    let app = proxy::app(proxy);
     let response = ServiceExt::<Request<Body>>::oneshot(app, request)
         .await
         .unwrap();
@@ -650,6 +893,7 @@ async fn playback_info_is_pointed_back_at_us() {
         "{path}"
     );
     assert!(path.contains("MediaSourceId=src-1"));
+    assert!(path.contains("PlaySessionId=upstream-session"));
     assert_eq!(source["Protocol"], "Http");
     assert_eq!(source["IsRemote"], true);
 }
@@ -969,7 +1213,8 @@ async fn emby_preserves_native_sources_and_routes_only_managed_sources() {
         }
     })))
     .await;
-    let (mut proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /cloud", "https://unused");
+    let (media, _) = media_server().await;
+    let (mut proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /cloud", &media);
     let settings = Arc::get_mut(&mut proxy).unwrap();
     settings.server.direct_path = "/mnt/native".into();
     settings.mapping = Mapping::new(&settings.server);
@@ -1004,13 +1249,14 @@ async fn emby_preserves_native_sources_and_routes_only_managed_sources() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, "native bytes");
     }
-    let (status, _, _) = call(
+    let (status, _, body) = call(
         proxy,
         "GET",
         "/Videos/42/stream?api_key=user-token&MediaSourceId=managed",
     )
     .await;
-    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "0123456789abcdef");
     assert_eq!(*stub.asked.lock().unwrap(), ["uid-alice:/cloud/film.mkv"]);
 }
 

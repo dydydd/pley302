@@ -21,7 +21,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
 
 use crate::account_store::EXPIRED_MESSAGE;
-use crate::cache::{Redirects, Ttl};
+use crate::cache::{
+    PlaybackLease, PlaybackLeaseError, PlaybackLeaseKey, PlaybackLeases, Redirects, Ttl,
+};
 use crate::config::{
     MediaServer, MediaServerKind, PlaybackLine, normalize_user_id, normalize_username,
 };
@@ -78,13 +80,13 @@ pub struct Proxy {
     pub mapping: Mapping,
     pub index: Arc<Mutex<StrmIndex>>,
     pub redirects: Redirects,
+    pub leases: PlaybackLeases,
     pub playback: Ttl<Value>,
     pub login_names: Option<Arc<Library>>,
     pub drive: Arc<dyn Resolver>,
     pub http: reqwest::Client,
     pub upstream_http: reqwest::Client,
     pub rewrite_cors_js: bool,
-    pub verify: bool,
     pub trusted_proxies: Vec<IpAddr>,
 }
 
@@ -109,7 +111,6 @@ struct PlaybackStreamRequest<'a> {
     headers: &'a HashMap<String, String>,
     verified: Option<PlaybackUser>,
     download: bool,
-    ip: Option<IpAddr>,
 }
 
 fn prefixed_path<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
@@ -288,7 +289,6 @@ impl Proxy {
                     headers: &headers,
                     verified,
                     download,
-                    ip,
                 })
                 .await
         {
@@ -651,11 +651,29 @@ impl Proxy {
         let mapping = self.mapping.clone();
         let item = item.to_owned();
         let base = base.to_owned();
+        let play_session = answer
+            .get("PlaySessionId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                answer
+                    .get("playSessionId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+            })
+            .or_else(|| upstream::explicit_play_session(query))
+            .map(str::to_owned);
         let started = std::time::Instant::now();
         let result = tokio::task::spawn_blocking(move || {
-            upstream::rewrite_playback_info(&answer, &item, &base, &token, &device, |source| {
-                Self::playback_target(&index, &mapping, source, false).is_some()
-            })
+            upstream::rewrite_playback_info(
+                &answer,
+                &item,
+                &base,
+                &token,
+                &device,
+                play_session.as_deref().unwrap_or_default(),
+                |source| Self::playback_target(&index, &mapping, source, false).is_some(),
+            )
         })
         .await;
         metrics::PLAYBACK_DECISION.record(started.elapsed(), result.is_err());
@@ -700,7 +718,6 @@ impl Proxy {
             headers,
             verified,
             download,
-            ip,
         } = request;
         let jellyfin = self.server.kind() == MediaServerKind::Jellyfin;
         let agent = headers.get("user-agent").cloned().unwrap_or_default();
@@ -734,25 +751,26 @@ impl Proxy {
             return Some(error(StatusCode::FORBIDDEN, "当前账号的上游权限禁止此操作"));
         }
 
-        let token_hash = Sha1::digest(&token);
-        let redirect_base = user.as_ref().ok().map(|user| {
-            let purpose = if download { "download" } else { "stream" };
-            format!("{purpose}:{item}:{wanted}:{}:{token_hash:x}", user.id)
+        let token_hash = format!("{:x}", Sha1::digest(&token));
+        let purpose = if download { "download" } else { "stream" };
+        let session = upstream::playback_session(query, &token, &device, &agent);
+        let lease_key = user.as_ref().ok().map(|user| PlaybackLeaseKey {
+            server: self.server.host.trim_end_matches('/').to_string(),
+            user_id: user.id.clone(),
+            token_hash: token_hash.clone(),
+            purpose: purpose.to_string(),
+            item_id: item.to_string(),
+            source_id: wanted.to_string(),
+            play_session_id: upstream::explicit_play_session(query)
+                .unwrap_or_default()
+                .to_string(),
         });
-        let ip_hash = Sha1::digest(ip.map(|ip| ip.to_string()).unwrap_or_default());
-        let redirect_key = redirect_base
-            .as_ref()
-            .map(|base| format!("{base}:{ip_hash:x}"));
-        if let Some(key) = &redirect_key
-            && let Some(url) = self.redirects.reuse(key, &agent, &device)
-            && (!self.verify || self.reachable(&url, &agent).await)
+        if let Some(key) = &lease_key
+            && let Some(lease) = self.leases.get(key)
         {
-            tracing::info!("302 from cache for {item}");
-            return Some(redirect_response(&url));
+            tracing::info!("playback lease hit for {item}");
+            return Some(self.proxy_remote_media(method, &lease, headers).await);
         }
-        let address_changed = redirect_base
-            .as_ref()
-            .is_some_and(|base| self.redirects.has_prefix(&format!("{base}:")));
 
         // For a verified user, check item access with the same identity and token.
         let (mut authorized_query, mut authorized_headers);
@@ -878,25 +896,23 @@ impl Proxy {
             Kind::Path | Kind::Pickcode => {}
         }
         let viewer_name = user.username.as_deref().and_then(normalize_username);
-        let session = upstream::playback_session(query, &token, &device, &agent);
         let viewer = Viewer {
             id: &user.id,
             name: viewer_name.as_deref(),
             session: &session,
         };
-        let resolve = |fresh| self.drive.resolve_for_user(&target, &agent, fresh, viewer);
-        let result = match resolve(address_changed).await {
-            Ok(Some(url))
-                if !address_changed && self.verify && !self.reachable(&url, &agent).await =>
-            {
-                tracing::info!("the link for {item} did not answer; minting another");
-                resolve(true).await
-            }
-            result => result,
+        let Some(key) = lease_key else {
+            return Some(error(StatusCode::UNAUTHORIZED, "无法确认播放租约身份"));
         };
-        let url = match result {
-            Ok(Some(url)) => url,
-            Ok(None) => {
+        let lease = match self
+            .leases
+            .get_or_resolve(key, &agent, || {
+                self.drive.resolve_for_user(&target, &agent, false, viewer)
+            })
+            .await
+        {
+            Ok(lease) => lease,
+            Err(PlaybackLeaseError::Unbound) => {
                 return Some(error(
                     StatusCode::FORBIDDEN,
                     "请先在用户面板「我的」绑定自己的网盘播放账号",
@@ -904,41 +920,72 @@ impl Proxy {
             }
             Err(err) => {
                 tracing::warn!(%item, %err, "playback failed");
-                return Some(error(StatusCode::BAD_GATEWAY, &err));
+                return Some(error(StatusCode::BAD_GATEWAY, &err.to_string()));
             }
         };
-        let response = redirect_response(&url);
-        if response.status() == StatusCode::FOUND
-            && let Some(key) = redirect_key
-        {
-            tracing::info!("302 for {item}");
-            self.redirects.put(&key, &agent, &device, &url);
-        }
-        Some(response)
+        tracing::info!("playback lease created for {item}");
+        Some(self.proxy_remote_media(method, &lease, headers).await)
     }
 
-    /// A HEAD to the edge: a link 115 already dropped should not be handed on.
-    async fn reachable(&self, url: &str, agent: &str) -> bool {
-        let Ok(url) = url::Url::parse(url) else {
-            return false;
+    /// Stream one pinned playback URL back to the player.
+    ///
+    /// This is the transport that makes the lease effective. A redirect would
+    /// hand the CDN URL to the player and remove our ability to reuse it after
+    /// a seek or a network change.
+    async fn proxy_remote_media(
+        &self,
+        method: &Method,
+        lease: &PlaybackLease,
+        headers: &HashMap<String, String>,
+    ) -> Response {
+        let url = match url::Url::parse(&lease.url) {
+            Ok(url) if valid_redirect(&url) => url,
+            _ => return error(StatusCode::BAD_GATEWAY, "媒体直链地址无效"),
         };
-        if !valid_redirect(&url) {
-            return false;
+        let mut request = self
+            .http
+            .request(method.clone(), url)
+            .header(header::USER_AGENT, &lease.user_agent)
+            .header(header::ACCEPT_ENCODING, "identity");
+        if let Some(range) = headers.get("range") {
+            request = request.header(header::RANGE, range);
         }
-        match self
-            .upstream_http
-            .head(url)
-            .header("User-Agent", agent)
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-        {
-            Ok(response) => response.status().as_u16() < 400,
+        if let Some(if_range) = headers.get("if-range") {
+            request = request.header(header::IF_RANGE, if_range);
+        }
+        let upstream = match request.send().await {
+            Ok(response) => response,
             Err(err) => {
-                tracing::debug!(err = %err.without_url(), "the link did not answer");
-                false
+                tracing::warn!(err = %err.without_url(), "pinned media request failed");
+                return error(StatusCode::BAD_GATEWAY, "网盘媒体请求失败");
             }
+        };
+        let status = upstream.status();
+        if status == StatusCode::UNAUTHORIZED
+            || status == StatusCode::FORBIDDEN
+            || status == StatusCode::NOT_FOUND
+        {
+            tracing::warn!(%status, %method, "pinned media URL was rejected by the drive");
         }
+        let mut response = stream_upstream(upstream, None).await;
+        let response_headers = response.headers_mut();
+        response_headers.remove(header::SET_COOKIE);
+        response_headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        response_headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        response_headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("Content-Range, Content-Length, Content-Type, Accept-Ranges"),
+        );
+        response_headers
+            .entry(header::ACCEPT_RANGES)
+            .or_insert(HeaderValue::from_static("bytes"));
+        response
     }
 
     /// Everything else: the same request, upstream, with the body streaming back.
@@ -958,6 +1005,39 @@ impl Proxy {
         ip: Option<IpAddr>,
     ) -> Response {
         let observed_at = watch::now_ms();
+        let report_payload = if *method == Method::POST
+            && let Some(report) = Report::parse(path)
+            && let Some(payload) = body.and_then(|body| serde_json::from_slice::<Value>(body).ok())
+        {
+            if report == Report::Stopped {
+                let query = url::form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes())
+                    .into_owned()
+                    .collect();
+                let token = self.request_token(&query, headers);
+                if !token.is_empty() {
+                    let item = payload["ItemId"]
+                        .as_str()
+                        .or_else(|| payload["Item"]["Id"].as_str())
+                        .unwrap_or_default();
+                    let play_session = payload["PlaySessionId"]
+                        .as_str()
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| upstream::explicit_play_session(&query))
+                        .unwrap_or_default();
+                    let token_hash = format!("{:x}", Sha1::digest(&token));
+                    let removed = self.leases.stop(
+                        self.server.host.trim_end_matches('/'),
+                        &token_hash,
+                        item,
+                        play_session,
+                    );
+                    tracing::info!(item, removed, "released playback leases");
+                }
+            }
+            Some((report, payload))
+        } else {
+            None
+        };
         if *method == Method::POST && SIGN_IN.is_match(path) {
             let content_type = headers
                 .get("content-type")
@@ -1019,28 +1099,28 @@ impl Proxy {
             }
             return response;
         }
-        if let Some(library) = &self.login_names
-            && *method == Method::POST
+        if *method == Method::POST
             && upstream.status().is_success()
-            && let Some(report) = Report::parse(path)
-            && let Some(payload) = body.and_then(|body| serde_json::from_slice::<Value>(body).ok())
+            && let Some((report, payload)) = report_payload
         {
             let query = url::form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes())
                 .into_owned()
                 .collect();
             let token = self.request_token(&query, headers);
             let device = device_id_from(&query, headers);
-            Observation {
-                report,
-                payload,
-                observed_at,
-                ip,
-                user_agent: headers
-                    .get("user-agent")
-                    .map_or_else(String::new, |agent| truncate(agent, 256)),
+            if let Some(library) = &self.login_names {
+                Observation {
+                    report,
+                    payload,
+                    observed_at,
+                    ip,
+                    user_agent: headers
+                        .get("user-agent")
+                        .map_or_else(String::new, |agent| truncate(agent, 256)),
+                }
+                .record(&self.http, library.as_ref(), &self.server, &token, &device)
+                .await;
             }
-            .record(&self.http, library.as_ref(), &self.server, &token, &device)
-            .await;
         }
         if *method == Method::POST
             && urlencoding::decode(path).is_ok_and(|path| SIGN_IN.is_match(&path))

@@ -17,7 +17,6 @@ const numericFields = [
   { key: 'mediasources_cache_ttl', label: '播放信息缓存（秒）', hint: '缓存 PlaybackInfo，减少对上游的请求。' },
 ];
 const toggles = {
-  verify_redirect: '直链验活',
   rewrite_cors_js: '修补网页播放器 CORS',
 };
 

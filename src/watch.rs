@@ -19,6 +19,7 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 /// The playback lifecycle reported by Emby-compatible clients.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Report {
     Started,
     Progress,

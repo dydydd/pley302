@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use crate::admin_credentials::password_is_valid;
-use crate::cache::{Redirects, Ttl};
+use crate::cache::{PlaybackLeases, Redirects, Ttl};
 use crate::config::{
     Config, MediaServer, MediaServerKind, PlaybackLine, Provider, env_setting, mask_cookie,
     normalize_username,
@@ -274,13 +274,13 @@ impl Runtime {
                 shared.url_share_limit,
                 shared.max_cache_entries,
             ),
+            leases: PlaybackLeases::new(shared.max_cache_entries),
             playback: Ttl::with_capacity(shared.mediasources_cache_ttl, shared.max_cache_entries),
             login_names: login_library,
             drive,
             http: self.http.clone(),
             upstream_http: self.upstream_http.clone(),
             rewrite_cors_js: shared.rewrite_cors_js,
-            verify: shared.verify_redirect,
             trusted_proxies: shared
                 .trusted_proxies
                 .iter()
@@ -1164,6 +1164,7 @@ async fn health(State(runtime): State<Arc<Runtime>>, headers: HeaderMap) -> Resp
                 "proxy_port": server.proxy_port,
                 "listening": proxy.is_some(),
                 "redirects": proxy.map_or(0, |proxy| proxy.redirects.active_count()),
+                "leases": proxy.map_or(0, |proxy| proxy.leases.active_count()),
                 "directories": index.as_ref().map_or(0, |stats| stats.directories),
                 "files": index.as_ref().map_or(0, |stats| stats.files),
             })
@@ -1834,6 +1835,7 @@ async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
     }
     for proxy in runtime.active_proxies() {
         proxy.redirects.clear();
+        proxy.leases.clear();
         proxy.playback.clear();
         proxy.drive.clear();
     }
