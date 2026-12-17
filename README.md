@@ -1,8 +1,9 @@
 # pley302
 
-一个给 Emby / Pley 用的播放网关：媒体库的 `.strm` 指向 115，播放时由本服务换取
-115 边缘节点直链并代为传输媒体字节。一次播放固定使用同一个直链，暂停、快进、
-Range 请求和客户端换网都不会换链；收到 `Sessions/Playing/Stopped` 后才释放。
+一个给 Emby / Pley 用的 302 中转：媒体库的 `.strm` 指向 115，播放时由本服务换取
+115 边缘节点直链并返回 302，媒体字节由播放器直接从 CDN 读取。一次播放固定使用
+同一个直链，暂停、快进、Range 请求和客户端换网都不会换链；收到
+`Sessions/Playing/Stopped` 后才释放。
 
 用 Rust 写成，115 那一侧用 [`driver115`](https://github.com/dydydd/driver115)；管理面板
 和配置文件与 Python 版一致，所以旧的 `config.yaml` 可以直接拿来用。
@@ -15,9 +16,9 @@ Range 请求和客户端换网都不会换链；收到 `Sessions/Playing/Stopped
    `DirectStreamUrl`、`DirectPlayUrl` 改成指向本服务的 `/videos/{id}/stream`，
    `Protocol=Http`、`IsRemote=true`。
 2. `GET /videos|audio/{id}/stream[.ext]|original`、`GET /Items/{id}/Download`：
-   取到源路径，映射成 115 的路径，为本次播放换一个直链，并由本服务转发媒体字节。
-   同一用户、条目、媒体源和 `PlaySessionId` 在停止播放前始终复用该链接；CDN
-   返回 `401`、`403` 或 `404` 时原样返回，不在播放中自动换链。
+   取到源路径，映射成 115 的路径，为本次播放换一个直链并回 302。
+   同一用户、条目、媒体源和 `PlaySessionId` 在停止播放前始终复用该链接，不在
+   播放中验活或自动换链。
 3. 其它请求原样转发（响应体流式回传）。
 
 另外两条自己的路由：`/d/<path>` 直接 302（给外部路径直链用），`/r/<path>` 由本服务把字节转出来。

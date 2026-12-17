@@ -12,16 +12,14 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{Method, StatusCode, Uri, header};
+use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use regex::Regex;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
-use crate::cache::{
-    PlaybackLease, PlaybackLeaseError, PlaybackLeaseKey, PlaybackLeases, Redirects, Ttl,
-};
+use crate::cache::{PlaybackLeaseError, PlaybackLeaseKey, PlaybackLeases, Redirects, Ttl};
 use crate::config::EmbyServer;
 use crate::emby::{
     self, UpstreamError, api_key_from, device_id_from, media_source_path, pick_source,
@@ -163,7 +161,7 @@ async fn dispatch(State(proxy): State<Arc<Proxy>>, request: axum::extract::Reque
             .or_else(|| DOWNLOAD.captures(&path))
             .and_then(|c| c.name("item").map(|m| m.as_str().to_string()))
             .unwrap_or_default();
-        return play(&proxy, &parts.method, &item, &query, &headers).await;
+        return play(&proxy, &item, &query, &headers).await;
     }
     release_stopped(&proxy, &path, &query, &headers, body.as_deref());
     let force_buffer = proxy.rewrite_cors_js && BASEHTML.is_match(&path);
@@ -342,7 +340,6 @@ fn base_url(proxy: &Arc<Proxy>, headers: &HashMap<String, String>) -> String {
 /// Serve one managed media stream through a lease fixed for the whole playback.
 async fn play(
     proxy: &Arc<Proxy>,
-    method: &Method,
     item: &str,
     query: &HashMap<String, String>,
     headers: &HashMap<String, String>,
@@ -368,7 +365,7 @@ async fn play(
     if let Some(lease) = proxy.leases.get(&lease_key) {
         crate::metrics::add(&crate::metrics::URL_HITS);
         tracing::info!("playback lease hit for {item}");
-        return proxy_remote_media(proxy, method, &lease, headers).await;
+        return redirect_response(&lease.url);
     }
 
     let answer = match emby::playback_info(
@@ -414,7 +411,7 @@ async fn play(
     let lease = match proxy
         .leases
         .get_or_resolve(lease_key, &agent, || {
-            proxy.v115.resolve(&target, &agent, false)
+            proxy.v115.resolve(&target, &agent, true)
         })
         .await
     {
@@ -429,7 +426,7 @@ async fn play(
         }
     };
     tracing::info!("playback lease created for {item}");
-    proxy_remote_media(proxy, method, &lease, headers).await
+    redirect_response(&lease.url)
 }
 
 fn private_key(value: &str) -> String {
@@ -439,70 +436,6 @@ fn private_key(value: &str) -> String {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     format!("{:x}", hasher.finish())
-}
-
-async fn proxy_remote_media(
-    proxy: &Arc<Proxy>,
-    method: &Method,
-    lease: &PlaybackLease,
-    headers: &HashMap<String, String>,
-) -> Response {
-    let url = match url::Url::parse(&lease.url) {
-        Ok(url)
-            if matches!(url.scheme(), "http" | "https")
-                && url.host().is_some()
-                && url.username().is_empty()
-                && url.password().is_none() =>
-        {
-            url
-        }
-        _ => {
-            return error(
-                StatusCode::BAD_GATEWAY,
-                "the media target is not a usable URL",
-            );
-        }
-    };
-    let mut request = proxy
-        .http
-        .request(method.clone(), url)
-        .header(header::USER_AGENT, &lease.user_agent)
-        .header(header::ACCEPT_ENCODING, "identity");
-    if let Some(range) = headers.get("range") {
-        request = request.header(header::RANGE, range);
-    }
-    if let Some(if_range) = headers.get("if-range") {
-        request = request.header(header::IF_RANGE, if_range);
-    }
-    let upstream = match request.send().await {
-        Ok(response) => response,
-        Err(err) => {
-            tracing::warn!("pinned media request failed: {}", err.without_url());
-            return error(StatusCode::BAD_GATEWAY, "the media request failed");
-        }
-    };
-    let status = upstream.status();
-    if status == StatusCode::UNAUTHORIZED
-        || status == StatusCode::FORBIDDEN
-        || status == StatusCode::NOT_FOUND
-    {
-        tracing::warn!(%status, %method, "the drive rejected the pinned media URL");
-    }
-    let mut response = stream_upstream(upstream, false).await;
-    let response_headers = response.headers_mut();
-    response_headers.remove(header::SET_COOKIE);
-    response_headers.insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
-    response_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
-    response_headers.insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        "Content-Range, Content-Length, Content-Type, Accept-Ranges"
-            .parse()
-            .unwrap(),
-    );
-    response_headers
-        .entry(header::ACCEPT_RANGES)
-        .or_insert("bytes".parse().unwrap());
-    response
 }
 
 fn release_stopped(

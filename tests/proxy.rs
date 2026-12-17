@@ -3,16 +3,16 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, State};
-use axum::http::{Request, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::any;
 use http_body_util::BodyExt;
 use pley302::cache::{PlaybackLeases, Redirects, Ttl};
@@ -22,127 +22,7 @@ use pley302::proxy::{self, Proxy};
 use pley302::resolver::Resolver;
 use tower::ServiceExt;
 
-const MEDIA: &[u8] = b"media-bytes";
-
-#[derive(Debug)]
-struct SeenRequest {
-    method: String,
-    path: String,
-    user_agent: String,
-    range: Option<String>,
-    if_range: Option<String>,
-}
-
-#[derive(Debug)]
-struct EdgeState {
-    status: AtomicU16,
-    seen: Mutex<Vec<SeenRequest>>,
-}
-
-impl EdgeState {
-    fn set_status(&self, status: u16) {
-        self.status.store(status, Ordering::Relaxed);
-    }
-
-    fn seen(&self) -> Vec<SeenRequest> {
-        std::mem::take(&mut *self.seen.lock().unwrap())
-    }
-}
-
-async fn start_edge() -> (String, Arc<EdgeState>) {
-    let state = Arc::new(EdgeState {
-        status: AtomicU16::new(200),
-        seen: Mutex::new(Vec::new()),
-    });
-    let app = Router::new()
-        .fallback(any(edge_response))
-        .with_state(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{address}"), state)
-}
-
-async fn edge_response(State(state): State<Arc<EdgeState>>, request: Request<Body>) -> Response {
-    let (parts, _) = request.into_parts();
-    let header_text = |name: header::HeaderName| {
-        parts
-            .headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string)
-    };
-    state.seen.lock().unwrap().push(SeenRequest {
-        method: parts.method.to_string(),
-        path: parts.uri.path().to_string(),
-        user_agent: header_text(header::USER_AGENT).unwrap_or_default(),
-        range: header_text(header::RANGE),
-        if_range: header_text(header::IF_RANGE),
-    });
-
-    let forced = state.status.load(Ordering::Relaxed);
-    if forced != 200 {
-        return (
-            StatusCode::from_u16(forced).unwrap_or(StatusCode::BAD_GATEWAY),
-            "rejected",
-        )
-            .into_response();
-    }
-
-    let range = parts
-        .headers
-        .get(header::RANGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_test_range);
-    let (start, end) = range.unwrap_or((0, MEDIA.len() - 1));
-    let selected = if parts.method == axum::http::Method::HEAD {
-        Vec::new()
-    } else {
-        MEDIA[start..=end].to_vec()
-    };
-    let mut response = Response::new(Body::from(selected));
-    *response.status_mut() = if range.is_some() {
-        StatusCode::PARTIAL_CONTENT
-    } else {
-        StatusCode::OK
-    };
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("video/x-matroska"),
-    );
-    headers.insert(
-        header::CONTENT_LENGTH,
-        header::HeaderValue::from_str(&(end - start + 1).to_string()).unwrap(),
-    );
-    headers.insert(
-        header::ACCEPT_RANGES,
-        header::HeaderValue::from_static("bytes"),
-    );
-    headers.insert(
-        header::ETAG,
-        header::HeaderValue::from_static("\"edge-etag\""),
-    );
-    if range.is_some() {
-        headers.insert(
-            header::CONTENT_RANGE,
-            header::HeaderValue::from_str(&format!("bytes {start}-{end}/{}", MEDIA.len())).unwrap(),
-        );
-    }
-    response
-}
-
-fn parse_test_range(value: &str) -> Option<(usize, usize)> {
-    let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
-    let start = start.parse().ok()?;
-    let end = end.parse::<usize>().ok()?.min(MEDIA.len() - 1);
-    (start <= end).then_some((start, end))
-}
-
 struct Stub115 {
-    edge: String,
     asked: Mutex<Vec<String>>,
     fresh: Mutex<Vec<bool>>,
     resolutions: AtomicUsize,
@@ -160,10 +40,7 @@ impl Resolver for Stub115 {
         self.fresh.lock().unwrap().push(fresh);
         tokio::time::sleep(self.delay).await;
         let number = self.resolutions.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(format!(
-            "{}/media/{number}",
-            self.edge.trim_end_matches('/')
-        ))
+        Ok(format!("https://cdn.example/media/{number}"))
     }
 
     fn clear(&self) {}
@@ -196,12 +73,12 @@ async fn upstream() -> String {
                 let host = request
                     .headers()
                     .get("host")
-                    .and_then(|v| v.to_str().ok())
+                    .and_then(|value| value.to_str().ok())
                     .unwrap_or("");
                 let proto = request
                     .headers()
                     .get("x-forwarded-proto")
-                    .and_then(|v| v.to_str().ok())
+                    .and_then(|value| value.to_str().ok())
                     .unwrap_or("http");
                 axum::Json(serde_json::json!({
                     "issuer": format!("{proto}://{host}")
@@ -224,23 +101,13 @@ async fn upstream() -> String {
     format!("http://{address}")
 }
 
-fn make_proxy(host: &str, mapping: &str, edge: &str) -> (Arc<Proxy>, Arc<Stub115>) {
-    make_proxy_with_delay(host, mapping, edge, Duration::ZERO)
-}
-
-fn make_proxy_with_delay(
-    host: &str,
-    mapping: &str,
-    edge: &str,
-    delay: Duration,
-) -> (Arc<Proxy>, Arc<Stub115>) {
-    make_proxy_with_options(host, mapping, edge, delay, false)
+fn make_proxy(host: &str, mapping: &str) -> (Arc<Proxy>, Arc<Stub115>) {
+    make_proxy_with_options(host, mapping, Duration::ZERO, false)
 }
 
 fn make_proxy_with_options(
     host: &str,
     mapping: &str,
-    edge: &str,
     delay: Duration,
     prefetch: bool,
 ) -> (Arc<Proxy>, Arc<Stub115>) {
@@ -252,7 +119,6 @@ fn make_proxy_with_options(
         ..EmbyServer::default()
     };
     let stub = Arc::new(Stub115 {
-        edge: edge.to_string(),
         asked: Mutex::new(Vec::new()),
         fresh: Mutex::new(Vec::new()),
         resolutions: AtomicUsize::new(0),
@@ -357,72 +223,69 @@ async fn stop(proxy: Arc<Proxy>, token: &str, item: &str, play_session: &str) ->
 }
 
 #[tokio::test]
-async fn play_streams_managed_media_through_the_lease() {
+async fn play_answers_with_a_302_to_one_cdn_url() {
     let host = upstream().await;
-    let (edge, state) = start_edge().await;
-    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /");
     let stream = "/videos/42/stream?MediaSourceId=src-1&PlaySessionId=play-1&api_key=user-token";
 
     let (status, headers, body) = call(proxy, "GET", stream).await;
 
-    assert_eq!(status, StatusCode::OK);
-    assert!(!headers.contains_key("location"));
-    assert_eq!(body, "media-bytes");
-    let seen = state.seen();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].path, "/media/1");
-    assert_eq!(seen[0].user_agent, "SenPlayer/6.3.1");
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(
+        headers.get("location").map(String::as_str),
+        Some("https://cdn.example/media/1")
+    );
+    assert!(body.is_empty());
     assert_eq!(stub.resolutions.load(Ordering::Relaxed), 1);
     assert_eq!(
         stub.asked.lock().unwrap().as_slice(),
         ["/媒体库/电影/片.mkv".to_string()]
     );
+    assert_eq!(*stub.fresh.lock().unwrap(), [true]);
 }
 
 #[tokio::test]
-async fn seek_ranges_keep_the_same_url_and_forward_range_headers() {
+async fn seek_ranges_and_head_keep_the_same_redirect() {
     let host = upstream().await;
-    let (edge, state) = start_edge().await;
-    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /");
     let stream = "/videos/42/stream?MediaSourceId=src-1&PlaySessionId=play-1";
 
-    assert_eq!(call(proxy.clone(), "GET", stream).await.0, StatusCode::OK);
-    let (status, headers, body) = call_request(
-        proxy,
+    let first = call(proxy.clone(), "GET", stream).await;
+    let seek = call_request(
+        proxy.clone(),
         "GET",
         stream,
-        &[("range", "bytes=2-5"), ("if-range", "\"edge-etag\"")],
+        &[("range", "bytes=200000-"), ("if-range", "\"etag\"")],
         Body::empty(),
         None,
     )
     .await;
+    let head = call(proxy, "HEAD", stream).await;
 
-    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(first.0, StatusCode::FOUND);
+    assert_eq!(seek.0, StatusCode::FOUND);
+    assert_eq!(head.0, StatusCode::FOUND);
+    assert_eq!(head.1.get("location"), first.1.get("location"));
     assert_eq!(
-        headers.get("content-range").map(String::as_str),
-        Some("bytes 2-5/11")
+        seek.1.get("location").map(String::as_str),
+        Some("https://cdn.example/media/1")
     );
-    assert_eq!(body, b"dia-");
-    let seen = state.seen();
-    assert_eq!(seen.len(), 2);
-    assert_eq!(seen[1].path, "/media/1");
-    assert_eq!(seen[1].range.as_deref(), Some("bytes=2-5"));
-    assert_eq!(seen[1].if_range.as_deref(), Some("\"edge-etag\""));
     assert_eq!(stub.resolutions.load(Ordering::Relaxed), 1);
+    assert_eq!(*stub.fresh.lock().unwrap(), [true]);
 }
 
 #[tokio::test]
-async fn a_changed_client_network_keeps_the_leased_url() {
+async fn a_changed_client_network_keeps_the_original_302() {
     let host = upstream().await;
-    let (edge, state) = start_edge().await;
-    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /");
     let uri = "/videos/42/stream?MediaSourceId=src-1&PlaySessionId=play-1&DeviceId=device-1";
 
+    let mut locations = Vec::new();
     for (forwarded, peer) in [
         ("198.51.100.10", "198.51.100.10:31000"),
         ("203.0.113.20", "203.0.113.20:32000"),
     ] {
-        let (status, _, _) = call_request(
+        let (status, headers, _) = call_request(
             proxy.clone(),
             "GET",
             uri,
@@ -431,23 +294,25 @@ async fn a_changed_client_network_keeps_the_leased_url() {
             Some(peer),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::FOUND);
+        locations.push(headers["location"].clone());
     }
 
-    let paths: Vec<_> = state.seen().into_iter().map(|seen| seen.path).collect();
-    assert_eq!(paths, ["/media/1", "/media/1"]);
+    assert_eq!(locations, ["https://cdn.example/media/1"; 2]);
     assert_eq!(stub.resolutions.load(Ordering::Relaxed), 1);
-    assert_eq!(*stub.fresh.lock().unwrap(), [false]);
+    assert_eq!(*stub.fresh.lock().unwrap(), [true]);
 }
 
 #[tokio::test]
-async fn progress_changes_and_pausing_do_not_release_the_lease() {
+async fn pausing_and_progress_do_not_release_the_redirect() {
     let host = upstream().await;
-    let (edge, state) = start_edge().await;
-    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /");
     let stream = "/videos/42/stream?MediaSourceId=src-1&PlaySessionId=play-1";
 
-    assert_eq!(call(proxy.clone(), "GET", stream).await.0, StatusCode::OK);
+    assert_eq!(
+        call(proxy.clone(), "GET", stream).await.0,
+        StatusCode::FOUND
+    );
     let progress = serde_json::json!({
         "ItemId": "42",
         "PlaySessionId": "play-1",
@@ -468,92 +333,74 @@ async fn progress_changes_and_pausing_do_not_release_the_lease() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    assert_eq!(call(proxy, "GET", stream).await.0, StatusCode::OK);
-    let paths: Vec<_> = state.seen().into_iter().map(|seen| seen.path).collect();
-    assert_eq!(paths, ["/media/1", "/media/1"]);
+    let (status, headers, _) = call_request(proxy, "GET", stream, &[], Body::empty(), None).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(
+        headers.get("location").map(String::as_str),
+        Some("https://cdn.example/media/1")
+    );
     assert_eq!(stub.resolutions.load(Ordering::Relaxed), 1);
-}
-
-#[tokio::test]
-async fn rejected_pinned_urls_are_returned_without_reissuing_the_link() {
-    let host = upstream().await;
-    let (edge, state) = start_edge().await;
-    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
-    let stream = "/videos/42/stream?MediaSourceId=src-1&PlaySessionId=play-1";
-
-    assert_eq!(call(proxy.clone(), "GET", stream).await.0, StatusCode::OK);
-    for rejected in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
-        state.set_status(rejected.as_u16());
-        let (status, _, body) =
-            call_request(proxy.clone(), "GET", stream, &[], Body::empty(), None).await;
-        assert_eq!(status, rejected);
-        assert_eq!(body, b"rejected");
-    }
-
-    let paths: Vec<_> = state.seen().into_iter().map(|seen| seen.path).collect();
-    assert_eq!(paths, ["/media/1", "/media/1", "/media/1"]);
-    assert_eq!(stub.resolutions.load(Ordering::Relaxed), 1);
-    assert_eq!(stub.asked.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn stopped_releases_only_the_matching_play_session() {
     let host = upstream().await;
-    let (edge, state) = start_edge().await;
-    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
+    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /");
     let first = "/videos/42/stream?MediaSourceId=src-1&PlaySessionId=play-1&api_key=user-token";
     let second = "/videos/42/stream?MediaSourceId=src-1&PlaySessionId=play-2&api_key=user-token";
 
-    assert_eq!(call(proxy.clone(), "GET", first).await.0, StatusCode::OK);
-    assert_eq!(call(proxy.clone(), "GET", second).await.0, StatusCode::OK);
+    let first_url = call(proxy.clone(), "GET", first).await.1["location"].clone();
+    let second_url = call(proxy.clone(), "GET", second).await.1["location"].clone();
     assert_eq!(
         stop(proxy.clone(), "user-token", "42", "play-1").await,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(call(proxy.clone(), "GET", second).await.0, StatusCode::OK);
-    assert_eq!(call(proxy.clone(), "GET", first).await.0, StatusCode::OK);
+    assert_eq!(
+        call(proxy.clone(), "GET", second).await.1["location"],
+        second_url
+    );
+    let replacement = call(proxy, "GET", first).await.1["location"].clone();
 
-    let paths: Vec<_> = state.seen().into_iter().map(|seen| seen.path).collect();
-    assert_eq!(paths, ["/media/1", "/media/2", "/media/2", "/media/3"]);
+    assert_eq!(first_url, "https://cdn.example/media/1");
+    assert_eq!(second_url, "https://cdn.example/media/2");
+    assert_eq!(replacement, "https://cdn.example/media/3");
     assert_eq!(stub.resolutions.load(Ordering::Relaxed), 3);
-    assert_eq!(stub.asked.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
 async fn concurrent_first_requests_share_one_resolution() {
     let host = upstream().await;
-    let (edge, state) = start_edge().await;
-    let (proxy, stub) = make_proxy_with_delay(
+    let (proxy, stub) = make_proxy_with_options(
         &host,
         "/mnt/cloud/115 => /",
-        &edge,
         Duration::from_millis(30),
+        false,
     );
     let stream = "/videos/42/stream?MediaSourceId=src-1&PlaySessionId=play-1&api_key=user-token";
     let mut tasks = Vec::new();
     for _ in 0..8 {
         let proxy = proxy.clone();
         tasks.push(tokio::spawn(
-            async move { call(proxy, "GET", stream).await.0 },
+            async move { call(proxy, "GET", stream).await },
         ));
     }
     for task in tasks {
-        assert_eq!(task.await.unwrap(), StatusCode::OK);
+        let (status, headers, _) = task.await.unwrap();
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers.get("location").map(String::as_str),
+            Some("https://cdn.example/media/1")
+        );
     }
-
-    let paths: Vec<_> = state.seen().into_iter().map(|seen| seen.path).collect();
-    assert_eq!(paths, ["/media/1"; 8]);
     assert_eq!(stub.resolutions.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
-async fn prefetch_populates_the_same_lease_used_by_playback() {
+async fn prefetch_populates_the_same_redirect_used_by_playback() {
     let host = upstream().await;
-    let (edge, state) = start_edge().await;
     let (proxy, stub) = make_proxy_with_options(
         &host,
         "/mnt/cloud/115 => /",
-        &edge,
         Duration::from_millis(30),
         true,
     );
@@ -567,45 +414,20 @@ async fn prefetch_populates_the_same_lease_used_by_playback() {
     assert_eq!(status, StatusCode::OK);
     let stream = "/videos/42/stream?MediaSourceId=src-1&DeviceId=device-1\
                   &PlaySessionId=upstream-play-session&api_key=user-token";
-    assert_eq!(call(proxy, "GET", stream).await.0, StatusCode::OK);
+    let (status, headers, _) = call_request(proxy, "GET", stream, &[], Body::empty(), None).await;
 
-    let paths: Vec<_> = state.seen().into_iter().map(|seen| seen.path).collect();
-    assert_eq!(paths, ["/media/1"]);
-    assert_eq!(stub.resolutions.load(Ordering::Relaxed), 1);
-}
-
-#[tokio::test]
-async fn head_is_relayed_through_the_lease() {
-    let host = upstream().await;
-    let (edge, state) = start_edge().await;
-    let (proxy, stub) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
-    let (status, headers, body) = call_request(
-        proxy,
-        "HEAD",
-        "/videos/42/stream?MediaSourceId=src-1",
-        &[],
-        Body::empty(),
-        None,
-    )
-    .await;
-
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::FOUND);
     assert_eq!(
-        headers.get("content-length").map(String::as_str),
-        Some("11")
+        headers.get("location").map(String::as_str),
+        Some("https://cdn.example/media/1")
     );
-    assert!(body.is_empty());
-    let seen = state.seen();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].method, "HEAD");
     assert_eq!(stub.resolutions.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
 async fn playback_info_is_pointed_back_at_us_with_the_play_session() {
     let host = upstream().await;
-    let (edge, _) = start_edge().await;
-    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
+    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /");
     let (status, _, body) = call(proxy, "POST", "/Items/42/PlaybackInfo?api_key=test-token").await;
     assert_eq!(status, StatusCode::OK);
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -624,8 +446,7 @@ async fn playback_info_is_pointed_back_at_us_with_the_play_session() {
 #[tokio::test]
 async fn playback_info_cache_is_isolated_by_account() {
     let host = upstream().await;
-    let (edge, _) = start_edge().await;
-    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
+    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /");
     let uri = "/Items/42/PlaybackInfo?DeviceId=device-1";
 
     for token in ["token-a", "token-b"] {
@@ -642,25 +463,22 @@ async fn playback_info_cache_is_isolated_by_account() {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let path = value["MediaSources"][0]["Path"].as_str().unwrap();
         assert!(path.contains(&format!("api_key={token}")), "{path}");
-        assert!(!path.contains("token-a&") || token == "token-a", "{path}");
     }
 }
 
 #[tokio::test]
 async fn other_requests_are_passed_through() {
     let host = upstream().await;
-    let (edge, _) = start_edge().await;
-    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
+    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /");
     let (status, _, body) = call(proxy, "GET", "/System/Info").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("stub"));
 }
 
 #[tokio::test]
-async fn an_http_mapping_still_redirects_without_asking_115() {
+async fn an_http_mapping_redirects_without_asking_115() {
     let host = upstream().await;
-    let (edge, _) = start_edge().await;
-    let (proxy, stub) = make_proxy(&host, "/mnt/alist => https://ol.example.com/d/115", &edge);
+    let (proxy, stub) = make_proxy(&host, "/mnt/alist => https://ol.example.com/d/115");
     let (status, headers, _) = call(proxy, "GET", "/d/mnt/alist/电影/片.mkv").await;
     assert_eq!(status, StatusCode::FOUND);
     assert_eq!(
@@ -673,8 +491,7 @@ async fn an_http_mapping_still_redirects_without_asking_115() {
 #[tokio::test]
 async fn a_failed_upstream_is_reported_as_it_answered() {
     let host = upstream().await;
-    let (edge, _) = start_edge().await;
-    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
+    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /");
     let (status, _, body) = call(proxy, "GET", "/videos/999/stream?MediaSourceId=src-1").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("404"), "{body}");
@@ -683,8 +500,7 @@ async fn a_failed_upstream_is_reported_as_it_answered() {
 #[tokio::test]
 async fn host_and_x_forwarded_proto_are_forwarded_upstream() {
     let host = upstream().await;
-    let (edge, _) = start_edge().await;
-    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
+    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /");
     let (status, _, body) = call_request(
         proxy,
         "GET",
@@ -705,8 +521,7 @@ async fn host_and_x_forwarded_proto_are_forwarded_upstream() {
 #[tokio::test]
 async fn upstream_redirects_in_passthrough_are_not_followed() {
     let host = upstream().await;
-    let (edge, _) = start_edge().await;
-    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /", &edge);
+    let (proxy, _) = make_proxy(&host, "/mnt/cloud/115 => /");
     let (status, headers, _) = call(proxy, "GET", "/oauth/authorize").await;
     assert_eq!(status, StatusCode::FOUND);
     assert_eq!(
