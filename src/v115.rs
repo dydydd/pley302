@@ -48,6 +48,14 @@ impl V115 {
         &self.library
     }
 
+    pub fn effective_user_agent(&self, requested: &str) -> String {
+        if requested.is_empty() {
+            self.ua.clone()
+        } else {
+            requested.to_string()
+        }
+    }
+
     /// The links only: asking again is cheap, the index cost seconds.
     pub fn clear(&self) {
         self.urls.clear();
@@ -103,7 +111,8 @@ impl V115 {
         ua: &str,
         fresh: bool,
     ) -> Result<String, String> {
-        let ua = if ua.is_empty() { self.ua.as_str() } else { ua };
+        let ua = self.effective_user_agent(ua);
+        let ua = ua.as_str();
         if !fresh {
             // A link minted a moment ago for the same player is handed out
             // again; a burst is capped, because 115 limits concurrent opens.
@@ -277,6 +286,19 @@ mod tests {
 
     fn library() -> Arc<Library> {
         Arc::new(Library::memory(3600).unwrap())
+    }
+
+    #[test]
+    fn an_empty_client_agent_uses_the_configured_agent() {
+        let client = V115::new("", "configured-agent", library(), 60, 2, 0);
+        assert_eq!(
+            client.effective_user_agent(""),
+            "configured-agent".to_string()
+        );
+        assert_eq!(
+            client.effective_user_agent("player-agent"),
+            "player-agent".to_string()
+        );
     }
 
     #[test]

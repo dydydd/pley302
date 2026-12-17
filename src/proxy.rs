@@ -6,28 +6,27 @@
 //! everything else passed through while the body streams.
 
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, State};
-use axum::http::{Method, StatusCode, Uri};
+use axum::extract::State;
+use axum::http::{Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use regex::Regex;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
-use crate::cache::{PinnedLinks, Redirects, Ttl};
+use crate::cache::{
+    PlaybackLease, PlaybackLeaseError, PlaybackLeaseKey, PlaybackLeases, Redirects, Ttl,
+};
 use crate::config::EmbyServer;
 use crate::emby::{
     self, UpstreamError, api_key_from, device_id_from, media_source_path, pick_source,
 };
-use crate::mapping::{self, Mapping, StrmIndex, Target};
+use crate::mapping::{self, Kind, Mapping, StrmIndex, Target};
 use crate::resolver::Resolver;
 
 static PLAYBACKINFO: LazyLock<Regex> =
@@ -57,14 +56,13 @@ pub struct Proxy {
     pub mapping: Mapping,
     pub index: Mutex<StrmIndex>,
     pub redirects: Redirects,
-    pub pins: PinnedLinks,
+    pub leases: PlaybackLeases,
     pub playback: Ttl<Value>,
     pub v115: Arc<dyn Resolver>,
     pub http: reqwest::Client,
     pub upstream_http: reqwest::Client,
     pub rewrite_cors_js: bool,
     pub prefetch: bool,
-    pub verify: bool,
 }
 
 impl Proxy {
@@ -79,10 +77,6 @@ pub fn app(proxy: Arc<Proxy>) -> Router {
 
 async fn dispatch(State(proxy): State<Arc<Proxy>>, request: axum::extract::Request) -> Response {
     let (parts, body) = request.into_parts();
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.0);
     let path = parts.uri.path().to_string();
     let query: HashMap<String, String> = parts
         .uri
@@ -169,15 +163,9 @@ async fn dispatch(State(proxy): State<Arc<Proxy>>, request: axum::extract::Reque
             .or_else(|| DOWNLOAD.captures(&path))
             .and_then(|c| c.name("item").map(|m| m.as_str().to_string()))
             .unwrap_or_default();
-        return play(
-            &proxy,
-            &item,
-            &query,
-            &headers,
-            client_ip(&headers, peer.map(|peer| peer.ip())),
-        )
-        .await;
+        return play(&proxy, &parts.method, &item, &query, &headers).await;
     }
+    release_stopped(&proxy, &path, &query, &headers, body.as_deref());
     let force_buffer = proxy.rewrite_cors_js && BASEHTML.is_match(&path);
     passthrough(
         &proxy,
@@ -244,12 +232,19 @@ async fn playback_info(
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
+    let base = base_url(proxy, headers);
+    let token = api_key_from(query, headers);
+    let device = device_id_from(query, headers);
     let mut hasher = DefaultHasher::new();
     let mut pairs: Vec<(&String, &String)> = query.iter().collect();
     pairs.sort();
     item.hash(&mut hasher);
     method.as_str().hash(&mut hasher);
     pairs.hash(&mut hasher);
+    private_key(&token).hash(&mut hasher);
+    device.hash(&mut hasher);
+    base.hash(&mut hasher);
+    body.hash(&mut hasher);
     let key = format!("playback:{}:{:x}", item, hasher.finish());
     if let Some(cached) = proxy.playback.get(&key) {
         return axum::Json(cached).into_response();
@@ -276,23 +271,50 @@ async fn playback_info(
         }
     };
 
-    let base = base_url(proxy, headers);
-    let token = api_key_from(query, headers);
-    let device = device_id_from(query, headers);
-    let rewritten = emby::rewrite_playback_info(&answer, item, &base, &token, &device);
+    let play_session = answer
+        .get("PlaySessionId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            answer
+                .get("playSessionId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| emby::explicit_play_session(query))
+        .unwrap_or_default();
+    let rewritten =
+        emby::rewrite_playback_info(&answer, item, &base, &token, &device, play_session);
     proxy.playback.put(&key, rewritten.clone());
 
     if proxy.prefetch
         && let Some(source) = pick_source(&answer, "")
     {
+        let source_id = source
+            .get("Id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let path = media_source_path(&source);
         if !path.is_empty() {
-            let agent = headers.get("user-agent").cloned().unwrap_or_default();
+            let requested_agent = headers.get("user-agent").cloned().unwrap_or_default();
+            let agent = proxy.v115.effective_user_agent(&requested_agent);
             let proxy = proxy.clone();
+            let lease_key = PlaybackLeaseKey {
+                token_hash: private_key(&token),
+                item_id: item.to_string(),
+                source_id,
+                play_session_id: play_session.to_string(),
+            };
             tokio::spawn(async move {
                 let target = proxy.resolve(&path);
                 if target.needs_115() {
-                    let _ = proxy.v115.resolve(&target, &agent, false).await;
+                    let _ = proxy
+                        .leases
+                        .get_or_resolve(lease_key, &agent, || {
+                            proxy.v115.resolve(&target, &agent, false)
+                        })
+                        .await;
                 }
             });
         }
@@ -317,32 +339,37 @@ fn base_url(proxy: &Arc<Proxy>, headers: &HashMap<String, String>) -> String {
     format!("http://127.0.0.1:{}", proxy.server.proxy_port)
 }
 
-/// The play request: a 302 to the edge, or a 404 when nothing maps.
+/// Serve one managed media stream through a lease fixed for the whole playback.
 async fn play(
     proxy: &Arc<Proxy>,
+    method: &Method,
     item: &str,
     query: &HashMap<String, String>,
     headers: &HashMap<String, String>,
-    ip: Option<IpAddr>,
 ) -> Response {
-    let agent = headers.get("user-agent").cloned().unwrap_or_default();
-    let device = device_id_from(query, headers);
-    let wanted = query.get("MediaSourceId").cloned().unwrap_or_default();
+    let requested_agent = headers.get("user-agent").cloned().unwrap_or_default();
+    let agent = proxy.v115.effective_user_agent(&requested_agent);
+    let wanted = query
+        .iter()
+        .find_map(|(key, value)| {
+            key.eq_ignore_ascii_case("MediaSourceId")
+                .then_some(value.as_str())
+        })
+        .unwrap_or_default();
+    let token = api_key_from(query, headers);
+    let play_session = emby::explicit_play_session(query).unwrap_or_default();
+    let lease_key = PlaybackLeaseKey {
+        token_hash: private_key(&token),
+        item_id: item.to_string(),
+        source_id: wanted.to_string(),
+        play_session_id: play_session.to_string(),
+    };
 
-    if let Some(url) = proxy.pins.reuse(item, &device, &wanted, &agent) {
+    if let Some(lease) = proxy.leases.get(&lease_key) {
         crate::metrics::add(&crate::metrics::URL_HITS);
-        tracing::info!("302 from pinned link for {item}");
-        return redirect_response(&url);
+        tracing::info!("playback lease hit for {item}");
+        return proxy_remote_media(proxy, method, &lease, headers).await;
     }
-    let cache_base = format!("{item}:{wanted}:{agent}:{device}");
-    let cache_key = format!("{cache_base}:{}", network_key(ip));
-    if let Some(url) = proxy.redirects.reuse(&cache_key, &agent, &device) {
-        proxy.pins.remember(item, &device, &wanted, &agent, &url);
-        crate::metrics::add(&crate::metrics::URL_HITS);
-        tracing::info!("302 from cache for {item}");
-        return redirect_response(&url);
-    }
-    let address_changed = proxy.redirects.has_prefix(&format!("{cache_base}:"));
 
     let answer = match emby::playback_info(
         &proxy.upstream_http,
@@ -363,7 +390,7 @@ async fn play(
             );
         }
     };
-    let Some(source) = pick_source(&answer, &wanted) else {
+    let Some(source) = pick_source(&answer, wanted) else {
         return error(
             StatusCode::NOT_FOUND,
             "the server listed no source for this item",
@@ -378,81 +405,135 @@ async fn play(
         return error(StatusCode::NOT_FOUND, "this path is left to the server");
     }
     let target = proxy.resolve(&path);
-    let mut url = match proxy.v115.resolve(&target, &agent, address_changed).await {
-        Ok(url) => url,
-        Err(message) => {
+    match target.kind {
+        Kind::Http => return redirect_response(&target.value),
+        Kind::Local => return local_file(&target.value, headers).await,
+        Kind::Path | Kind::Pickcode => {}
+    }
+
+    let lease = match proxy
+        .leases
+        .get_or_resolve(lease_key, &agent, || {
+            proxy.v115.resolve(&target, &agent, false)
+        })
+        .await
+    {
+        Ok(lease) => lease,
+        Err(PlaybackLeaseError::Resolver(message)) => {
             tracing::warn!("play {item} failed: {message}");
             return error(StatusCode::BAD_GATEWAY, &message);
         }
+        Err(PlaybackLeaseError::Storage(message)) => {
+            tracing::warn!("play {item} could not store its lease: {message}");
+            return error(StatusCode::BAD_GATEWAY, &message);
+        }
     };
-    if !address_changed && proxy.verify && !reachable(&proxy.http, &url, &agent).await {
-        tracing::info!("the link for {item} did not answer; minting another");
-        url = match proxy.v115.resolve(&target, &agent, true).await {
-            Ok(url) => url,
-            Err(message) => return error(StatusCode::BAD_GATEWAY, &message),
-        };
-    }
-    if !url.starts_with("http") {
-        return error(StatusCode::BAD_GATEWAY, "115 gave no URL");
-    }
-    tracing::info!(
-        "302 for {item} -> {}",
-        url.chars().take(80).collect::<String>()
-    );
-    proxy.redirects.put(&cache_key, &agent, &device, &url);
-    proxy.pins.remember(item, &device, &wanted, &agent, &url);
-    redirect_response(&url)
+    tracing::info!("playback lease created for {item}");
+    proxy_remote_media(proxy, method, &lease, headers).await
 }
 
-/// The public client address saved by a reverse proxy on this host.
-///
-/// The direct peer is authoritative unless it is loopback. Nginx overwrites
-/// X-Real-IP and appends the direct client to X-Forwarded-For, so accepting
-/// these headers only from loopback keeps a directly exposed listener from
-/// letting callers choose their network key.
-fn client_ip(headers: &HashMap<String, String>, peer: Option<IpAddr>) -> Option<IpAddr> {
-    let peer = peer?;
-    if !peer.is_loopback() {
-        return Some(peer);
-    }
-    headers
-        .get("x-real-ip")
-        .and_then(|value| forwarded_ip(value))
-        .or_else(|| {
-            headers
-                .get("x-forwarded-for")
-                .and_then(|value| forwarded_ip(value))
-        })
-        .or(Some(peer))
-}
+fn private_key(value: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
 
-fn forwarded_ip(value: &str) -> Option<IpAddr> {
-    value
-        .rsplit(',')
-        .find_map(|part| part.trim().parse::<IpAddr>().ok())
-}
-
-fn network_key(ip: Option<IpAddr>) -> String {
     let mut hasher = DefaultHasher::new();
-    ip.hash(&mut hasher);
+    value.hash(&mut hasher);
     format!("{:x}", hasher.finish())
 }
 
-/// A HEAD to the edge: a link 115 already dropped should not be handed on.
-async fn reachable(client: &reqwest::Client, url: &str, agent: &str) -> bool {
-    match client
-        .head(url)
-        .header("User-Agent", agent)
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-    {
-        Ok(response) => response.status().as_u16() < 400,
-        Err(err) => {
-            tracing::debug!("the link did not answer: {err}");
-            false
+async fn proxy_remote_media(
+    proxy: &Arc<Proxy>,
+    method: &Method,
+    lease: &PlaybackLease,
+    headers: &HashMap<String, String>,
+) -> Response {
+    let url = match url::Url::parse(&lease.url) {
+        Ok(url)
+            if matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none() =>
+        {
+            url
         }
+        _ => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "the media target is not a usable URL",
+            );
+        }
+    };
+    let mut request = proxy
+        .http
+        .request(method.clone(), url)
+        .header(header::USER_AGENT, &lease.user_agent)
+        .header(header::ACCEPT_ENCODING, "identity");
+    if let Some(range) = headers.get("range") {
+        request = request.header(header::RANGE, range);
     }
+    if let Some(if_range) = headers.get("if-range") {
+        request = request.header(header::IF_RANGE, if_range);
+    }
+    let upstream = match request.send().await {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::warn!("pinned media request failed: {}", err.without_url());
+            return error(StatusCode::BAD_GATEWAY, "the media request failed");
+        }
+    };
+    let status = upstream.status();
+    if status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN
+        || status == StatusCode::NOT_FOUND
+    {
+        tracing::warn!(%status, %method, "the drive rejected the pinned media URL");
+    }
+    let mut response = stream_upstream(upstream, false).await;
+    let response_headers = response.headers_mut();
+    response_headers.remove(header::SET_COOKIE);
+    response_headers.insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+    response_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+    response_headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        "Content-Range, Content-Length, Content-Type, Accept-Ranges"
+            .parse()
+            .unwrap(),
+    );
+    response_headers
+        .entry(header::ACCEPT_RANGES)
+        .or_insert("bytes".parse().unwrap());
+    response
+}
+
+fn release_stopped(
+    proxy: &Proxy,
+    path: &str,
+    query: &HashMap<String, String>,
+    headers: &HashMap<String, String>,
+    body: Option<&[u8]>,
+) {
+    let path = path.strip_prefix("/emby").unwrap_or(path);
+    if !path.eq_ignore_ascii_case("/Sessions/Playing/Stopped") {
+        return;
+    }
+    let Some(payload) = body.and_then(|body| serde_json::from_slice::<Value>(body).ok()) else {
+        return;
+    };
+    let token = api_key_from(query, headers);
+    if token.is_empty() {
+        return;
+    }
+    let item = payload["ItemId"]
+        .as_str()
+        .or_else(|| payload["Item"]["Id"].as_str())
+        .unwrap_or_default();
+    let play_session = payload["PlaySessionId"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .or_else(|| emby::explicit_play_session(query))
+        .unwrap_or_default();
+    let removed = proxy.leases.stop(&private_key(&token), item, play_session);
+    tracing::info!(item, removed, "released playback leases");
 }
 
 /// `/d/` (a 302) and `/r/` (the bytes, relayed).

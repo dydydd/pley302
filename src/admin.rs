@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::cache::{PinnedLinks, Redirects, Ttl};
+use crate::cache::{PlaybackLeases, Redirects, Ttl};
 use crate::config::{Config, EmbyServer, mask_cookie};
 use crate::library::Library;
 use crate::mapping::{Mapping, StrmIndex};
@@ -126,7 +126,7 @@ impl Runtime {
                 shared.url_share_limit,
                 shared.max_cache_entries,
             ),
-            pins: PinnedLinks::new(shared.max_cache_entries),
+            leases: PlaybackLeases::new(shared.max_cache_entries),
             playback: Ttl::new(shared.mediasources_cache_ttl),
             v115: Arc::new(V115::new(
                 &config.p115.cookie,
@@ -140,7 +140,6 @@ impl Runtime {
             upstream_http: self.upstream_http.clone(),
             rewrite_cors_js: shared.rewrite_cors_js,
             prefetch: shared.prefetch,
-            verify: shared.verify_redirect,
         }
     }
 
@@ -483,6 +482,10 @@ async fn health(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
                 .proxy_for(item.proxy_port)
                 .map(|proxy| proxy.redirects.snapshot().len())
                 .unwrap_or(0);
+            let leases = runtime
+                .proxy_for(item.proxy_port)
+                .map(|proxy| proxy.leases.active_count())
+                .unwrap_or(0);
             let index = runtime
                 .proxy_for(item.proxy_port)
                 .map(|proxy| proxy.v115.stats());
@@ -491,6 +494,7 @@ async fn health(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
                 "host": item.host,
                 "proxy_port": item.proxy_port,
                 "redirects": redirects,
+                "leases": leases,
                 "directories": index.as_ref().map(|stats| stats.directories).unwrap_or(0),
                 "files": index.as_ref().map(|stats| stats.files).unwrap_or(0),
             })
@@ -674,7 +678,7 @@ async fn clear_all(State(runtime): State<Arc<Runtime>>, request: Request) -> Res
     {
         if let Some(proxy) = runtime.proxy_for(server.proxy_port) {
             proxy.redirects.clear();
-            proxy.pins.clear();
+            proxy.leases.clear();
             proxy.playback.clear();
             proxy.v115.clear();
         }

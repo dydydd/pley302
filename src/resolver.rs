@@ -6,6 +6,9 @@ use crate::mapping::Target;
 
 #[async_trait]
 pub trait Resolver: Send + Sync {
+    /// The User-Agent the provider will bind a minted media URL to.
+    fn effective_user_agent(&self, requested: &str) -> String;
+
     /// A URL for the target, minted or reused; `fresh` skips the cache.
     async fn resolve(
         &self,
@@ -26,6 +29,10 @@ pub trait Resolver: Send + Sync {
 
 #[async_trait]
 impl Resolver for crate::v115::V115 {
+    fn effective_user_agent(&self, requested: &str) -> String {
+        crate::v115::V115::effective_user_agent(self, requested)
+    }
+
     async fn resolve(
         &self,
         target: &Target,

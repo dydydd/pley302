@@ -1,7 +1,8 @@
 # pley302
 
-一个给 Emby / Pley 用的 302 中转：媒体库的 `.strm` 指向 115，播放时由本服务把
-`/videos/{id}/stream` 换成 115 边缘节点的直链，播放器直接吃 CDN，不走服务器流量。
+一个给 Emby / Pley 用的播放网关：媒体库的 `.strm` 指向 115，播放时由本服务换取
+115 边缘节点直链并代为传输媒体字节。一次播放固定使用同一个直链，暂停、快进、
+Range 请求和客户端换网都不会换链；收到 `Sessions/Playing/Stopped` 后才释放。
 
 用 Rust 写成，115 那一侧用 [`driver115`](https://github.com/dydydd/driver115)；管理面板
 和配置文件与 Python 版一致，所以旧的 `config.yaml` 可以直接拿来用。
@@ -14,10 +15,12 @@
    `DirectStreamUrl`、`DirectPlayUrl` 改成指向本服务的 `/videos/{id}/stream`，
    `Protocol=Http`、`IsRemote=true`。
 2. `GET /videos|audio/{id}/stream[.ext]|original`、`GET /Items/{id}/Download`：
-   取到源路径，映射成 115 的路径，换一个直链，回 302。
+   取到源路径，映射成 115 的路径，为本次播放换一个直链，并由本服务转发媒体字节。
+   同一用户、条目、媒体源和 `PlaySessionId` 在停止播放前始终复用该链接；CDN
+   返回 `401`、`403` 或 `404` 时原样返回，不在播放中自动换链。
 3. 其它请求原样转发（响应体流式回传）。
 
-另外两条自己的路由：`/d/<path>` 直接 302（给 `.strm` 用），`/r/<path>` 由本服务把字节转出来。
+另外两条自己的路由：`/d/<path>` 直接 302（给外部路径直链用），`/r/<path>` 由本服务把字节转出来。
 
 ## 配置
 
@@ -26,15 +29,15 @@ server:
   host: 0.0.0.0
   admin_port: 15896
   admin_token: "换成你的令牌"
-  redirect_cache_ttl: 900      # 直链缓存多久
+  redirect_cache_ttl: 900      # /d/ 路径直链缓存多久
   file_id_ttl: 3600            # 115 路径 -> 文件 id 缓存多久
   file_id_cache_file: /opt/pley302/file_ids.json
   url_reuse_seconds: 60        # 刚换到的直链在这段时间内复用
   url_share_limit: 2           # 115 对同一文件的并发开流很敏感
   mediasources_cache_ttl: 3600
   rewrite_cors_js: true        # 修补网页播放器的 crossorigin
-  verify_redirect: false       # 回 302 前先 HEAD 一下直链
-  prefetch: true               # PlaybackInfo 之后预热直链
+  verify_redirect: false       # 兼容旧配置，已停用，不会触发播放中换链
+  prefetch: true               # PlaybackInfo 之后预热本次播放租约
 
 p115:
   cookie: "UID=...; CID=...; SEID=...; KID=..."
@@ -103,7 +106,7 @@ CREATE TABLE absent (           -- 刚查过、确实没有的目录
 
 `/api/v1/health` 里的 `counters` 能看出这些：`listings` 实际发出去的列目录请求、`listing_hits`/`index_hits` 命中、`mints` 换链次数、`url_hits` 直链缓存命中、`refreshes` 因为失败而重建索引的次数。
 
-面板上「清空直链」只清内存里的链接；「重建索引」才清库。
+面板上「清空直链」会同时清掉内存里的路径直链和播放租约；「重建索引」才清库。
 
 ## 管理面板
 

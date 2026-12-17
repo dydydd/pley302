@@ -80,6 +80,14 @@ pub fn device_id_from(
     String::new()
 }
 
+pub fn explicit_play_session(query: &HashMap<String, String>) -> Option<&str> {
+    query.iter().find_map(|(name, value)| {
+        (name.eq_ignore_ascii_case("PlaySessionId") || name.eq_ignore_ascii_case("play_session_id"))
+            .then_some(value.as_str())
+            .filter(|value| !value.is_empty())
+    })
+}
+
 pub fn media_source_path(source: &Value) -> String {
     source
         .get("Path")
@@ -135,6 +143,7 @@ pub fn rewrite_playback_info(
     base_url: &str,
     api_key: &str,
     device_id: &str,
+    play_session_id: &str,
 ) -> Value {
     let mut out = info.clone();
     let Some(sources) = out.get_mut("MediaSources").and_then(Value::as_array_mut) else {
@@ -149,7 +158,14 @@ pub fn rewrite_playback_info(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let target = redirect_url(base_url, item_id, &source_id, api_key, device_id);
+        let target = redirect_url(
+            base_url,
+            item_id,
+            &source_id,
+            api_key,
+            device_id,
+            play_session_id,
+        );
         map.insert("Path".into(), Value::String(target.clone()));
         map.insert("DirectStreamUrl".into(), Value::String(target.clone()));
         map.insert("DirectPlayUrl".into(), Value::String(target));
@@ -169,11 +185,18 @@ pub fn redirect_url(
     source_id: &str,
     api_key: &str,
     device_id: &str,
+    play_session_id: &str,
 ) -> String {
     let mut query = vec![format!("MediaSourceId={}", urlencoding::encode(source_id))];
     query.push("Static=true".into());
     if !device_id.is_empty() {
         query.push(format!("DeviceId={}", urlencoding::encode(device_id)));
+    }
+    if !play_session_id.is_empty() {
+        query.push(format!(
+            "PlaySessionId={}",
+            urlencoding::encode(play_session_id)
+        ));
     }
     if !api_key.is_empty() {
         query.push(format!("api_key={}", urlencoding::encode(api_key)));
@@ -283,13 +306,14 @@ mod tests {
 
     #[test]
     fn playback_info_points_back_here() {
-        let out = rewrite_playback_info(&info(), "42", "http://proxy", "k", "d");
+        let out = rewrite_playback_info(&info(), "42", "http://proxy", "k", "d", "play-1");
         let source = &out["MediaSources"][0];
         assert_eq!(source["Protocol"], "Http");
         assert_eq!(source["IsRemote"], true);
         let path = source["Path"].as_str().unwrap();
         assert!(path.starts_with("http://proxy/videos/42/stream?"));
         assert!(path.contains("MediaSourceId=src-1"));
+        assert!(path.contains("PlaySessionId=play-1"));
         assert!(path.contains("api_key=k"));
         assert_eq!(source["DirectPlayUrl"], source["Path"]);
     }
@@ -297,7 +321,7 @@ mod tests {
     #[test]
     fn the_original_answer_is_untouched() {
         let original = info();
-        let _ = rewrite_playback_info(&original, "42", "http://proxy", "", "");
+        let _ = rewrite_playback_info(&original, "42", "http://proxy", "", "", "");
         assert_eq!(original["MediaSources"][0]["Path"], "/mnt/115/Media/x.mkv");
     }
 

@@ -268,13 +268,12 @@
             <label class="field"><span>同一链接共享次数</span><input id="url_share_limit" type="number" min="1"><div class="hint">115 对同一文件的并发开流很敏感，突发请求超过就换新链。</div></label>
             <label class="field"><span>索引过期（秒，0 = 永不过期）</span><input id="file_id_ttl" type="number" min="0"><div class="hint">默认 0：索引一直用，坏路径才重新列一次目录。</div></label>
             <label class="field"><span>坏路径重列的最短间隔（秒）</span><input id="relist_guard_seconds" type="number" min="0"><div class="hint">同一个目录刚列过又没有这个文件，这段时间内不再重复问 115。</div></label>
-            <label class="field"><span>直链缓存（秒）</span><input id="redirect_cache_ttl" type="number" min="0"><div class="hint">清单里显示的 302 记录保留多久。</div></label>
+            <label class="field"><span>路径直链缓存（秒）</span><input id="redirect_cache_ttl" type="number" min="0"><div class="hint">仅用于 /d/ 路径直链；播放租约保持到收到停止播放事件。</div></label>
             <label class="field"><span>播放信息缓存（秒）</span><input id="mediasources_cache_ttl" type="number" min="0"><div class="hint">PlaybackInfo 结果缓存，减少对上游的请求。</div></label>
             <label class="field"><span>文件 id 落盘（留空不落盘）</span><input id="file_id_cache_file" type="text"><div class="hint">重启后不用重新走目录。</div></label>
           </div>
           <div class="rowline" style="gap:22px">
             <label class="switch"><input type="checkbox" id="prefetch"><span class="track"></span><span>播放前预热</span></label>
-            <label class="switch"><input type="checkbox" id="verify_redirect"><span class="track"></span><span>直链验活</span></label>
             <label class="switch"><input type="checkbox" id="rewrite_cors_js"><span class="track"></span><span>修补网页播放器 CORS</span></label>
           </div>
         </div>
@@ -441,7 +440,7 @@ function renderOverview() {
   el("overview-servers").innerHTML = servers.length
     ? servers.map((s) => `<div class="rowline" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)">
         <div><b>${esc(s.name)}</b><div class="soft mono">${esc(s.host)} → :${esc(s.proxy_port)}</div></div>
-        <div class="rowline"><span class="pill on">运行中</span><span class="soft">${esc(s.redirects)} 条直链</span></div></div>`).join("")
+        <div class="rowline"><span class="pill on">运行中</span><span class="soft">${esc(s.redirects)} 条路径直链 · ${esc(s.leases)} 个播放租约</span></div></div>`).join("")
     : '<div class="empty">还没有启用中的服务器</div>';
 
   const entries = Object.entries((state.cache && state.cache.cache) || {}).slice(0, 5);
@@ -482,7 +481,7 @@ function renderSettings() {
   for (const key of ["url_reuse_seconds", "url_share_limit", "file_id_ttl", "relist_guard_seconds", "redirect_cache_ttl", "mediasources_cache_ttl", "file_id_cache_file"]) {
     if (el(key)) el(key).value = s[key] ?? "";
   }
-  for (const key of ["prefetch", "verify_redirect", "rewrite_cors_js"]) {
+  for (const key of ["prefetch", "rewrite_cors_js"]) {
     if (el(key)) el(key).checked = Boolean(s[key]);
   }
   if (el("ua")) el("ua").value = p.user_agent || "";
@@ -562,7 +561,6 @@ async function saveSettings() {
       mediasources_cache_ttl: Number(el("mediasources_cache_ttl").value || 0),
       file_id_cache_file: el("file_id_cache_file").value.trim(),
       prefetch: el("prefetch").checked,
-      verify_redirect: el("verify_redirect").checked,
       rewrite_cors_js: el("rewrite_cors_js").checked,
     },
     p115: { cookie: el("cookie").value.trim(), user_agent: el("ua").value.trim(), api: el("api").value },
